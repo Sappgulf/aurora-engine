@@ -1485,28 +1485,45 @@ impl PlatformerGame {
                 kit::INK_DIM,
                 9.0,
             );
+            // The cards share the space between the subtitle and the footer, so
+            // they never overlap each other or the key hints, whatever the
+            // canvas height. With too little room for a second line, each card
+            // keeps only its title and the selected level's blurb moves above
+            // the footer.
             let view = camera.visible_world_size();
+            let count = self.level_names.len().max(1) as f32;
+            let list_top = camera.position.y + view.y * (0.74 - 0.5);
+            let list_bottom = camera.position.y + view.y * (0.21 - 0.5);
+            let slot = ((list_top - list_bottom) / count).min(94.0);
+            let gap = (slot * 0.1).clamp(4.0, 10.0);
+            let card_height = slot - gap;
+            let compact = card_height < 66.0;
+            let scale = card_height / 84.0;
             for (index, name) in self.level_names.iter().enumerate() {
                 let selected = index == self.select_cursor;
-                let card = aurora_engine::Aabb::new(
-                    Vec2::new(camera.position.x - 330.0, 0.0),
-                    Vec2::new(camera.position.x + 330.0, 0.0),
-                );
-                let card_top = camera.position.y + view.y * (0.645 - index as f32 * 0.135 - 0.5);
-                let card_height = 84.0;
+                let card_top = list_top - index as f32 * slot;
                 let rect = aurora_engine::Aabb::new(
-                    Vec2::new(card.min.x, card_top - card_height),
-                    Vec2::new(card.max.x, card_top),
+                    Vec2::new(camera.position.x - 330.0, card_top - card_height),
+                    Vec2::new(camera.position.x + 330.0, card_top),
                 );
                 kit::panel9(ctx.renderer, self.tex_panel9, rect, 8.9);
-                let text_y = rect.max.y - 34.0;
+                let title_pixel = if compact && card_height < 30.0 {
+                    2.0
+                } else {
+                    3.0
+                };
+                let text_y = if compact {
+                    card_top - card_height * 0.5 + title_pixel * 3.0
+                } else {
+                    card_top - 34.0 * scale
+                };
                 let title = format!("0{}. {name}", index + 1);
                 kit::text(
                     ctx.renderer,
                     self.tex_ui,
                     Vec2::new(rect.min.x + 34.0, text_y),
                     &title,
-                    3.0,
+                    title_pixel,
                     if selected { kit::CYAN } else { kit::INK },
                     9.1,
                 );
@@ -1514,22 +1531,35 @@ impl PlatformerGame {
                     Some(best) => format!("{}   BEST {:.1}S", LEVEL_BLURBS[index], best),
                     None => LEVEL_BLURBS[index].to_owned(),
                 };
-                kit::text(
-                    ctx.renderer,
-                    self.tex_ui,
-                    Vec2::new(rect.min.x + 34.0, text_y - 32.0),
-                    &blurb,
-                    2.0,
-                    kit::INK_DIM,
-                    9.1,
-                );
+                if !compact {
+                    kit::text(
+                        ctx.renderer,
+                        self.tex_ui,
+                        Vec2::new(rect.min.x + 34.0, card_top - 66.0 * scale),
+                        &blurb,
+                        2.0,
+                        kit::INK_DIM,
+                        9.1,
+                    );
+                } else if selected {
+                    kit::text_centered(
+                        ctx.renderer,
+                        self.tex_ui,
+                        &camera,
+                        Vec2::new(0.5, 0.185),
+                        &blurb,
+                        2.0,
+                        kit::INK_DIM,
+                        9.1,
+                    );
+                }
                 if selected {
                     kit::text(
                         ctx.renderer,
                         self.tex_ui,
                         Vec2::new(rect.min.x + 10.0, text_y),
                         ">",
-                        3.0,
+                        title_pixel,
                         kit::TEAL,
                         9.2,
                     );
