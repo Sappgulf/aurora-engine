@@ -728,18 +728,24 @@ impl Game for PlatformerGame {
         }
 
         if self.screen == Screen::LevelSelect {
+            // The list runs top to bottom, so up and down move through it too.
+            let pad = |button| {
+                ctx.input
+                    .first_pad()
+                    .is_some_and(|slot| ctx.input.pad_button_pressed(slot, button))
+            };
             let left = ctx.input.key_pressed(KeyCode::ArrowLeft)
                 || ctx.input.key_pressed(KeyCode::KeyA)
-                || ctx
-                    .input
-                    .first_pad()
-                    .is_some_and(|slot| ctx.input.pad_button_pressed(slot, PadButton::DpadLeft));
+                || ctx.input.key_pressed(KeyCode::ArrowUp)
+                || ctx.input.key_pressed(KeyCode::KeyW)
+                || pad(PadButton::DpadLeft)
+                || pad(PadButton::DpadUp);
             let right = ctx.input.key_pressed(KeyCode::ArrowRight)
                 || ctx.input.key_pressed(KeyCode::KeyD)
-                || ctx
-                    .input
-                    .first_pad()
-                    .is_some_and(|slot| ctx.input.pad_button_pressed(slot, PadButton::DpadRight));
+                || ctx.input.key_pressed(KeyCode::ArrowDown)
+                || ctx.input.key_pressed(KeyCode::KeyS)
+                || pad(PadButton::DpadRight)
+                || pad(PadButton::DpadDown);
             if left {
                 self.select_cursor =
                     (self.select_cursor + LEVEL_JSONS.len() - 1) % LEVEL_JSONS.len();
