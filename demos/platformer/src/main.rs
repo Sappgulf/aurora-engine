@@ -1506,7 +1506,14 @@ impl PlatformerGame {
                     Vec2::new(camera.position.x - 330.0, card_top - card_height),
                     Vec2::new(camera.position.x + 330.0, card_top),
                 );
-                kit::panel9(ctx.renderer, self.tex_panel9, rect, 8.9);
+                if compact {
+                    // The framed panel needs room for its border art; a short
+                    // card gets a flat panel with a thin outline instead.
+                    let border = if selected { kit::TEAL } else { kit::TEAL_DIM };
+                    kit::panel(ctx.renderer, self.tex_ui, rect, border, 8.9);
+                } else {
+                    kit::panel9(ctx.renderer, self.tex_panel9, rect, 8.9);
+                }
                 let title_pixel = if compact && card_height < 30.0 {
                     2.0
                 } else {
