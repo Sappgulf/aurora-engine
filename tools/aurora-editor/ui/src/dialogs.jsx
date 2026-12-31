@@ -1,3 +1,4 @@
+import {cameraTrack} from "./shots.mjs";
 import { inspectScene } from "./audit.mjs";
 import { findObjects, indexObjects } from "./search.mjs";
 import React, { useEffect, useMemo, useRef, useState } from "react";
@@ -72,14 +73,18 @@ export function AuditDialog({ project, uses, close, visit, assets, disabled }) {
     <p>Review each scene before export. Counts include linked prefabs. A goal or winning rule can exist without being reachable.</p>
     {project.scenes.map(scene => {
       const { objects, players, goals } = inspectScene(scene, project.prefabs);
+      const {cues,warnings} = cameraTrack(scene);
       return <section key={scene.id} className="audit-scene">
         <h3>{scene.name}{scene.id === project.startup && <small>Startup</small>}</h3>
         <p>{objects} {objects === 1 ? "object" : "objects"} · {players.length} {players.length === 1 ? "player" : "players"} · {goals.length} {goals.length === 1 ? "object" : "objects"} with a win condition</p>
+        {cues.length>0 && <p>{cues.length} camera {cues.length===1 ? "cue" : "cues"} · {players.length ? "Player camera takes priority in Play." : "Scene camera track"}</p>}
+        {warnings.map(message=><p key={message} className="shot-warning">{message}</p>)}
         {!objects ? <p>This scene is empty.</p> : !players.length ? <p>Bot testing needs a player.</p>
           : players.length > 1 && <p>Only the first player receives input. Check the next player.</p>}
         {players.length > 0 && !goals.length && <p>For a finishable level, add a Goal or a Win rule.</p>}
         <div>
           <button type="button" disabled={disabled} onClick={() => visit(scene.id)}>Open scene</button>
+          {cues.length>0 && <button type="button" disabled={disabled} onClick={()=>visit(scene.id,cues[0].id)}>Inspect camera track</button>}
           {players.length > 0 && <button type="button" disabled={disabled} onClick={() => visit(scene.id, players[1] ?? players[0])}>
             {players.length > 1 ? "Inspect second player" : "Inspect player"}</button>}
           {goals.length > 0 && <button type="button" disabled={disabled} onClick={() => visit(scene.id, goals[0])}>Inspect win condition</button>}
@@ -99,6 +104,7 @@ const tour = [
   ["hierarchy", "Find an object", "Use Find object in the project menu to search every scene and prefab. Press Enter to frame a match."],
   ["inspector", "Adjust the transform", "Link axes to keep proportions. Copy a transform, select another object, then choose which values to paste. Use Arrange objects to preview copies or space existing objects evenly."],
   ["materials", "Match a finish", "Select a mesh and open Material Studio in the Inspector. Compare a finish, then choose which matching meshes to update."],
+  ["shots", "Compose camera shots", "Use Camera from view to capture angles. Select a scene camera and set arrival times and blends in the Inspector."],
   ["assets", "Check dependencies", "Open the direct use count for a model or sound to find the scene or prefab that uses it."],
   ["playtest", "Test the level", "Run bots and inspect the heatmap. Change the seed for another route or keep it to compare edits."],
   ["profile", "Measure performance", "Capture 120 frames, set a baseline and measure again after one change. Compare the median and 95th percentile."],

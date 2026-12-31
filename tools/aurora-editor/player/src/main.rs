@@ -6,6 +6,7 @@ mod brush;
 mod land;
 mod models;
 mod play;
+mod shots;
 mod simulation;
 mod sounds;
 mod viewport;
@@ -122,6 +123,7 @@ struct Player {
     distance: f32,
     target: Vec3,
     orbit_override: bool,
+    shot_preview: Option<f32>,
     viewport: Viewport,
     gizmo: Gizmo,
     handles: [Option<[f32; 2]>; 3],
@@ -175,6 +177,7 @@ impl Player {
             distance: 12.6,
             target: Vec3::new(0.0, 1.48, 0.0),
             orbit_override: false,
+            shot_preview: None,
             viewport: Viewport::default(),
             gizmo: Gizmo::Move,
             handles: [None; 3],
@@ -221,18 +224,12 @@ impl Player {
                 self.yaw.cos() * self.pitch.cos(),
             ) * self.distance
                 * fit;
-        if self.playing && !self.orbit_override {
-            if let Some((matrix, component)) = evaluated.iter().find_map(|part| {
-                part.item
-                    .components
-                    .camera
-                    .map(|component| (part.matrix, component))
-            }) {
-                camera.position = matrix.transform_point3(Vec3::ZERO);
-                camera.target = camera.position + matrix.transform_vector3(Vec3::NEG_Z).normalize();
-                camera.up = matrix.transform_vector3(Vec3::Y).normalize();
-                camera.vertical_fov_radians = component.fov.to_radians();
-            }
+        if self.shot_preview.is_some() || (self.playing && !self.orbit_override) {
+            shots::frame(
+                &mut camera,
+                evaluated,
+                self.shot_preview.unwrap_or(self.time),
+            );
         }
         camera
     }
@@ -306,7 +303,17 @@ impl Player {
             _ => {}
         }
         self.drag = None;
+        self.shot_preview = None;
         match action {
+            "shot_preview" if !self.playing => {
+                let seconds: Option<f32> =
+                    serde_json::from_value(args.clone()).map_err(|e| e.to_string())?;
+                if seconds.is_some_and(|t| !(0.0..=3600.0).contains(&t)) {
+                    return Err("Preview time must be within 0–3600 seconds".into());
+                }
+                self.shot_preview = seconds;
+                Ok(())
+            }
             "import" => {
                 let name = args["name"].as_str().ok_or("Model name is missing")?;
                 let data = args["data"].as_str().ok_or("Model data is missing")?;
@@ -509,6 +516,7 @@ impl Player {
                 components: Components {
                     camera: Some(Camera {
                         fov: view.vertical_fov_radians.to_degrees(),
+                        shot: None,
                     }),
                     ..Components::default()
                 },
@@ -684,6 +692,7 @@ impl Player {
         self.time = 0.0;
         self.drag = None;
         self.orbit_override = false;
+        self.shot_preview = None;
         self.play = Play::default();
     }
 
@@ -692,6 +701,12 @@ impl Player {
         let size = ctx.renderer.camera.viewport();
         let pointer = input.mouse_position;
         self.pointer = pointer;
+        if self.shot_preview.is_some() {
+            if input.key_pressed(KeyCode::Escape) {
+                self.shot_preview = None;
+            }
+            return;
+        }
         if self.playing {
             if input.key_pressed(KeyCode::KeyR) && !input.control_down() {
                 self.reset_play();
@@ -1113,8 +1128,9 @@ impl Game for Player {
             self.prepare_simulation();
         }
         let scene = shown_scene(&self.editor, shown);
+        let scene_time = self.shot_preview.unwrap_or(self.time);
         let world = scene.world_transforms(
-            self.time,
+            scene_time,
             self.drag.as_ref().map(|drag| (drag.id, drag.preview)),
         );
         let size = ctx.renderer.camera.viewport();
@@ -1132,7 +1148,7 @@ impl Game for Player {
         ctx.renderer
             .set_spatial_antialiasing(self.editor.project().spatial_antialiasing);
         self.antialiasing_active = ctx.renderer.spatial_antialiasing();
-        let mut evaluated = self.editor.project().evaluate(scene, &world, self.time);
+        let mut evaluated = self.editor.project().evaluate(scene, &world, scene_time);
         let simulation = self.play.simulation.as_ref().filter(|_| self.playing);
         if let Some(simulation) = simulation {
             simulation.apply(&mut evaluated, ctx.time.alpha);
@@ -1149,7 +1165,9 @@ impl Game for Player {
         let player = simulation.and_then(|simulation| simulation.player());
         let shadow_center = match player {
             Some((position, _)) => position,
-            None if !self.playing || self.orbit_override => self.target,
+            None if self.shot_preview.is_none() && (!self.playing || self.orbit_override) => {
+                self.target
+            }
             None => {
                 let ahead = (camera.target - camera.position).normalize_or_zero();
                 camera.position + ahead * camera.position.length().clamp(4.0, SHADOW_EXTENT)
@@ -1187,7 +1205,7 @@ impl Game for Player {
             })
             .collect();
         // When a scene exceeds the light budget, keep the lights nearest the view.
-        let focus = if self.playing {
+        let focus = if self.playing || self.shot_preview.is_some() {
             camera.position
         } else {
             self.target
@@ -1206,7 +1224,8 @@ impl Game for Player {
         } else {
             0.0
         };
-        let show_overlays = self.authoring && !self.playing && self.overlays;
+        let show_overlays =
+            self.authoring && !self.playing && self.overlays && self.shot_preview.is_none();
         if show_overlays {
             self.viewport.draw_grid(ctx.renderer);
         }
@@ -1372,7 +1391,7 @@ impl Game for Player {
             json!({ "revision": self.editor.revision(), "scene": self.editor.scene().id,
                 "selection": self.editor.selected(), "playing": self.playing, "gizmo": self.gizmo,
                 "can_undo": self.editor.can_undo(), "can_redo": self.editor.can_redo(),
-                "dragging": self.drag.is_some(), "time": self.time, "error": self.error,
+                "shot_preview": self.shot_preview, "dragging": self.drag.is_some(), "time": self.time, "error": self.error,
                 "objects": self.editor.scene().entities.len(), "handles": self.handles,
                 "surface": self.surface, "rendered": self.rendered, "ray_shadows_active": self.rays_active,
                 "spatial_antialiasing_active": self.antialiasing_active,

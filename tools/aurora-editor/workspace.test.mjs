@@ -31,7 +31,7 @@ test("Lost Beacon can be searched by parent, trigger and component", async () =>
   assert.deepEqual(findObjects(entries, "player animation", project.startup).map(item => item.name), ["Explorer"]);
 });
 
-test("frame statistics use the middle pair, nearest-rank p95 and strict frame budget", () => {
+test("frame statistics use the middle pair, nearest-rank p95 and p99, and strict frame budget", () => {
   const rows = values => values.map(frame_ms => ({ frame_ms }));
   assert.equal(summarize([]), null);
   assert.equal(summarize(rows([30, 10])).median, 20);
@@ -40,6 +40,7 @@ test("frame statistics use the middle pair, nearest-rank p95 and strict frame bu
   const run = rows(Array.from({length: LIMIT}, (_, i) => LIMIT - i));
   const stats = summarize(run);
   assert.equal(stats.p95, 114);
+  assert.equal(stats.p99, 119);
   assert.equal(stats.median, 60.5);
   assert.equal(stats.last.frame_ms, 1);
   assert.equal(run[0].frame_ms, LIMIT);

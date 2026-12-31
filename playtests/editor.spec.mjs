@@ -755,3 +755,28 @@ test("Material Studio previews, excludes one coin and restores the group in one 
   await page.getByRole("button", {name:"Undo",exact:true}).click();
   await expect.poll(() => readProject(page)).toEqual(before);
 });
+
+test("camera track previews without changing the document and sequences in one Undo", async ({page}) => {
+  await ready(page);
+  const canvas = page.frameLocator("iframe").locator("canvas");
+  await canvas.press("Control+k");
+  const search = page.getByRole("combobox",{name:"Find object"});
+  await search.fill("#27");
+  await search.press("Enter");
+  await expect.poll(async () => (await readSelected(page))?.id).toBe(27);
+  await page.getByRole("button",{name:"Duplicate subtree"}).click();
+  const sequence = page.getByRole("button",{name:"Sequence all 2 cameras"});
+  await expect(sequence).toBeEnabled();
+  const before = await readProject(page);
+  await sequence.click();
+  const scrub = page.getByRole("slider",{name:"Preview time"});
+  await expect(scrub).toBeVisible();
+  const revision = (await readState(page)).revision;
+  await scrub.press("Shift+ArrowRight");
+  await expect.poll(async () => (await readState(page)).shot_preview).toBe(1);
+  await page.getByRole("button",{name:"Exit preview",exact:true}).click();
+  await expect.poll(async () => (await readState(page)).shot_preview).toBeNull();
+  expect((await readState(page)).revision).toBe(revision);
+  await page.getByRole("button",{name:"Undo",exact:true}).click();
+  await expect.poll(()=>readProject(page)).toEqual(before);
+});

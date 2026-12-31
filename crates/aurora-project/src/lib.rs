@@ -319,11 +319,24 @@ impl Default for Light {
 #[serde(deny_unknown_fields)]
 pub struct Camera {
     pub fov: f32,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub shot: Option<Shot>,
+}
+
+/// Arrival time and duration of the incoming blend, in scene seconds.
+#[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Shot {
+    pub at: f32,
+    pub blend: f32,
 }
 
 impl Default for Camera {
     fn default() -> Self {
-        Self { fov: 50.0 }
+        Self {
+            fov: 50.0,
+            shot: None,
+        }
     }
 }
 
@@ -963,6 +976,11 @@ fn validate_components(components: &Components) -> Result<(), String> {
         .is_some_and(|camera| !(15.0..=100.0).contains(&camera.fov))
     {
         return Err("Camera field of view must be 15–100 degrees".to_owned());
+    }
+    if let Some(shot) = components.camera.and_then(|camera| camera.shot) {
+        if !(0.0..=3600.0).contains(&shot.at) || !(0.0..=shot.at).contains(&shot.blend) {
+            return Err("Camera cue must be within 0–3600 seconds and blend within 0–cue".into());
+        }
     }
     if components
         .spin

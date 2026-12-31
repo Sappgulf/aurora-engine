@@ -185,7 +185,27 @@ are copied by value. Imported model textures are separate.
 
 The Inspector offers numeric transforms and editable Mesh, Directional light,
 Camera, and Spin components. Every object has a transform. The player uses the
-first authored camera and directional light in the active scene when present.
+first authored camera unless a camera track or player controls the view.
+The first directional light provides sunlight.
+
+### Camera track
+
+In the hierarchy, use **+ → Camera from view** at two or more angles.
+Select a scene camera. Under Camera in the Inspector, **Sequence all cameras**
+places them four seconds apart in scene order with two-second incoming blends.
+One Undo removes the batch. Or use **Add camera cue** on individual cameras.
+**Arrival** is when the new camera takes over. **Blend** is the time leading
+up to arrival. Zero cuts directly. The first shot holds from time zero and
+the last stays active. The first camera at a duplicate time wins. Project audit
+flags ties and blends longer than the gap between cues.
+
+Scrub **Preview time** to inspect camera position, rotation, lens and authored
+transforms without running physics. Left and right move 0.1 seconds, or one
+second with Shift. **Exit preview** restores the orbit view. Play or export
+a scene without a player for automatic playback. A player camera takes
+priority, reduced motion holds scene time at zero, and prefab instances
+cannot insert track cues. Older builds cannot read the optional shot field.
+Keep a separate copy before sharing projects with older editors.
 
 ### Mac app
 
@@ -286,9 +306,12 @@ Lost Beacon test, choose 40 minutes and seed 4.
 
 **Library → Profiler** measures observed frame intervals. Capture 120 frames,
 choose **Set baseline**, change a setting, and capture again. The dotted line
-shows the baseline. Negative median or 95th-percentile differences mean shorter
+shows the baseline. Negative median, P95 or P99 differences mean shorter
 frame times. Keep the camera and viewport size consistent. Changing the scene,
-project revision or render resolution during sampling ends the capture.
+project revision, shot preview time or render resolution during sampling ends
+the capture. The slowest frame includes CPU phase timings. Where GPU timestamp
+queries are available the panel shows the latest shadow, mesh, sprite and
+post-processing measurements. Readbacks can lag the displayed frame.
 **Save JSON** includes the observed frames and any baseline. Partial captures
 can be saved but cannot become a baseline. Captures stay in the editor window
 when switching panels and disappear when the window reloads.

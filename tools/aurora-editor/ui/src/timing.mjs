@@ -8,7 +8,9 @@ export function summarize(rows) {
   return {
     median: times.length % 2 ? times[middle] : (times[middle - 1] + times[middle]) / 2,
     p95: times[Math.ceil(times.length * .95) - 1],
+    p99: times[Math.ceil(times.length * .99) - 1],
     peak: times.at(-1),
+    slowest: rows.find(row => row.frame_ms === times.at(-1)),
     overBudget: times.filter(time => time > BUDGET).length,
     last: rows.at(-1),
   };
@@ -17,7 +19,7 @@ export function summarize(rows) {
 // A change during warm-up is harmless. Once sampling starts, keep the
 // original render settings and document revision together in one run.
 export function captureKey(state) {
-  return JSON.stringify([state.scene, state.play?.scene, state.revision, state.playing, state.surface, state.rendered,
+  return JSON.stringify([state.scene, state.play?.scene, state.revision, state.playing, state.shot_preview, state.surface, state.rendered,
     state.ray_shadows_active, state.spatial_antialiasing_active]);
 }
 

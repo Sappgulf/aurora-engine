@@ -8,6 +8,7 @@ import { ColorField, Field, Toggle, VectorField } from "./fields.jsx";
 import { componentNames, defaults, gameplay, looks, shapeNames, studioLook } from "./catalog.js";
 import { BrushBar, ComponentFields, newLandscape } from "./components.jsx";
 import { MaterialDialog } from "./materials.jsx";
+import { ShotTrack } from "./shots.jsx";
 import { LayoutDialog } from "./layout.jsx";
 import { Icon } from "./icons.jsx";
 import { Playtest } from "./playtest.jsx";
@@ -134,7 +135,7 @@ function SceneTree({ objects, selected, choose, disabled, query = "" }) {
   return <ul className="tree">{branch(null, 0)}</ul>;
 }
 
-function Inspector({ openMaterial, openLayout, entity, scene, scenes, edit, send, brush, disabled, assets, sounds, prefabs, openPrefab, duplicable, viewingPrefab, playing }) {
+function Inspector({ preview, hasPlayer, openMaterial, openLayout, entity, scene, scenes, edit, send, brush, disabled, assets, sounds, prefabs, openPrefab, duplicable, viewingPrefab, playing }) {
   const [copied, setCopied] = useState(null);
   const [part, setPart] = useState("all");
   const [linked, setLinked] = useState(false);
@@ -230,6 +231,8 @@ function Inspector({ openMaterial, openLayout, entity, scene, scenes, edit, send
             onClick={openMaterial}><Icon name="tune" size={14}/> Material Studio…</button>}
           <ComponentFields type={type} value={value} scenes={scenes?.filter((item) => item.id !== scene.id)} disabled={disabled} change={(next) => component(type, next)}
             objects={scene.entities} sounds={sounds} brush={brush} send={send} />
+          {type === "camera" && !viewingPrefab && <ShotTrack scene={scene} entity={entity} send={send}
+            disabled={disabled || playing} hasPlayer={hasPlayer} preview={preview}/>}
           {type !== "terrain" && <button className="text-button" type="button" disabled={disabled} onClick={() => component(type, null)}>Remove {componentNames[type].toLowerCase()}</button>}
         </div>
       </details>)}
@@ -384,7 +387,7 @@ function EditorApp() {
       setPendingView(previous => previous && (next.error || (next.scene === previous.scene
         && (previous.entity == null || next.selection === previous.entity))) ? null : previous);
       {
-        setStatus((previous) => previous && ["revision", "scene", "selection", "playing", "gizmo", "can_undo", "can_redo", "error", "ray_shadows_active", "spatial_antialiasing_active", "snapping", "profiling", "surface", "rendered", "overlays", "brush", "bots"].every((key) => JSON.stringify(previous[key]) === JSON.stringify(next[key])) ? previous : next);
+        setStatus((previous) => previous && ["revision", "scene", "shot_preview", "selection", "playing", "gizmo", "can_undo", "can_redo", "error", "ray_shadows_active", "spatial_antialiasing_active", "snapping", "profiling", "surface", "rendered", "overlays", "brush", "bots"].every((key) => JSON.stringify(previous[key]) === JSON.stringify(next[key])) ? previous : next);
       }
     }, 40);
     return () => clearInterval(interval);
@@ -696,7 +699,8 @@ function EditorApp() {
               if ((event.metaKey || event.ctrlKey) && event.key.toLowerCase() === "d") {event.preventDefault(); setQuery("");}
             }, {capture:true});
           }} />
-          <div className="viewport-tools" role="group" aria-label="Gizmo">
+          {status?.shot_preview != null ? <button className="shot-exit" type="button" onClick={()=>send("shot_preview",null)}>
+            Exit preview · {status.shot_preview.toFixed(2)}s</button> : <div className="viewport-tools" role="group" aria-label="Gizmo">
             {["move","rotate","scale"].map((name,i)=><button type="button" key={name}
               aria-label={name[0].toUpperCase()+name.slice(1)} title={`${name[0].toUpperCase()+name.slice(1)} (${["W","E","R"][i]})`}
               aria-pressed={status?.gizmo===name} disabled={editingDisabled} onClick={()=>send("gizmo",name)}><Icon name={name} size={17}/></button>)}
@@ -710,9 +714,9 @@ function EditorApp() {
             </select>}
             {snapping?.enabled && <button type="button" className="snap-toggle" aria-label="Snap to surfaces" title="Also pull moved objects flush against their neighbors"
               aria-pressed={snapping.faces} disabled={editingDisabled} onClick={() => send("snap", {...snapping, faces: !snapping.faces})}><Icon name="cube" size={15}/></button>}
-          </div>
+          </div>}
           {status?.brush && !status.playing && selected?.components.terrain && <BrushBar brush={status.brush} send={send} />}
-          <div className="viewport-hint"><span className="view-mode-dot"/> {status?.play?.player ? <>Playing <span className="hint-separator">/</span> WASD move · Space jump · F use · Drag look · R restart · Esc stop · Edits apply live</> : <>{status?.playing?"Scene camera":"Perspective"} <span className="hint-separator">/</span> RMB orbit · MMB pan · Scroll zoom</>}</div>
+          {status?.shot_preview == null && <div className="viewport-hint"><span className="view-mode-dot"/> {status?.play?.player ? <>Playing <span className="hint-separator">/</span> WASD move · Space jump · F use · Drag look · R restart · Esc stop · Edits apply live</> : <>{status?.playing?"Scene camera":"Perspective"} <span className="hint-separator">/</span> RMB orbit · MMB pan · Scroll zoom</>}</div>}
         </div>
         <section className="prefabs" aria-label="Project library">
           <div className="pane-title">
@@ -782,7 +786,7 @@ function EditorApp() {
         </section>
       </main>
 
-      <Inspector openLayout={() => openPreview("layout")} openMaterial={() => openPreview("material")} entity={viewBlocked ? null : selected} scene={scene} scenes={project?.scenes} edit={edit} send={send} brush={status?.brush} playing={status?.playing} disabled={locked} sounds={project?.sounds}
+      <Inspector preview={status?.shot_preview} hasPlayer={hasPlayer} openLayout={() => openPreview("layout")} openMaterial={() => openPreview("material")} entity={viewBlocked ? null : selected} scene={scene} scenes={project?.scenes} edit={edit} send={send} brush={status?.brush} playing={status?.playing} disabled={locked} sounds={project?.sounds}
         assets={project?.assets} prefabs={project?.prefabs} openPrefab={(id) => send("prefab", id)} duplicable={duplicable} viewingPrefab={Boolean(activePrefab) || pendingView !== null} />
     </div>
     <footer className="statusbar">
@@ -811,6 +815,14 @@ function EditorApp() {
         requestAnimationFrame(() => frame.current?.contentDocument?.querySelector("canvas")?.focus());
       }} />}
     {dialog === "tour" && <TourDialog close={() => setDialog(null)} visit={panel => {
+      if (panel === "shots") {
+        setDialog(null);
+        setWideView(false);
+        const camera = scene?.entities.find(item => item.components.camera);
+        if (camera && !editingDisabled && !activePrefab) send("reveal",[scene.id,camera.id]);
+        else setNotice("In a scene, stop Play and use Camera from view in the hierarchy.");
+        return;
+      }
       if (panel === "materials") {
         if (selected?.components.mesh && !editingDisabled && !viewBlocked) {
           openPreview("material");

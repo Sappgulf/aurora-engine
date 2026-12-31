@@ -52,7 +52,7 @@ export function Profiler({ childWindow, active, status, download }) {
           if (warm++ >= 6) {
             key ??= captureKey(state);
             current.current.push({ ...row, scene: state.play?.scene ?? state.scene, revision: state.revision,
-              playing: state.playing, surface: state.surface, rendered: state.rendered });
+              playing: state.playing, shot_preview: state.shot_preview ?? null, surface: state.surface, rendered: state.rendered });
             if (current.current.length % 8 === 0) setRows([...current.current]);
             if (current.current.length >= LIMIT) { finish("Capture complete."); return; }
           }
@@ -87,6 +87,7 @@ export function Profiler({ childWindow, active, status, download }) {
   const summary = summarize(rows);
   const last = summary?.last;
   const gpu = last?.gpu_passes_ms;
+  const slowest = summary?.slowest;
   const delta = (field) => {
     if (!reference || !summary || recording || rows.length !== LIMIT || rows === baseline) return null;
     const diff = summary[field] - reference[field];
@@ -116,19 +117,26 @@ export function Profiler({ childWindow, active, status, download }) {
       <dl aria-label="Observed frame timing">
         <div><dt>Median frame</dt><dd>{ms(summary?.median)}{delta("median")}</dd></div>
         <div><dt>95th percentile</dt><dd>{ms(summary?.p95)}{delta("p95")}</dd></div>
+        <div><dt>99th percentile</dt><dd>{ms(summary?.p99)}{delta("p99")}</dd></div>
         <div><dt>Over 16.7 ms</dt><dd>{summary ? `${summary.overBudget} / ${rows.length}` : "—"}</dd></div>
       </dl>
       <dl aria-label="Renderer diagnostics">
         <div><dt>Mesh draws / culled</dt><dd>{last ? `${last.mesh_draw_calls} / ${last.culled_meshes}` : "—"}</dd></div>
         <div><dt>CPU submit</dt><dd>{ms(last?.render_cpu_ms)}</dd></div>
-        <div><dt>GPU passes</dt><dd>{gpu ? `${ms(gpu.mesh)} mesh` : "Unavailable"}</dd></div>
+        <div><dt>Slowest frame</dt><dd>{ms(summary?.peak)}</dd></div>
         <div><dt>Internal resolution</dt><dd>{(last?.rendered ?? status?.rendered)?.join(" × ") || "—"}</dd></div>
         <div><dt>Object uploads</dt><dd>{last?.object_uniform_uploads ?? "—"}</dd></div>
         <div><dt>Shadow cache</dt><dd>{last ? last.ray_shadows_active ? "Ray traced" : last.shadow_cache_hit ? "Reused" : "Updated" : "—"}</dd></div>
         <div><dt>Spatial AA</dt><dd>{last ? last.spatial_aa_active ? "Active" : "Off" : "—"}</dd></div>
       </dl>
-      {reference && <p className="profile-note">Dotted baseline · Scene #{reference.last.scene} · {reference.last.rendered?.join(" × ")} · Median {ms(reference.median)} · P95 {ms(reference.p95)}. Negative changes are faster.</p>}
-      <p className="profile-note">Wall-clock frame intervals · 60 FPS guide · Renderer values reflect the last frame.</p>
+      {gpu && <dl aria-label="Latest GPU timings">
+        {[["shadow","Shadows"],["mesh","Meshes"],["sprites","Sprites"],["post","Post effects"]].map(([key,label])=>
+          <div key={key}><dt>{label}</dt><dd>{ms(gpu[key])}</dd></div>)}
+      </dl>}
+      <p className="profile-note">{gpu ? "GPU timings are asynchronous. Missing passes show a dash." : "GPU timings unavailable."}</p>
+      {slowest && <p className="profile-note">Slowest frame #{slowest.frame} · Fixed update {ms(slowest.fixed_cpu_ms)} · Update {ms(slowest.update_cpu_ms)} · CPU submit {ms(slowest.render_cpu_ms)}</p>}
+      {reference && <p className="profile-note">Dotted baseline · Scene #{reference.last.scene} · {reference.last.rendered?.join(" × ")} · Median {ms(reference.median)} · P95 {ms(reference.p95)} · P99 {ms(reference.p99)}. Negative changes are faster.</p>}
+      <p className="profile-note">Wall-clock frame intervals · 60 FPS guide · Draw counts and resolution reflect the last frame.</p>
     </section>
   </div>;
 }

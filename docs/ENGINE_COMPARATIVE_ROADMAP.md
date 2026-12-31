@@ -7,13 +7,28 @@ with understandable costs and verifiable behavior across those targets. Unreal
 and Godot are much broader, mature ecosystems; the following is a roadmap of
 specific practices to adapt, not a feature-count contest.
 
+## Editor comparison and priorities
+
+| Workflow | Reference | Current Aurora behavior | Next acceptance test |
+| --- | --- | --- | --- |
+| Cinematics | [Unreal camera cuts](https://dev.epicgames.com/documentation/en-us/unreal-engine/cinematic-camera-cut-track-in-unreal-engine) blend between cameras and gameplay. [Godot Camera3D](https://docs.godotengine.org/en/stable/classes/class_camera3d.html) can become the current camera. | Scene shots support lens changes, timed cuts, eased transitions and scrubbing. A player takes priority. Each camera has one cue. | A skippable intro hands back player input and camera control exactly once, including after restart. |
+| Profiling | [Unreal Insights](https://dev.epicgames.com/documentation/en-us/unreal-engine/unreal-insights-in-unreal-engine) has CPU and GPU tracks. [Godot Visual Profiler](https://docs.godotengine.org/en/stable/tutorials/scripting/debug/debugger_panel.html) separates CPU and GPU rendering costs. | The editor locates the slowest observed frame and displays its CPU phases. GPU pass readback is asynchronous and can repeat. | Record the originating GPU frame number. Match samples to frames and show missing data without counting a repeated readback twice. |
+| Large environments | [Unreal World Partition](https://dev.epicgames.com/documentation/en-us/unreal-engine/world-partition-in-unreal-engine) streams nearby cells. [Godot visibility ranges](https://docs.godotengine.org/en/stable/tutorials/3d/visibility_ranges.html) support distance-based detail groups. | Aurora evaluates a whole scene before renderer culling. Culling alone leaves memory and scene evaluation costs. | First build distance-based groups with separate enter and exit distances. Replay the same camera path and compare visible draws, shadows, memory and P95 with fixed resolution. Then test loading and unloading cells under rapid direction changes. |
+| Character motion | [Unreal Blend Spaces](https://dev.epicgames.com/documentation/en-us/unreal-engine/blend-spaces-in-unreal-engine) and [Godot AnimationTree](https://docs.godotengine.org/en/stable/tutorials/animation/animation_tree.html) blend clips from parameter values. | Aurora already poses imported rigs and fades between locomotion clips over 0.18 seconds. The Inspector exposes named clips and speed. | Add speed-driven blending with synchronized footfalls. Measure foot sliding through acceleration, stopping and reversal on two rigs. |
+
+Prioritize large-scene measurements before increasing object limits. Use a
+saved track for a repeatable camera path with the same render size and scene.
+Then tackle character blending and skippable camera handoffs. For an editor
+advantage, keep before/after captures, asset references and reversible edits
+accessible from one project without an external profiling session.
+
 ## What the established engines do well
 
 | Domain | Established practice | Aurora opportunity and acceptance test |
 | --- | --- | --- |
 | Image stability | Unreal separates spatial and temporal antialiasing/reconstruction; Godot exposes screen-space AA, MSAA and rendering scale controls. | Start with portable single-frame edge AA, mip filtering and explicit scene scale. Compare the same camera/render dimensions with AA on/off using actual pixels and frame statistics. Temporal reconstruction needs motion vectors, jitter history and disocclusion validation before it can be claimed. |
 | Detailed scenes | Unreal Nanite manages geometry detail dynamically; Godot frustum/occlusion culling, LOD and MultiMesh address visibility and instance overhead. | Preserve conservative culling; cache unchanged shadow/caster data; next add instancing and screen-error LOD with off-camera shadow correctness. Demonstrate reduced draws/uploads against the same reference scene, not a lower-quality substitute. |
-| Lighting | Unreal Lumen combines multiple tracing strategies for dynamic indirect light and reflections; its performance guide makes cache invalidation and quality budgets explicit. | Aurora has directional raster/triangle ray shadows and a simple material/lighting model. Improve material maps, color-space correctness and shadow stability first. Introduce punctual lights, reflection/environment probes and indirect-light techniques as separate measured milestones. No Lumen-equivalent claim. |
+| Lighting | Unreal Lumen combines multiple tracing strategies for dynamic indirect light and reflections; its performance guide makes cache invalidation and quality budgets explicit. | Aurora has directional raster/triangle ray shadows and a simple material/lighting model. Improve material maps, color-space correctness and shadow stability first. Point lights are available. Measure reflection probes and indirect lighting separately. No Lumen-equivalent claim. |
 | Physics | Unreal substeps simulation under variable frame time; Godot decouples rendering and fixed physics ticks via interpolation. | Keep fixed simulation steps deterministic; add 3D static queries, validated shape casts and precise triangle picking. Next: interpolation/teleport contract and dynamic rigid-body integration with fixed replay, contact/stack and tunneling tests. An AABB index is not a rigid-body solver. |
 | Authoring | Godot's scene/resource ownership, instance workflow and property Inspector, alongside Unreal's profiling/configuration workflows, make complex projects tractable. | Use reusable scene/prefab sources, stable asset identity, reversible duplicate/edit operations, snapping and measured on-demand profiler UI. Keep native and browser exports derived from the same authored document and validate each from a clean project. |
 
@@ -58,10 +73,10 @@ specific practices to adapt, not a feature-count contest.
 - Short-term quality: stable spatial AA, color-correct texture mips, shadow and
   uniform caching, 3D queries, scene editing precision, opt-in live profiling.
 - Next: GPU instanced draws, material texture channels (normal, roughness,
-  metalness), light/environment probes, camera and object interpolation,
+  metalness), light/environment probes, gameplay camera handoffs and object interpolation,
   triangle acceleration structures for high-detail meshes, scene/physics
   authoring components, project templates.
-- Later: animated glTF/rigs, a tested 3D dynamic rigid-body backend with joints
+- Later: editable glTF blend spaces, a tested 3D dynamic rigid-body backend with joints
   and continuous collision, streaming/LOD and spatial occlusion, temporal image
   reconstruction with history validation, broader lighting, audio bus/plugin
   authoring and import-cache automation. Each becomes a scoped project with
