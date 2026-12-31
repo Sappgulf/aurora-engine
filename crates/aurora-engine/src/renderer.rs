@@ -13,6 +13,7 @@ use crate::camera::Camera2D;
 #[cfg(feature = "3d")]
 use crate::camera3d::Camera3D;
 use crate::color::Color;
+use crate::gpu_timing::{GpuPassTimings, GpuTimer};
 #[cfg(feature = "3d")]
 use crate::mesh3d::{GpuMesh, Material3D, Mesh3D};
 use crate::post::{PostFxSettings, PostPipeline, PostUniforms, ScreenLight, MAX_POINT_LIGHTS};
@@ -78,6 +79,11 @@ pub struct RenderStats {
     pub dropped_lights: usize,
     /// CPU time spent encoding and presenting the most recent frame.
     pub cpu_frame_ms: f32,
+    /// CPU time staging sprite buffer writes into the GPU queue.
+    pub sprite_upload_cpu_ms: f32,
+    pub gpu_passes: Option<GpuPassTimings>,
+    pub mesh_draw_calls: usize,
+    pub shadow_draw_calls: usize,
     pub staged_vertices: usize,
     pub staged_indices: usize,
     pub sprite_upload_bytes: usize,
@@ -90,11 +96,6 @@ fn admit_bounded<T>(queue: &mut Vec<T>, item: T, limit: usize, dropped: &mut usi
     } else {
         *dropped = dropped.saturating_add(1);
     }
-}
-
-fn take_with_capacity<T>(queue: &mut Vec<T>) -> Vec<T> {
-    let capacity = queue.capacity();
-    std::mem::replace(queue, Vec::with_capacity(capacity))
 }
 
 /// A colored radial light composed over the HDR scene before bloom.
@@ -209,6 +210,7 @@ impl Default for SkySettings {
 #[cfg(feature = "3d")]
 struct QueuedMesh3D {
     mesh: Mesh3DHandle,
+    base_color_texture: Option<TextureHandle>,
     transform: Mat4,
     material: Material3D,
 }
@@ -218,6 +220,7 @@ struct QueuedMesh3D {
 #[cfg(feature = "3d")]
 #[derive(Debug, Clone, Copy)]
 struct Scene3DState {
+    camera_configured: bool,
     view_proj: Mat4,
     camera_pos: Vec3,
     light_dir: Vec3,
@@ -229,6 +232,7 @@ struct Scene3DState {
 impl Default for Scene3DState {
     fn default() -> Self {
         Self {
+            camera_configured: false,
             view_proj: Mat4::IDENTITY,
             camera_pos: Vec3::ZERO,
             light_dir: Vec3::new(-0.4, -1.0, -0.3).normalize(),
@@ -252,6 +256,8 @@ struct Scene3DUniform {
     sky_horizon: [f32; 4],
     // x = shadows enabled, y = depth bias, z = shadow texel size
     shadow_params: [f32; 4],
+    // x = environment intensity, y = exposure multiplier
+    environment: [f32; 4],
 }
 
 #[cfg(feature = "3d")]
@@ -259,6 +265,7 @@ struct Scene3DUniform {
 #[derive(Clone, Copy, bytemuck::Pod, bytemuck::Zeroable)]
 struct Object3DUniform {
     model: [[f32; 4]; 4],
+    normal_model: [[f32; 4]; 4],
     base_color: [f32; 4],
     emissive: [f32; 4],
     metallic_roughness: [f32; 4],
@@ -393,6 +400,8 @@ pub struct Renderer {
     /// scale-factor event before the next resize event.
     scale_factor: f64,
     stats: RenderStats,
+    gpu_timer: Option<GpuTimer>,
+    frames_rendered: u64,
     #[allow(dead_code)]
     window: Arc<Window>,
 
@@ -423,6 +432,12 @@ pub struct Renderer {
     mesh3d_queue: Vec<QueuedMesh3D>,
     #[cfg(feature = "3d")]
     mesh3d_scene: Scene3DState,
+    #[cfg(feature = "3d")]
+    environment_intensity: f32,
+    #[cfg(feature = "3d")]
+    exposure: f32,
+    #[cfg(feature = "3d")]
+    mesh3d_white_texture: Texture,
     // Directional-light shadow map (depth-only pass + comparison sampling)
     #[cfg(feature = "3d")]
     #[allow(dead_code)]
@@ -619,6 +634,7 @@ fn build_mesh3d_pipeline(
     scene_bgl: &wgpu::BindGroupLayout,
     object_bgl: &wgpu::BindGroupLayout,
     shadow_bgl: &wgpu::BindGroupLayout,
+    texture_bgl: &wgpu::BindGroupLayout,
     source: &str,
 ) -> wgpu::RenderPipeline {
     let shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
@@ -627,7 +643,7 @@ fn build_mesh3d_pipeline(
     });
     let layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
         label: Some("Mesh3D PL"),
-        bind_group_layouts: &[scene_bgl, object_bgl, shadow_bgl],
+        bind_group_layouts: &[scene_bgl, object_bgl, shadow_bgl, texture_bgl],
         push_constant_ranges: &[],
     });
     device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
@@ -832,7 +848,7 @@ impl Renderer {
             .request_device(
                 &wgpu::DeviceDescriptor {
                     label: Some("Aurora Device"),
-                    required_features: wgpu::Features::empty(),
+                    required_features: adapter.features() & wgpu::Features::TIMESTAMP_QUERY,
                     required_limits: if cfg!(target_arch = "wasm32") {
                         wgpu::Limits::downlevel_webgl2_defaults().using_resolution(adapter.limits())
                     } else {
@@ -1140,16 +1156,34 @@ impl Renderer {
             let mesh3d_scene_bgl =
                 device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
                     label: Some("Mesh3D Scene BGL"),
-                    entries: &[wgpu::BindGroupLayoutEntry {
-                        binding: 0,
-                        visibility: wgpu::ShaderStages::VERTEX | wgpu::ShaderStages::FRAGMENT,
-                        ty: wgpu::BindingType::Buffer {
-                            ty: wgpu::BufferBindingType::Uniform,
-                            has_dynamic_offset: false,
-                            min_binding_size: None,
+                    entries: &[
+                        wgpu::BindGroupLayoutEntry {
+                            binding: 0,
+                            visibility: wgpu::ShaderStages::VERTEX | wgpu::ShaderStages::FRAGMENT,
+                            ty: wgpu::BindingType::Buffer {
+                                ty: wgpu::BufferBindingType::Uniform,
+                                has_dynamic_offset: false,
+                                min_binding_size: None,
+                            },
+                            count: None,
                         },
-                        count: None,
-                    }],
+                        wgpu::BindGroupLayoutEntry {
+                            binding: 1,
+                            visibility: wgpu::ShaderStages::FRAGMENT,
+                            ty: wgpu::BindingType::Texture {
+                                sample_type: wgpu::TextureSampleType::Float { filterable: true },
+                                view_dimension: wgpu::TextureViewDimension::D2,
+                                multisampled: false,
+                            },
+                            count: None,
+                        },
+                        wgpu::BindGroupLayoutEntry {
+                            binding: 2,
+                            visibility: wgpu::ShaderStages::FRAGMENT,
+                            ty: wgpu::BindingType::Sampler(wgpu::SamplerBindingType::Filtering),
+                            count: None,
+                        },
+                    ],
                 });
             let mesh3d_scene_buffer = device.create_buffer(&wgpu::BufferDescriptor {
                 label: Some("Mesh3D Scene UB"),
@@ -1157,13 +1191,32 @@ impl Renderer {
                 usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
                 mapped_at_creation: false,
             });
+            let probe = crate::environment::studio_probe(&device, &queue);
+            let probe_sampler = device.create_sampler(&wgpu::SamplerDescriptor {
+                label: Some("Studio environment sampler"),
+                address_mode_u: wgpu::AddressMode::Repeat,
+                mag_filter: wgpu::FilterMode::Linear,
+                min_filter: wgpu::FilterMode::Linear,
+                mipmap_filter: wgpu::FilterMode::Linear,
+                ..Default::default()
+            });
             let mesh3d_scene_bind_group = device.create_bind_group(&wgpu::BindGroupDescriptor {
                 label: Some("Mesh3D Scene BG"),
                 layout: &mesh3d_scene_bgl,
-                entries: &[wgpu::BindGroupEntry {
-                    binding: 0,
-                    resource: mesh3d_scene_buffer.as_entire_binding(),
-                }],
+                entries: &[
+                    wgpu::BindGroupEntry {
+                        binding: 0,
+                        resource: mesh3d_scene_buffer.as_entire_binding(),
+                    },
+                    wgpu::BindGroupEntry {
+                        binding: 1,
+                        resource: wgpu::BindingResource::TextureView(&probe),
+                    },
+                    wgpu::BindGroupEntry {
+                        binding: 2,
+                        resource: wgpu::BindingResource::Sampler(&probe_sampler),
+                    },
+                ],
             });
 
             let mesh3d_object_bgl =
@@ -1238,7 +1291,12 @@ impl Renderer {
             });
             let mesh3d_layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
                 label: Some("Mesh3D PL"),
-                bind_group_layouts: &[&mesh3d_scene_bgl, &mesh3d_object_bgl, &mesh3d_shadow_bgl],
+                bind_group_layouts: &[
+                    &mesh3d_scene_bgl,
+                    &mesh3d_object_bgl,
+                    &mesh3d_shadow_bgl,
+                    &texture_bind_group_layout,
+                ],
                 push_constant_ranges: &[],
             });
             let mesh3d_pipeline = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
@@ -1436,6 +1494,20 @@ impl Renderer {
             surface_format
         );
 
+        #[cfg(feature = "3d")]
+        let mesh3d_white_texture = Texture::from_rgba(
+            &GpuContext {
+                device: &device,
+                queue: &queue,
+                texture_bind_group_layout: &texture_bind_group_layout,
+                sprite_sampler: &sprite_sampler,
+            },
+            1,
+            1,
+            &[255; 4],
+            "Opaque white material",
+        );
+        let gpu_timer = GpuTimer::new(&device, &queue);
         Ok(Self {
             surface,
             device,
@@ -1479,6 +1551,8 @@ impl Renderer {
             camera,
             scale_factor,
             stats: RenderStats::default(),
+            gpu_timer,
+            frames_rendered: 0,
             window,
 
             #[cfg(feature = "3d")]
@@ -1505,6 +1579,12 @@ impl Renderer {
             mesh3d_queue: Vec::new(),
             #[cfg(feature = "3d")]
             mesh3d_scene: Scene3DState::default(),
+            #[cfg(feature = "3d")]
+            environment_intensity: 0.0,
+            #[cfg(feature = "3d")]
+            exposure: 1.0,
+            #[cfg(feature = "3d")]
+            mesh3d_white_texture,
             #[cfg(feature = "3d")]
             shadow_texture,
             #[cfg(feature = "3d")]
@@ -1775,6 +1855,7 @@ impl Renderer {
     /// Sets the camera used by the mesh pipeline for the next `render` call.
     #[cfg(feature = "3d")]
     pub fn set_camera3d(&mut self, camera: &Camera3D) {
+        self.mesh3d_scene.camera_configured = true;
         self.mesh3d_scene.view_proj = camera.view_projection();
         self.mesh3d_scene.camera_pos = camera.position;
     }
@@ -1828,6 +1909,18 @@ impl Renderer {
     #[cfg(feature = "3d")]
     pub fn sky_settings(&self) -> SkySettings {
         self.sky
+    }
+
+    /// Sets the studio environment light and the linear 3D exposure
+    /// multiplier. An intensity of zero uses the legacy hemispheric ambient.
+    #[cfg(feature = "3d")]
+    pub fn set_studio_lighting(&mut self, intensity: f32, exposure: f32) {
+        if intensity.is_finite() {
+            self.environment_intensity = intensity.clamp(0.0, 8.0);
+        }
+        if exposure.is_finite() {
+            self.exposure = exposure.clamp(0.0625, 16.0);
+        }
     }
 
     /// Points [`Renderer::reload_shaders`] at a directory of WGSL overrides.
@@ -1937,6 +2030,7 @@ impl Renderer {
                     &scene_bgl,
                     &object_bgl,
                     &shadow_bgl,
+                    &texture_bgl,
                     &mesh_source,
                 )
             }) {
@@ -2007,9 +2101,22 @@ impl Renderer {
     /// Queues a mesh instance for the next frame (call during `on_update`).
     #[cfg(feature = "3d")]
     pub fn queue_mesh3d(&mut self, mesh: Mesh3DHandle, transform: Mat4, material: Material3D) {
-        if mesh.0 < self.meshes3d.len() {
+        self.queue_textured_mesh3d(mesh, transform, material, None);
+    }
+
+    /// Queues a mesh with a registered sRGB base-color map on UV set zero.
+    #[cfg(feature = "3d")]
+    pub fn queue_textured_mesh3d(
+        &mut self,
+        mesh: Mesh3DHandle,
+        transform: Mat4,
+        material: Material3D,
+        base_color_texture: Option<TextureHandle>,
+    ) {
+        if mesh.0 < self.meshes3d.len() && transform.is_finite() {
             self.mesh3d_queue.push(QueuedMesh3D {
                 mesh,
+                base_color_texture,
                 transform,
                 material: material.sanitized(),
             });
@@ -2060,6 +2167,10 @@ impl Renderer {
 
     pub fn render(&mut self, elapsed: f32) -> Result<(), wgpu::SurfaceError> {
         let frame_started = InstantCompat::now();
+        self.frames_rendered = self.frames_rendered.wrapping_add(1);
+        if let Some(timer) = self.gpu_timer.as_mut() {
+            timer.poll(&self.device);
+        }
         let vp: Mat4 = self.camera.view_projection();
         self.queue.write_buffer(
             &self.camera_buffer,
@@ -2068,11 +2179,15 @@ impl Renderer {
         );
 
         #[cfg(feature = "3d")]
-        let mesh3d_queue = std::mem::take(&mut self.mesh3d_queue);
+        let mut mesh3d_queue = std::mem::take(&mut self.mesh3d_queue);
         #[cfg(feature = "3d")]
         let shadows_active = self.shadow.enabled && !mesh3d_queue.is_empty();
         #[cfg(feature = "3d")]
-        {
+        let mesh_pass_active = self.mesh3d_scene.camera_configured || !mesh3d_queue.is_empty();
+        #[cfg(not(feature = "3d"))]
+        let mesh_pass_active = false;
+        #[cfg(feature = "3d")]
+        if mesh_pass_active {
             let scene = &self.mesh3d_scene;
             let scene_uniform = Scene3DUniform {
                 view_proj: scene.view_proj.to_cols_array_2d(),
@@ -2113,6 +2228,7 @@ impl Renderer {
                     1.0 / self.shadow.map_size.max(1) as f32,
                     0.0,
                 ],
+                environment: [self.environment_intensity, self.exposure, 0.0, 0.0],
             };
             self.queue.write_buffer(
                 &self.mesh3d_scene_buffer,
@@ -2131,7 +2247,14 @@ impl Renderer {
 
             self.ensure_mesh3d_object_capacity(mesh3d_queue.len());
             for (i, item) in mesh3d_queue.iter().enumerate() {
+                let inverse = item.transform.inverse();
+                let normal_model = if inverse.is_finite() {
+                    inverse.transpose()
+                } else {
+                    Mat4::IDENTITY
+                };
                 let object_uniform = Object3DUniform {
+                    normal_model: normal_model.to_cols_array_2d(),
                     model: item.transform.to_cols_array_2d(),
                     base_color: [
                         item.material.base_color.r,
@@ -2178,8 +2301,8 @@ impl Renderer {
                 .total_cmp(&b.sprite.z)
                 .then_with(|| a.texture.0.cmp(&b.texture.0))
         });
-        let mut queue = take_with_capacity(&mut self.draw_queue);
-        let mut lights = take_with_capacity(&mut self.light_queue);
+        let mut queue = std::mem::take(&mut self.draw_queue);
+        let mut lights = std::mem::take(&mut self.light_queue);
         let composed_lights = lights.len().min(self.quality.light_budget());
         self.stats = RenderStats {
             queued_sprites: queue.len(),
@@ -2193,6 +2316,10 @@ impl Renderer {
             composed_lights,
             dropped_lights: self.dropped_lights,
             cpu_frame_ms: 0.0,
+            sprite_upload_cpu_ms: 0.0,
+            gpu_passes: self.gpu_timer.as_ref().and_then(GpuTimer::latest),
+            mesh_draw_calls: 0,
+            shadow_draw_calls: 0,
             staged_vertices: 0,
             staged_indices: 0,
             sprite_upload_bytes: 0,
@@ -2279,6 +2406,7 @@ impl Renderer {
         self.stats.sprite_upload_bytes = vertex_bytes.saturating_add(index_bytes);
 
         if !self.stage_vertices.is_empty() {
+            let upload_started = InstantCompat::now();
             self.queue.write_buffer(
                 self.batch.vertex_buffer(),
                 0,
@@ -2289,6 +2417,7 @@ impl Renderer {
                 0,
                 bytemuck::cast_slice(&self.stage_indices),
             );
+            self.stats.sprite_upload_cpu_ms = upload_started.elapsed_ms();
         }
 
         self.screen_lights.clear();
@@ -2321,6 +2450,11 @@ impl Renderer {
                 lights.clear();
                 self.draw_queue = queue;
                 self.light_queue = lights;
+                #[cfg(feature = "3d")]
+                {
+                    mesh3d_queue.clear();
+                    self.mesh3d_queue = mesh3d_queue;
+                }
                 return Err(error);
             }
         };
@@ -2338,6 +2472,21 @@ impl Renderer {
                 label: Some("Render Encoder"),
             });
 
+        let gpu_timer = self
+            .gpu_timer
+            .as_ref()
+            .filter(|timer| self.frames_rendered.is_multiple_of(12) && timer.available());
+        #[cfg(feature = "3d")]
+        let first_gpu_pass = if shadows_active {
+            0
+        } else if mesh_pass_active {
+            1
+        } else {
+            2
+        };
+        #[cfg(not(feature = "3d"))]
+        let first_gpu_pass = 2;
+
         // Pass 0 (3d feature only): shadow depth, then opaque mesh scene → offscreen
         #[cfg(feature = "3d")]
         if shadows_active {
@@ -2353,7 +2502,7 @@ impl Renderer {
                     stencil_ops: None,
                 }),
                 occlusion_query_set: None,
-                timestamp_writes: None,
+                timestamp_writes: gpu_timer.map(|timer| timer.pass(0)),
             });
             shadow_pass.set_pipeline(&self.mesh3d_shadow_pipeline);
             shadow_pass.set_bind_group(0, &self.mesh3d_light_bind_group, &[]);
@@ -2366,11 +2515,12 @@ impl Renderer {
                 shadow_pass
                     .set_index_buffer(mesh.index_buffer.slice(..), wgpu::IndexFormat::Uint32);
                 shadow_pass.draw_indexed(0..mesh.index_count, 0, 0..1);
+                self.stats.shadow_draw_calls += 1;
             }
         }
 
         #[cfg(feature = "3d")]
-        {
+        if mesh_pass_active {
             let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
                 label: Some("Mesh3D Pass"),
                 color_attachments: &[Some(wgpu::RenderPassColorAttachment {
@@ -2390,7 +2540,7 @@ impl Renderer {
                     stencil_ops: None,
                 }),
                 occlusion_query_set: None,
-                timestamp_writes: None,
+                timestamp_writes: gpu_timer.map(|timer| timer.pass(1)),
             });
 
             if self.sky.enabled {
@@ -2408,17 +2558,22 @@ impl Renderer {
                         continue;
                     };
                     pass.set_bind_group(1, &self.mesh3d_object_bind_groups[i], &[]);
+                    let base_color = item
+                        .base_color_texture
+                        .and_then(|handle| self.texture(handle))
+                        .unwrap_or(&self.mesh3d_white_texture);
+                    pass.set_bind_group(3, &base_color.bind_group, &[]);
                     pass.set_vertex_buffer(0, mesh.vertex_buffer.slice(..));
                     pass.set_index_buffer(mesh.index_buffer.slice(..), wgpu::IndexFormat::Uint32);
                     pass.draw_indexed(0..mesh.index_count, 0, 0..1);
+                    self.stats.mesh_draw_calls += 1;
                 }
             }
         }
 
-        // A mesh pass already cleared+drew the offscreen target when the `3d`
-        // feature is enabled, so the sprite scene pass loads instead of
-        // clearing — 2D sprites (HUD/UI) composite on top of the 3D scene.
-        let scene_color_load = if cfg!(feature = "3d") {
+        // Preserve a 3D scene only when one was drawn. A workspace build can
+        // enable the 3D feature while still running a purely 2D game.
+        let scene_color_load = if mesh_pass_active {
             wgpu::LoadOp::Load
         } else {
             wgpu::LoadOp::Clear(self.clear_color.to_wgpu())
@@ -2438,7 +2593,7 @@ impl Renderer {
                 })],
                 depth_stencil_attachment: None,
                 occlusion_query_set: None,
-                timestamp_writes: None,
+                timestamp_writes: gpu_timer.map(|timer| timer.pass(2)),
             });
 
             if self.show_debug_triangle {
@@ -2483,7 +2638,7 @@ impl Renderer {
                 })],
                 depth_stencil_attachment: None,
                 occlusion_query_set: None,
-                timestamp_writes: None,
+                timestamp_writes: gpu_timer.map(|timer| timer.pass(3)),
             });
             pass.set_pipeline(&self.post.pipeline);
             pass.set_bind_group(0, &self.post.bind_group, &[]);
@@ -2535,8 +2690,24 @@ impl Renderer {
                 Some((path, buffer, padded_bytes_per_row, unpadded_bytes_per_row))
             });
 
+        #[cfg(feature = "3d")]
+        {
+            mesh3d_queue.clear();
+            self.mesh3d_queue = mesh3d_queue;
+        }
+        if let Some(timer) = gpu_timer {
+            timer.resolve(&mut encoder, first_gpu_pass);
+        }
+        let gpu_sample_submitted = gpu_timer.is_some();
         self.queue.submit(std::iter::once(encoder.finish()));
+        if gpu_sample_submitted {
+            self.gpu_timer
+                .as_mut()
+                .expect("sample requires GPU timer")
+                .read(first_gpu_pass);
+        }
         output.present();
+        self.stats.cpu_frame_ms = frame_started.elapsed_ms();
 
         #[cfg(not(target_arch = "wasm32"))]
         if let Some((path, buffer, padded_bytes_per_row, unpadded_bytes_per_row)) = capture {
@@ -2549,10 +2720,6 @@ impl Renderer {
             );
         }
 
-        self.stats.cpu_frame_ms = InstantCompat::now()
-            .duration_since(frame_started)
-            .as_secs_f32()
-            * 1_000.0;
         Ok(())
     }
 
@@ -2770,8 +2937,8 @@ fn push_sprite_mesh(
 mod tests {
     use super::{
         admit_bounded, debug_aabb_edges, debug_ray_rect, logical_viewport, normalized_scale_factor,
-        post_effects_enabled, push_sprite_mesh, sprite_in_view, stage_debug_queue,
-        take_with_capacity, Aabb, QueuedSprite, RenderBudget, RenderQuality, TextureHandle,
+        post_effects_enabled, push_sprite_mesh, sprite_in_view, stage_debug_queue, Aabb,
+        QueuedSprite, RenderBudget, RenderQuality, TextureHandle,
     };
     use crate::sprite::{Sprite, SpriteVertex};
     use glam::Vec2;
@@ -2810,17 +2977,6 @@ mod tests {
         assert!(post_effects_enabled(true, RenderQuality::Cinematic));
         assert!(!post_effects_enabled(true, RenderQuality::Performance));
         assert!(!post_effects_enabled(false, RenderQuality::Cinematic));
-    }
-
-    #[test]
-    fn returned_queue_keeps_capacity_after_staging() {
-        let mut queue = Vec::with_capacity(128);
-        queue.extend((0..32).map(|_| 1_u32));
-        let capacity = queue.capacity();
-        let mut work = take_with_capacity(&mut queue);
-        work.clear();
-        queue = work;
-        assert_eq!(queue.capacity(), capacity);
     }
 
     #[test]

@@ -5,7 +5,7 @@ use std::collections::{HashMap, HashSet, VecDeque};
 use aurora_engine::{
     mark_obstacles, Aabb, BlockId, BuildId, BuildQueue, BuildRecipe,
     CombatProfile as EngineCombatProfile, CooldownBook, DeterministicSimulation, FactionId,
-    NavGrid, PowerGrid, PowerNode, PowerNodeId,
+    NavGrid, NavSearch, PowerGrid, PowerNode, PowerNodeId,
     ProductionCancelError as EngineProductionCancelError, ProductionQueue, QueueError,
     ResourceBank, ResourceSet, RtsCombatResolver, RtsWorld, SemanticCommand, StableStateHasher,
     StateHash, SupplyLedger, SupplyQueueError, TechGraph, TechId, TerrainZone, UnitId, UnitOrder,
@@ -424,6 +424,7 @@ pub struct MissionSimulation {
     events: VecDeque<SimulationEvent>,
     pending_events: VecDeque<SimulationEvent>,
     path_advance_ids: Vec<UnitId>,
+    pub nav_search: NavSearch,
     /// IDs currently following a routed AttackMove path. The public path
     /// queue stays a simple list of waypoints, while this sidecar preserves
     /// the order kind when each waypoint is promoted.
@@ -580,6 +581,7 @@ impl MissionSimulation {
             events: VecDeque::with_capacity(EVENT_LOG_CAPACITY),
             pending_events: VecDeque::with_capacity(EVENT_LOG_CAPACITY),
             path_advance_ids: Vec::with_capacity(PATH_ADVANCE_BUFFER_CAPACITY),
+            nav_search: NavSearch::default(),
             attack_move_paths: HashSet::new(),
             combat_snapshot: Vec::with_capacity(COMBAT_BUFFER_CAPACITY),
             combat_attacks: Vec::with_capacity(COMBAT_BUFFER_CAPACITY),
@@ -1114,8 +1116,10 @@ impl MissionSimulation {
                 continue;
             }
             if self.nav.segment_blocked(unit.position, destination) {
-                let mut path: VecDeque<Vec2> =
-                    self.nav.find_path(unit.position, destination).into();
+                let mut path: VecDeque<Vec2> = self
+                    .nav
+                    .find_path_with(unit.position, destination, &mut self.nav_search)
+                    .into();
                 if let Some(first) = path.pop_front() {
                     if let Some(unit) = self.world.unit_mut(id) {
                         unit.order = if attack_move {
@@ -3543,6 +3547,48 @@ mod tests {
                 kind: UnitKind::Needle
             } if unit_id == id.0
         )));
+    }
+
+    #[test]
+    fn crowded_corridor_orders_route_and_replay_consistently() {
+        fn run_orders() -> (StateHash, u64, u64) {
+            let mission = crate::missions::voice_in_conduit_twelve();
+            let modifiers = SimulationModifiers::default();
+            let mut simulation = MissionSimulation::from_mission(&mission, modifiers);
+            let start = simulation.world.units()[0].position;
+            for row in 0..6 {
+                for column in 0..8 {
+                    simulation.spawn(
+                        UnitKind::Warden,
+                        PLAYER,
+                        start + Vec2::new(column as f32 * 13.0, row as f32 * 13.0),
+                        100.0,
+                        120.0,
+                        modifiers,
+                    );
+                }
+            }
+            simulation.select_all_player_units();
+            let start_time = std::time::Instant::now();
+            simulation.issue_move_order(Vec2::new(start.x, -200.0));
+            eprintln!(
+                "crowded order: {:?}, {} searches, {} expanded cells",
+                start_time.elapsed(),
+                simulation.nav_search.queries,
+                simulation.nav_search.expanded_cells
+            );
+            assert!(simulation.nav_search.queries >= 36);
+            assert!(simulation.player_paths.len() >= 36);
+            for _ in 0..120 {
+                simulation.fixed_step_with_dt(1.0 / 60.0);
+            }
+            (
+                simulation.state_hash(),
+                simulation.nav_search.queries,
+                simulation.nav_search.expanded_cells,
+            )
+        }
+        assert_eq!(run_orders(), run_orders());
     }
 
     #[test]

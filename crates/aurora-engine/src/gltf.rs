@@ -6,8 +6,9 @@
 //! the result is a flat list of static [`Mesh3D`] + [`Material3D`] pairs ready
 //! for [`crate::Renderer::upload_mesh3d`].
 
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::fmt;
+use std::sync::Arc;
 
 use glam::{Mat3, Mat4, Vec2, Vec3};
 use gltf::buffer::Source;
@@ -20,6 +21,13 @@ use crate::mesh3d::{Material3D, Mesh3D, MeshError, MeshVertex};
 pub struct GltfMeshPart {
     pub mesh: Mesh3D,
     pub material: Material3D,
+}
+
+/// A baked primitive and its optional embedded sRGB base-color PNG.
+#[derive(Debug, Clone, PartialEq)]
+pub struct TexturedGltfPart {
+    pub part: GltfMeshPart,
+    pub base_color_png: Option<Arc<[u8]>>,
 }
 
 /// A parsed glTF scene reduced to flat, transform-baked mesh parts.
@@ -61,6 +69,18 @@ impl GltfScene {
     /// Parses a `.glb` container or a `.gltf` JSON document whose buffer is
     /// embedded as a base64 data URI.
     pub fn from_bytes(bytes: &[u8]) -> Result<Self, GltfError> {
+        Self::parse(bytes, false).map(|parts| Self {
+            meshes: parts.into_iter().map(|part| part.part).collect(),
+        })
+    }
+
+    /// Loads opaque UV0 base-color PNGs from GLB buffer views or inline
+    /// PNG data URIs. Texture images are shared by all primitives using them.
+    pub fn textured_parts(bytes: &[u8]) -> Result<Vec<TexturedGltfPart>, GltfError> {
+        Self::parse(bytes, true)
+    }
+
+    fn parse(bytes: &[u8], textured: bool) -> Result<Vec<TexturedGltfPart>, GltfError> {
         if bytes.is_empty() {
             return Err(GltfError::EmptyInput);
         }
@@ -89,6 +109,7 @@ impl GltfScene {
             .ok_or(GltfError::MissingData("scene"))?;
 
         let mut parts = Vec::new();
+        let mut images = HashMap::new();
         let mut stack: Vec<(gltf::Node<'_>, Mat4)> =
             scene.nodes().map(|node| (node, Mat4::IDENTITY)).collect();
         let mut visited = HashSet::new();
@@ -99,7 +120,65 @@ impl GltfScene {
             let transform = parent * node_transform(&node);
             if let Some(mesh) = node.mesh() {
                 for primitive in mesh.primitives() {
-                    parts.push(bake_primitive(&primitive, transform, resolve)?);
+                    let part = bake_primitive(&primitive, transform, resolve)?;
+                    let base_color_png = if textured {
+                        let info = primitive
+                            .material()
+                            .pbr_metallic_roughness()
+                            .base_color_texture();
+                        if let Some(info) = info {
+                            if info.tex_coord() != 0
+                                || primitive.get(&gltf::Semantic::TexCoords(0)).is_none()
+                            {
+                                return Err(GltfError::Unsupported(
+                                    "base-color texture without TEXCOORD_0",
+                                ));
+                            }
+                            let image = info.texture().source();
+                            let entry = match images.entry(image.index()) {
+                                std::collections::hash_map::Entry::Occupied(entry) => {
+                                    entry.into_mut()
+                                }
+                                std::collections::hash_map::Entry::Vacant(entry) => {
+                                    let data = match image.source() {
+                                        gltf::image::Source::View {
+                                            view,
+                                            mime_type: "image/png",
+                                        } => {
+                                            let end = view
+                                                .offset()
+                                                .checked_add(view.length())
+                                                .ok_or(GltfError::MissingData("embedded PNG"))?;
+                                            let bytes = resolve(view.buffer())
+                                                .and_then(|buffer| buffer.get(view.offset()..end))
+                                                .ok_or(GltfError::MissingData("embedded PNG"))?;
+                                            Arc::<[u8]>::from(bytes)
+                                        }
+                                        gltf::image::Source::Uri { uri, .. }
+                                            if uri.starts_with("data:image/png;base64,") =>
+                                        {
+                                            Arc::from(decode_data_uri(uri)?)
+                                        }
+                                        _ => {
+                                            return Err(GltfError::Unsupported(
+                                                "base-color image source (use embedded PNG)",
+                                            ))
+                                        }
+                                    };
+                                    entry.insert(data)
+                                }
+                            };
+                            Some(Arc::clone(entry))
+                        } else {
+                            None
+                        }
+                    } else {
+                        None
+                    };
+                    parts.push(TexturedGltfPart {
+                        part,
+                        base_color_png,
+                    });
                 }
             }
             for child in node.children() {
@@ -107,7 +186,7 @@ impl GltfScene {
             }
         }
 
-        Ok(Self { meshes: parts })
+        Ok(parts)
     }
 
     /// Loads a glTF file from disk. Native only; browser builds should fetch
@@ -155,6 +234,12 @@ where
         None => (0..positions.len() as u32).collect(),
     };
 
+    if indices
+        .iter()
+        .any(|&index| index as usize >= positions.len())
+    {
+        return Err(GltfError::InvalidGeometry(MeshError::IndexOutOfBounds));
+    }
     let normals: Vec<Vec3> = match reader.read_normals() {
         Some(iter) => iter.map(Vec3::from).collect(),
         None => flat_normals(&positions, &indices),

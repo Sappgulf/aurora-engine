@@ -20,10 +20,13 @@ pub mod devtools;
 #[cfg(not(target_arch = "wasm32"))]
 pub use devtools::{DebugHarness, FileWatcher};
 pub mod diagnostics;
+#[cfg(feature = "3d")]
+mod environment;
 pub mod font;
 pub mod fsm;
 #[cfg(feature = "3d")]
 pub mod gltf;
+mod gpu_timing;
 pub mod input;
 pub mod juice;
 pub mod level;
@@ -73,7 +76,8 @@ pub use font::{
 };
 pub use fsm::StateMachine;
 #[cfg(feature = "3d")]
-pub use gltf::{GltfError, GltfMeshPart, GltfScene};
+pub use gltf::{GltfError, GltfMeshPart, GltfScene, TexturedGltfPart};
+pub use gpu_timing::GpuPassTimings;
 pub use input::{
     ActionBinding, ActionId, GamepadFrame, Input, InputMap, KeyBinding, PadButton, RumbleRequest,
     MAX_GAMEPADS,
@@ -99,9 +103,9 @@ pub use particles::{
 };
 pub use performance::{QualityController, QualityControllerConfig};
 pub use physics2d::{
-    raycast_any, step_character, CharacterParams, CollisionContext, CollisionEvent, ContactSide,
-    ContactSurface, Intent, KinematicBody, Platform, RayHit, Slope, SLOPE_SNAP,
-    SLOPE_WALL_THRESHOLD, WATER_DRAG, WATER_GRAVITY_SCALE, WATER_TERMINAL_FALL,
+    cast_segment, raycast_any, step_character, CharacterParams, CollisionContext, CollisionEvent,
+    ContactSide, ContactSurface, Intent, KinematicBody, Platform, RayHit, SegmentHit, Slope,
+    SLOPE_SNAP, SLOPE_WALL_THRESHOLD, WATER_DRAG, WATER_GRAVITY_SCALE, WATER_TERMINAL_FALL,
 };
 pub use platform::{LifecycleEvent, LifecycleState, SurfaceStatus};
 pub use post::PostFxSettings;
@@ -117,8 +121,8 @@ pub use renderer::{ShadowSettings, SkySettings};
 pub use rts::{
     ArmorClass, BlobId, BlockId, BuildId, BuildItem, BuildQueue, BuildQueueError, BuildRecipe,
     CombatEvent, CombatProfile, DamageType, FactionId, FlubberBlob, FlubberId, FogOfWar, FogState,
-    MinimapTransform, MotionBlob, MotionBlock, NavGrid, PlacementError, PlacementRules, PowerGrid,
-    PowerNode, PowerNodeId, ProductId, ProductionCancelError, ProductionCancelReceipt,
+    MinimapTransform, MotionBlob, MotionBlock, NavGrid, NavSearch, PlacementError, PlacementRules,
+    PowerGrid, PowerNode, PowerNodeId, ProductId, ProductionCancelError, ProductionCancelReceipt,
     ProductionItem, ProductionQueue, ProductionRecipe, QueueError, ResourceBank, ResourceCost,
     ResourceSet, RtsCombatResolver, RtsUnit, RtsWorld, Selection, SelectionBox, SupplyLedger,
     SupplyQueueError, TechGraph, TechId, TerrainClass, TerrainReadout, TerrainZone, UnitId,

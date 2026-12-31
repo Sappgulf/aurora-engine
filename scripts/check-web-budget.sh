@@ -17,17 +17,16 @@ if [[ -z "$WASM" ]]; then
 fi
 
 wasm_bytes="$(stat -f '%z' "$WASM")"
-# Only tracked source art is part of the reproducible web artifact. This
-# intentionally ignores local exploration copies (for example, a designer's
-# "asset 2.png") without deleting or hiding them from the working tree.
+# Count tracked PNG and WebP files in the runtime asset directory. Authoring
+# masters live under tools/asset-sources and are outside the runtime payload.
 asset_bytes=0
 while IFS= read -r -d '' asset; do
-  [[ "$asset" == *.png ]] || continue
+  [[ "$asset" == *.png || "$asset" == *.webp ]] || continue
   asset_bytes=$((asset_bytes + $(stat -f '%z' "$ROOT/$asset")))
 done < <(git -C "$ROOT" ls-files -z -- 'games/last-light/assets')
 
 echo "Last Light WASM: $wasm_bytes bytes (budget $MAX_WASM_BYTES)"
-echo "Last Light source PNGs: $asset_bytes bytes (budget $MAX_SOURCE_ASSET_BYTES)"
+echo "Last Light runtime art: $asset_bytes bytes (budget $MAX_SOURCE_ASSET_BYTES)"
 
 [[ "$wasm_bytes" -le "$MAX_WASM_BYTES" ]]
 [[ "$asset_bytes" -le "$MAX_SOURCE_ASSET_BYTES" ]]

@@ -1,26 +1,30 @@
-//! Milestone 4 core pipeline smoke test: an orbiting camera around a lit,
-//! depth-tested 3D scene (cube + sphere, single directional light, PBR).
-//!
-//! Also proves the glTF loader (a test-cube GLB loaded at startup, from disk
-//! on native / embedded on wasm), the directional-light shadow map, and the
-//! gradient sky. Keyboard toggles: [S] shadows, [K] sky.
+//! Studio scene for comparing textured glTF, shadows, and environment lighting.
 
 use aurora_engine::gltf::GltfScene;
 use aurora_engine::{
-    run, Camera3D, Color, FrameCtx, Game, Material3D, Mesh3D, Mesh3DHandle, Renderer,
+    run, Camera3D, Color, FrameCtx, Game, Material3D, Mesh3D, Mesh3DHandle, Renderer, Texture,
+    TextureHandle,
 };
 use glam::{Mat4, Vec3};
 use winit::keyboard::KeyCode;
 
-#[cfg(any(test, not(target_arch = "wasm32")))]
+#[cfg(test)]
 const ASSET_PATH: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/assets/test-cube.glb");
+
+const STUDIO_CRATE: &[u8] = include_bytes!("../assets/studio-crate.glb");
 
 struct MeshDemo {
     camera: Camera3D,
     ground: Option<Mesh3DHandle>,
     cube: Option<Mesh3DHandle>,
     sphere: Option<Mesh3DHandle>,
-    gltf_parts: Vec<(Mesh3DHandle, Material3D)>,
+    gltf_parts: Vec<(Mesh3DHandle, Material3D, Option<TextureHandle>)>,
+    environment: bool,
+    exposure_stops: i32,
+    orbit: bool,
+    angle: f32,
+    shadows: bool,
+    sky: bool,
 }
 
 impl Default for MeshDemo {
@@ -31,6 +35,12 @@ impl Default for MeshDemo {
             cube: None,
             sphere: None,
             gltf_parts: Vec::new(),
+            environment: true,
+            exposure_stops: 0,
+            orbit: true,
+            angle: 0.4,
+            shadows: true,
+            sky: true,
         }
     }
 }
@@ -44,20 +54,46 @@ impl Game for MeshDemo {
         self.ground = Some(renderer.upload_mesh3d(&Mesh3D::unit_plane()));
         self.cube = Some(renderer.upload_mesh3d(&Mesh3D::cube()));
         self.sphere = Some(renderer.upload_mesh3d(&Mesh3D::uv_sphere(32, 16)));
-        let bytes = load_test_cube_bytes();
-        match GltfScene::from_bytes(&bytes) {
-            Ok(scene) => {
-                self.gltf_parts = scene
-                    .meshes
-                    .into_iter()
-                    .map(|part| (renderer.upload_mesh3d(&part.mesh), part.material))
-                    .collect();
+        match GltfScene::textured_parts(STUDIO_CRATE) {
+            Ok(parts) => {
+                for item in parts {
+                    let texture =
+                        item.base_color_png
+                            .as_deref()
+                            .and_then(|bytes| {
+                                match Texture::from_bytes(&renderer.gpu(), bytes, "Studio crate") {
+                                    Ok(texture) => Some(renderer.add_texture(texture)),
+                                    Err(error) => {
+                                        log::warn!(
+                                            "studio crate texture could not be loaded: {error}"
+                                        );
+                                        None
+                                    }
+                                }
+                            });
+                    let mesh = renderer.upload_mesh3d(&item.part.mesh);
+                    self.gltf_parts.push((mesh, item.part.material, texture));
+                }
             }
-            Err(error) => log::warn!("failed to load test-cube.glb: {error}"),
+            Err(error) => log::warn!("failed to load studio-crate.glb: {error}"),
         }
-        renderer.set_directional_light(Vec3::new(-0.4, -1.0, -0.3), Color::WHITE, 3.0);
+        renderer.set_directional_light(
+            Vec3::new(-0.5, -0.75, -0.4),
+            Color::rgb(1.0, 0.84, 0.68),
+            2.5,
+        );
+        let mut shadows = renderer.shadow_settings();
+        // Keep texels fixed in scene space and use the finite stage footprint.
+        shadows.extent = 6.0;
+        shadows.depth_bias = 0.0010;
+        renderer.set_shadow_settings(shadows);
+        let mut sky = renderer.sky_settings();
+        sky.zenith = [0.09, 0.17, 0.33];
+        sky.horizon = [0.39, 0.47, 0.58];
+        sky.sun_intensity = 0.16;
+        renderer.set_sky_settings(sky);
         renderer.set_clear_color(Color::AURORA_NIGHT);
-        log::info!("Controls: [S] toggle shadows, [K] toggle sky, [H] hot-reload shaders");
+        log::info!("S shadows, K sky, I environment, brackets exposure, Space pause orbit, H shader reload");
     }
 
     fn on_update(&mut self, ctx: &mut FrameCtx<'_>) {
@@ -65,24 +101,43 @@ impl Game for MeshDemo {
         self.camera
             .set_viewport(size.width as f32, size.height as f32);
 
-        let t = ctx.time.elapsed;
-        let angle = t * 0.4;
-        self.camera.position = Vec3::new(angle.sin() * 4.0, 1.8, angle.cos() * 4.0);
-        self.camera.target = Vec3::new(0.0, -0.1, 0.0);
+        if ctx.input.key_pressed(KeyCode::Space) {
+            self.orbit = !self.orbit;
+        }
+        if self.orbit {
+            self.angle = (self.angle + ctx.time.delta * 0.24).rem_euclid(std::f32::consts::TAU);
+        }
+        let radius = if size.width < size.height { 8.3 } else { 5.9 };
+        self.camera.position =
+            Vec3::new(self.angle.sin() * radius, 2.55, self.angle.cos() * radius);
+        self.camera.target = Vec3::new(0.0, -0.15, 0.0);
         ctx.renderer.set_camera3d(&self.camera);
 
         if ctx.input.key_pressed(KeyCode::KeyS) {
             let mut shadows = ctx.renderer.shadow_settings();
-            shadows.enabled = !shadows.enabled;
+            self.shadows = !self.shadows;
+            shadows.enabled = self.shadows;
             ctx.renderer.set_shadow_settings(shadows);
-            log::info!("shadows: {}", if shadows.enabled { "on" } else { "off" });
         }
         if ctx.input.key_pressed(KeyCode::KeyK) {
             let mut sky = ctx.renderer.sky_settings();
-            sky.enabled = !sky.enabled;
+            self.sky = !self.sky;
+            sky.enabled = self.sky;
             ctx.renderer.set_sky_settings(sky);
-            log::info!("sky: {}", if sky.enabled { "on" } else { "off" });
         }
+        if ctx.input.key_pressed(KeyCode::KeyI) {
+            self.environment = !self.environment;
+        }
+        if ctx.input.key_pressed(KeyCode::BracketLeft) {
+            self.exposure_stops = (self.exposure_stops - 1).max(-6);
+        }
+        if ctx.input.key_pressed(KeyCode::BracketRight) {
+            self.exposure_stops = (self.exposure_stops + 1).min(6);
+        }
+        ctx.renderer.set_studio_lighting(
+            if self.environment { 2.0 } else { 0.0 },
+            (self.exposure_stops as f32 * 0.25).exp2(),
+        );
         #[cfg(not(target_arch = "wasm32"))]
         if ctx.input.key_pressed(KeyCode::KeyH) {
             if ctx.renderer.shader_dir().is_none() {
@@ -104,7 +159,7 @@ impl Game for MeshDemo {
                 ground,
                 ground_transform,
                 Material3D {
-                    base_color: Color::rgb(0.75, 0.78, 0.82),
+                    base_color: Color::rgb(0.19, 0.26, 0.29),
                     metallic: 0.0,
                     roughness: 0.9,
                     emissive: Color::BLACK,
@@ -113,13 +168,13 @@ impl Game for MeshDemo {
         }
 
         if let Some(cube) = self.cube {
-            let transform =
-                Mat4::from_translation(Vec3::new(-1.0, 0.4, 0.0)) * Mat4::from_rotation_y(t * 0.6);
+            let transform = Mat4::from_translation(Vec3::new(-1.48, -0.17, 0.08))
+                * Mat4::from_scale(Vec3::new(1.3, 1.16, 1.3));
             ctx.renderer.queue_mesh3d(
                 cube,
                 transform,
                 Material3D {
-                    base_color: Color::rgb(0.85, 0.25, 0.35),
+                    base_color: Color::rgb(0.69, 0.24, 0.10),
                     metallic: 0.1,
                     roughness: 0.45,
                     emissive: Color::BLACK,
@@ -128,12 +183,12 @@ impl Game for MeshDemo {
         }
 
         if let Some(sphere) = self.sphere {
-            let transform = Mat4::from_translation(Vec3::new(1.0, 0.3, 0.0));
+            let transform = Mat4::from_translation(Vec3::new(1.43, -0.23, 0.12));
             ctx.renderer.queue_mesh3d(
                 sphere,
                 transform,
                 Material3D {
-                    base_color: Color::rgb(0.3, 0.55, 0.95),
+                    base_color: Color::rgb(0.8, 0.87, 0.94),
                     metallic: 0.9,
                     roughness: 0.15,
                     emissive: Color::BLACK,
@@ -141,28 +196,30 @@ impl Game for MeshDemo {
             );
         }
 
-        let gltf_transform = Mat4::from_translation(Vec3::new(0.0, -0.05, 0.0))
-            * Mat4::from_rotation_y(-t * 0.35)
-            * Mat4::from_scale(Vec3::splat(1.4));
-        for (handle, material) in &self.gltf_parts {
+        let gltf_transform = Mat4::from_translation(Vec3::new(0.0, 0.07, -0.72))
+            * Mat4::from_rotation_y(0.42)
+            * Mat4::from_scale(Vec3::splat(1.6));
+        for &(handle, material, texture) in &self.gltf_parts {
             ctx.renderer
-                .queue_mesh3d(*handle, gltf_transform, *material);
+                .queue_textured_mesh3d(handle, gltf_transform, material, texture);
         }
+    }
+
+    fn agent_state(&self) -> Option<serde_json::Value> {
+        Some(serde_json::json!({
+            "scene": "studio",
+            "environment": self.environment,
+            "shadows": self.shadows,
+            "sky": self.sky,
+            "orbit": self.orbit,
+            "exposure_quarter_stops": self.exposure_stops,
+            "textured_parts": self.gltf_parts.iter().filter(|(_, _, texture)| texture.is_some()).count(),
+        }))
     }
 }
 
 fn main() {
     run(MeshDemo::default());
-}
-
-#[cfg(not(target_arch = "wasm32"))]
-fn load_test_cube_bytes() -> Vec<u8> {
-    std::fs::read(ASSET_PATH).unwrap_or_else(|error| panic!("failed to read {ASSET_PATH}: {error}"))
-}
-
-#[cfg(target_arch = "wasm32")]
-fn load_test_cube_bytes() -> Vec<u8> {
-    include_bytes!("../assets/test-cube.glb").to_vec()
 }
 
 /// Serializes Aurora's test cube into a minimal binary glTF 2.0 container
@@ -274,6 +331,15 @@ mod tests {
 
     /// Regenerates `assets/test-cube.glb` from code. Run explicitly with:
     /// `cargo test -p mesh_demo --features 3d -- --ignored export_test_cube_asset`
+    #[test]
+    fn studio_fixture_has_a_valid_embedded_base_color_map() {
+        let parts = GltfScene::textured_parts(STUDIO_CRATE).unwrap();
+        assert_eq!(parts.len(), 1);
+        let image = parts[0].base_color_png.as_deref().unwrap();
+        assert!(image.starts_with(b"\x89PNG\r\n\x1a\n"));
+        assert_eq!(parts[0].part.mesh.indices.len(), 36);
+    }
+
     #[test]
     #[ignore]
     fn export_test_cube_asset() {

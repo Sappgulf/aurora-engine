@@ -6,6 +6,7 @@ use std::time::Duration;
 #[derive(Debug, Clone)]
 pub struct Time {
     last: InstantCompat,
+    wall_delta: Option<f32>,
     /// Seconds since the engine started.
     pub elapsed: f32,
     /// Seconds since the previous frame (clamped).
@@ -42,6 +43,7 @@ impl Time {
         let now = InstantCompat::now();
         Self {
             last: now,
+            wall_delta: None,
             elapsed: 0.0,
             delta: 0.0,
             frame: 0,
@@ -62,10 +64,9 @@ impl Time {
         self.fixed_steps_executed_last_frame = 0;
         self.fixed_steps_discarded_last_frame = 0;
         let now = InstantCompat::now();
-        let raw_delta = now
-            .duration_since(self.last)
-            .as_secs_f32()
-            .min(self.max_delta);
+        let wall_delta = now.duration_since(self.last).as_secs_f32();
+        self.wall_delta = Some(wall_delta);
+        let raw_delta = wall_delta.min(self.max_delta);
         self.last = now;
         let speed = self.simulation_speed.max(0.0);
         self.delta = if speed <= 0.0 { 0.0 } else { raw_delta * speed };
@@ -74,10 +75,16 @@ impl Time {
         self.accumulator = (self.accumulator + self.delta).min(self.max_accumulator);
     }
 
+    /// Unscaled interval between active frames, before simulation clamping.
+    pub fn wall_delta(&self) -> f32 {
+        self.wall_delta.unwrap_or(self.delta)
+    }
+
     /// Discard wall-clock and fixed-step state accumulated while the app was
     /// suspended. The next tick starts a fresh frame interval.
     pub fn reset_after_suspend(&mut self) {
         self.last = InstantCompat::now();
+        self.wall_delta = None;
         self.delta = 0.0;
         self.accumulator = 0.0;
         self.alpha = 0.0;
@@ -225,6 +232,10 @@ impl InstantCompat {
                 millis: js_sys_now(),
             }
         }
+    }
+
+    pub(crate) fn elapsed_ms(self) -> f32 {
+        Self::now().duration_since(self).as_secs_f32() * 1_000.0
     }
 
     pub(crate) fn duration_since(self, earlier: Self) -> Duration {

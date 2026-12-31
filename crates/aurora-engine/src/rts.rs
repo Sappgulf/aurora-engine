@@ -2854,6 +2854,52 @@ pub struct NavGrid {
     version: u64,
 }
 
+/// Reusable A* storage and workload counters for a batch of tactical orders.
+#[derive(Debug, Default)]
+pub struct NavSearch {
+    frontier: BinaryHeap<SearchState>,
+    came_from: Vec<Option<IVec2>>,
+    costs: Vec<f32>,
+    pub queries: u64,
+    pub expanded_cells: u64,
+}
+
+#[derive(Debug, Clone, Copy)]
+struct SearchState {
+    estimated: f32,
+    cost: f32,
+    cell: IVec2,
+}
+
+impl PartialEq for SearchState {
+    fn eq(&self, other: &Self) -> bool {
+        self.estimated == other.estimated && self.cost == other.cost && self.cell == other.cell
+    }
+}
+impl Eq for SearchState {}
+impl PartialOrd for SearchState {
+    fn partial_cmp(&self, other: &Self) -> Option<Ordering> {
+        Some(self.cmp(other))
+    }
+}
+impl Ord for SearchState {
+    fn cmp(&self, other: &Self) -> Ordering {
+        // Reverse for min-heap behavior (BinaryHeap pops max first).
+        other
+            .estimated
+            .partial_cmp(&self.estimated)
+            .unwrap_or(Ordering::Equal)
+            .then_with(|| {
+                other
+                    .cost
+                    .partial_cmp(&self.cost)
+                    .unwrap_or(Ordering::Equal)
+            })
+            .then_with(|| self.cell.y.cmp(&other.cell.y))
+            .then_with(|| self.cell.x.cmp(&other.cell.x))
+    }
+}
+
 impl NavGrid {
     pub fn new(width: usize, height: usize, origin: Vec2, cell_size: f32) -> Self {
         Self {
@@ -2964,6 +3010,17 @@ impl NavGrid {
     }
 
     pub fn find_path(&self, start_world: Vec2, goal_world: Vec2) -> Vec<Vec2> {
+        self.find_path_with(start_world, goal_world, &mut NavSearch::default())
+    }
+
+    /// Computes the same route while recycling search buffers between orders.
+    pub fn find_path_with(
+        &self,
+        start_world: Vec2,
+        goal_world: Vec2,
+        scratch: &mut NavSearch,
+    ) -> Vec<Vec2> {
+        scratch.queries = scratch.queries.saturating_add(1);
         if !start_world.x.is_finite()
             || !start_world.y.is_finite()
             || !goal_world.x.is_finite()
@@ -2995,44 +3052,6 @@ impl NavGrid {
         // they stop expanding, bounding the belt-crossing detours.
         const APPROX_GOAL_SPAN: i32 = (SNAP_SEARCH_RADIUS as i32) * 2;
 
-        #[derive(Debug, Clone, Copy)]
-        struct SearchState {
-            estimated: f32,
-            cost: f32,
-            cell: IVec2,
-        }
-
-        impl PartialEq for SearchState {
-            fn eq(&self, other: &Self) -> bool {
-                self.estimated == other.estimated
-                    && self.cost == other.cost
-                    && self.cell == other.cell
-            }
-        }
-        impl Eq for SearchState {}
-        impl PartialOrd for SearchState {
-            fn partial_cmp(&self, other: &Self) -> Option<Ordering> {
-                Some(self.cmp(other))
-            }
-        }
-        impl Ord for SearchState {
-            fn cmp(&self, other: &Self) -> Ordering {
-                // Reverse for min-heap behavior (BinaryHeap pops max first).
-                other
-                    .estimated
-                    .partial_cmp(&self.estimated)
-                    .unwrap_or(Ordering::Equal)
-                    .then_with(|| {
-                        other
-                            .cost
-                            .partial_cmp(&self.cost)
-                            .unwrap_or(Ordering::Equal)
-                    })
-                    .then_with(|| self.cell.y.cmp(&other.cell.y))
-                    .then_with(|| self.cell.x.cmp(&other.cell.x))
-            }
-        }
-
         fn heuristic(a: IVec2, b: IVec2) -> f32 {
             let dx = (a.x - b.x).abs() as f32;
             let dy = (a.y - b.y).abs() as f32;
@@ -3040,9 +3059,18 @@ impl NavGrid {
             (std::f32::consts::SQRT_2 - 2.0) * dx + (dx + dy)
         }
 
-        let mut frontier = BinaryHeap::new();
-        let mut came_from = vec![None; self.blocked.len()];
-        let mut cost_so_far = vec![f32::INFINITY; self.blocked.len()];
+        let NavSearch {
+            frontier,
+            came_from,
+            costs: cost_so_far,
+            expanded_cells,
+            ..
+        } = scratch;
+        frontier.clear();
+        came_from.clear();
+        came_from.resize(self.blocked.len(), None);
+        cost_so_far.clear();
+        cost_so_far.resize(self.blocked.len(), f32::INFINITY);
         came_from[start_index] = Some(start);
         cost_so_far[start_index] = 0.0;
         frontier.push(SearchState {
@@ -3076,9 +3104,10 @@ impl NavGrid {
             let Some(cell_index) = self.index(cell) else {
                 continue;
             };
-            if cost > cost_so_far[cell_index] {
+            if cost > cost_so_far[cell_index] || approx_goal.is_some_and(|(best, _)| cost > best) {
                 continue;
             }
+            *expanded_cells = expanded_cells.saturating_add(1);
             if cell == goal && goal_cell_open {
                 break;
             }
@@ -3124,7 +3153,9 @@ impl NavGrid {
                     }
                 }
                 let next_cost = cost + step_cost;
-                if next_cost >= cost_so_far[neighbor_index] {
+                if next_cost >= cost_so_far[neighbor_index]
+                    || approx_goal.is_some_and(|(best, _)| next_cost > best)
+                {
                     continue;
                 }
                 cost_so_far[neighbor_index] = next_cost;
@@ -3276,6 +3307,7 @@ pub struct FogOfWar {
     origin: Vec2,
     cell_size: f32,
     cells: Vec<FogState>,
+    visible: Vec<usize>,
 }
 
 impl FogOfWar {
@@ -3286,32 +3318,42 @@ impl FogOfWar {
             origin,
             cell_size: cell_size.max(1.0),
             cells: vec![FogState::Hidden; width.max(1) * height.max(1)],
+            visible: Vec::new(),
         }
     }
 
     pub fn begin_frame(&mut self) {
-        for state in &mut self.cells {
-            if *state == FogState::Visible {
-                *state = FogState::Explored;
-            }
+        for index in self.visible.drain(..) {
+            self.cells[index] = FogState::Explored;
         }
     }
 
+    pub fn visible_cell_count(&self) -> usize {
+        self.visible.len()
+    }
+
     pub fn reveal(&mut self, world: Vec2, radius: f32) {
+        if !world.is_finite() || !radius.is_finite() {
+            return;
+        }
         let center = ((world - self.origin) / self.cell_size).floor().as_ivec2();
-        let cells = (radius.max(0.0) / self.cell_size).ceil() as i32;
-        for y in -cells..=cells {
-            for x in -cells..=cells {
-                let cell = center + IVec2::new(x, y);
-                if Vec2::new(x as f32, y as f32).length() > cells as f32 {
-                    continue;
-                }
-                if cell.x >= 0
-                    && cell.y >= 0
-                    && (cell.x as usize) < self.width
-                    && (cell.y as usize) < self.height
-                {
-                    self.cells[cell.y as usize * self.width + cell.x as usize] = FogState::Visible;
+        let center_x = i64::from(center.x);
+        let center_y = i64::from(center.y);
+        let radius = i64::from((radius.max(0.0) / self.cell_size).ceil() as i32);
+        let radius_squared = radius * radius;
+        let first_y = (center_y - radius).max(0);
+        let last_y = (center_y + radius).min(self.height as i64 - 1);
+        for y in first_y..=last_y {
+            let dy = y - center_y;
+            let row_radius = ((radius_squared - dy * dy) as f64).sqrt() as i64;
+            let first_x = (center_x - row_radius).max(0);
+            let last_x = (center_x + row_radius).min(self.width as i64 - 1);
+            let row = y as usize * self.width;
+            for x in first_x..=last_x {
+                let index = row + x as usize;
+                if self.cells[index] != FogState::Visible {
+                    self.cells[index] = FogState::Visible;
+                    self.visible.push(index);
                 }
             }
         }
@@ -3740,6 +3782,21 @@ mod tests {
         grid.set_blocked(IVec2::new(2, 1), true);
         assert!(grid.segment_blocked(Vec2::new(5.0, 15.0), Vec2::new(45.0, 15.0)));
         assert!(!grid.segment_blocked(Vec2::new(5.0, 5.0), Vec2::new(45.0, 5.0)));
+    }
+
+    #[test]
+    fn overlapping_fog_reveals_track_cells_once_and_clip_to_map() {
+        let mut fog = FogOfWar::new(7, 5, Vec2::ZERO, 10.0);
+        fog.reveal(Vec2::new(5.0, 5.0), 20.0);
+        assert_eq!(fog.visible_cell_count(), 6);
+        fog.reveal(Vec2::new(5.0, 5.0), 20.0);
+        assert_eq!(fog.visible_cell_count(), 6);
+        fog.reveal(Vec2::splat(f32::NAN), 100.0);
+        assert_eq!(fog.visible_cell_count(), 6);
+        fog.begin_frame();
+        assert_eq!(fog.visible_cell_count(), 0);
+        assert_eq!(fog.state_at(Vec2::new(15.0, 15.0)), FogState::Explored);
+        assert_eq!(fog.state_at(Vec2::new(25.0, 15.0)), FogState::Hidden);
     }
 
     #[test]

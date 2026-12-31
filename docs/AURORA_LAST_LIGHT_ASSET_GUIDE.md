@@ -164,8 +164,8 @@ unrelated images.
 | `map-props-atlas-v001.png` | 768×512 | 3×2 | Cargo, Engineer, conduit, support, relay, and Choir route landmarks |
 | `specialist-module-atlas-v001.png` | 1024×512 | 4×2 | Mara, Ivo, Sena, and Olan loadout icons (base and alternate modules) |
 | `building-command-atlas-v001.png` | 768×512 | 3×2 | Compact relay, reactor, fabricator, resource, beacon, and repair command-card icons |
-| `reactor-sector-v001.png` | 1672×941 | 1×1 | Authored mission floor plate |
-| `reactor-sector-hollow-v002.png` | 1672×941 | 1×1 | ImageGen-upgraded Hollow Orbit floor plate and launcher cover source |
+| `reactor-sector-v001.webp` | 1672×941 | 1×1 | Authored mission floor plate |
+| `reactor-sector-hollow-v002.webp` | 1672×941 | 1×1 | ImageGen-upgraded Hollow Orbit floor plate and launcher cover source |
 | `portraits/lantern-command-portrait-sheet-v001.png` | 768×512 | 3×2 | Mara, Ivo, Sena, Olan, Vale, and Lumen comms portraits |
 
 `games/last-light/src/assets.rs` is the executable catalog for this table. Its
@@ -345,7 +345,7 @@ The current launcher and mission-select cover reuse the high-resolution Hollow
 Orbit plate so the first screen and the playable environment share one authored
 visual language:
 
-- Runtime art: `games/last-light/assets/reactor-sector-hollow-v002.png`
+- Runtime art: `games/last-light/assets/reactor-sector-hollow-v002.webp`
 - ImageGen source: `tools/asset-sources/last-light/reactor-sector-hollow-v002-source.png`
 
 The older files under `games/last-light/assets/cover/` remain historical
@@ -385,3 +385,9 @@ shipping multi-megabyte source sheets to players.
 - No baked text, watermark, scenery, selection ring, or shadow in unit art.
 - Atlas dimensions divide exactly into declared rows and columns.
 - In-engine screenshot reviewed over bright and dark floor regions.
+
+The runtime base floor and Hollow Orbit cover/floor use WebP at their authored
+dimensions. Their PNG masters, along with the superseded Garden plate, live in
+`tools/asset-sources/last-light/masters/`. Generate a runtime copy with
+`cwebp -q 91 -m 6 -sharp_yuv -metadata none INPUT.png -o OUTPUT.webp`. Hollow
+Orbit shares its runtime texture between the mission selector and the floor.

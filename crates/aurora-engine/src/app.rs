@@ -27,6 +27,7 @@ use crate::platform::{LifecycleEvent, LifecycleState, SurfaceStatus};
 use crate::profile::EngineProfile;
 use crate::renderer::Renderer;
 use crate::save::{SaveEnvelope, SaveSource, SaveStore};
+use crate::time::InstantCompat;
 use crate::time::Time;
 #[cfg(not(target_arch = "wasm32"))]
 use std::collections::HashMap;
@@ -989,12 +990,11 @@ impl<G: Game> ApplicationHandler<UserEvent> for EngineApp<G> {
                             AgentCommand::State => Ok(game
                                 .agent_state()
                                 .map_or(serde_json::Value::Null, |state| state)),
-                            AgentCommand::Diagnostics => Ok(serde_json::json!({
-                                "frame": self.time.frame,
-                                "fps": self.diagnostics.smoothed_fps(),
-                                "frame_ms": self.diagnostics.smoothed_frame_ms(),
-                                "render_cpu_ms": self.diagnostics.smoothed_render_cpu_ms(),
-                            })),
+                            AgentCommand::Diagnostics => Ok(self
+                                .diagnostics
+                                .latest()
+                                .map(DiagnosticSnapshot::frame_telemetry)
+                                .unwrap_or(serde_json::Value::Null)),
                             AgentCommand::InjectKey { key, down } => {
                                 self.input.simulate_key(*key, *down);
                                 Ok(serde_json::json!({"injected": "key"}))
@@ -1045,6 +1045,7 @@ impl<G: Game> ApplicationHandler<UserEvent> for EngineApp<G> {
 
                 // Fixed steps then variable frame update. A bounded catch-up
                 // policy preserves responsive input/rendering after a hitch.
+                let fixed_started = InstantCompat::now();
                 let mut fixed_steps = 0;
                 let max_fixed_steps = self.time.max_fixed_steps_per_frame();
                 while fixed_steps < max_fixed_steps {
@@ -1068,6 +1069,8 @@ impl<G: Game> ApplicationHandler<UserEvent> for EngineApp<G> {
                 }
                 self.input.end_fixed_steps();
 
+                let fixed_cpu_ms = fixed_started.elapsed_ms();
+                let update_started = InstantCompat::now();
                 let profile_before_callbacks = self.profile;
 
                 {
@@ -1083,6 +1086,7 @@ impl<G: Game> ApplicationHandler<UserEvent> for EngineApp<G> {
                     game.on_post_update(&mut ctx);
                 }
 
+                let update_cpu_ms = update_started.elapsed_ms();
                 let mut profile_runtime = ProfileRuntime {
                     profile_store: &self.profile_store,
                     input: &mut self.input,
@@ -1161,26 +1165,34 @@ impl<G: Game> ApplicationHandler<UserEvent> for EngineApp<G> {
                 }
 
                 let render_stats = renderer.stats();
-                self.diagnostics
-                    .record(DiagnosticSnapshot::capture_with_runtime(
-                        &self.time,
-                        render_stats,
-                        &self.asset_load_queue,
-                        self.diagnostics.runtime_status(),
-                    ));
+                let mut snapshot = DiagnosticSnapshot::capture_with_runtime(
+                    &self.time,
+                    render_stats,
+                    &self.asset_load_queue,
+                    self.diagnostics.runtime_status(),
+                );
+                snapshot.fixed_cpu_ms = fixed_cpu_ms;
+                snapshot.update_cpu_ms = update_cpu_ms;
+                self.diagnostics.record(snapshot);
+                #[cfg(target_arch = "wasm32")]
+                crate::web_agent::publish_diagnostics(snapshot);
                 if game.adaptive_quality() {
                     // `queue.submit()` may return before a browser has
                     // finished presenting a high-DPI frame. Use the larger
                     // of the measured encode cost and wall-frame pacing so
                     // adaptive quality can react to GPU/present pressure too.
-                    let frame_budget_ms = render_stats.cpu_frame_ms.max(self.time.delta * 1_000.0);
+                    let frame_budget_ms = render_stats
+                        .cpu_frame_ms
+                        .max(self.time.wall_delta() * 1_000.0);
                     if let Some(quality) = self.quality_controller.observe(frame_budget_ms) {
                         renderer.set_quality(quality);
                     }
                 }
 
-                // Clear edge-triggered input after the frame has consumed it.
-                self.input.begin_frame();
+                // Menus read frame edges even on fast refresh rates. The
+                // simulation gets its own chance to read them on its next tick.
+                self.input
+                    .finish_rendered_frame(fixed_steps == 0 && self.time.simulation_speed() > 0.0);
             }
             _ => {}
         }
@@ -1204,18 +1216,6 @@ impl<G: Game> ApplicationHandler<UserEvent> for EngineApp<G> {
         if self.renderer.is_some() && !self.lifecycle.suspended() {
             self.request_redraw();
         }
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn redraw_trigger_covers_visual_input_and_ignores_non_visual_events() {
-        assert!(event_needs_redraw(&WindowEvent::Focused(true)));
-        assert!(!event_needs_redraw(&WindowEvent::Occluded(true)));
-        assert!(!event_needs_redraw(&WindowEvent::RedrawRequested));
     }
 }
 
@@ -1245,5 +1245,17 @@ impl Game for TriangleDemo {
         let hue = (ctx.time.elapsed * 0.05) % 1.0;
         let clear = Color::from_hue(hue).night_blend(0.82);
         ctx.renderer.set_clear_color(clear);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn redraw_trigger_covers_visual_input_and_ignores_non_visual_events() {
+        assert!(event_needs_redraw(&WindowEvent::Focused(true)));
+        assert!(!event_needs_redraw(&WindowEvent::Occluded(true)));
+        assert!(!event_needs_redraw(&WindowEvent::RedrawRequested));
     }
 }

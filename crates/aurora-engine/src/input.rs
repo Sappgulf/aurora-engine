@@ -162,6 +162,25 @@ impl PadSnapshot {
     }
 }
 
+#[derive(Debug, Default, Clone)]
+struct FixedEdges {
+    keys_pressed: HashSet<KeyCode>,
+    keys_released: HashSet<KeyCode>,
+    mouse_pressed: HashSet<MouseButton>,
+    mouse_released: HashSet<MouseButton>,
+    pad_pressed: [[bool; PAD_BUTTON_SLOTS]; MAX_GAMEPADS],
+}
+
+impl FixedEdges {
+    fn clear(&mut self) {
+        self.keys_pressed.clear();
+        self.keys_released.clear();
+        self.mouse_pressed.clear();
+        self.mouse_released.clear();
+        self.pad_pressed.fill([false; PAD_BUTTON_SLOTS]);
+    }
+}
+
 /// Per-frame input snapshot maintained by the engine.
 #[derive(Debug, Clone)]
 pub struct Input {
@@ -194,6 +213,7 @@ pub struct Input {
     /// is visible to step zero and to the variable update callback, but not to
     /// catch-up steps that would otherwise replay the same key/click edge.
     fixed_step: Option<usize>,
+    fixed_edges: FixedEdges,
 }
 
 impl Default for Input {
@@ -219,6 +239,7 @@ impl Default for Input {
             prev_mouse: Vec2::ZERO,
             mouse_initialized: false,
             fixed_step: None,
+            fixed_edges: FixedEdges::default(),
         }
     }
 }
@@ -240,6 +261,33 @@ impl Input {
 
     /// Call at the start of each frame (clears edge-triggered state).
     pub fn begin_frame(&mut self) {
+        self.fixed_edges.clear();
+        self.clear_frame_edges();
+    }
+
+    /// Carry frame edges forward only if the simulation never consumed them.
+    pub(crate) fn finish_rendered_frame(&mut self, defer_fixed_edges: bool) {
+        if defer_fixed_edges {
+            self.fixed_edges.keys_pressed.extend(&self.keys_pressed);
+            self.fixed_edges.keys_released.extend(&self.keys_released);
+            self.fixed_edges
+                .mouse_pressed
+                .extend(&self.mouse_buttons_pressed);
+            self.fixed_edges
+                .mouse_released
+                .extend(&self.mouse_buttons_released);
+            for (pending, pad) in self.fixed_edges.pad_pressed.iter_mut().zip(&self.pads) {
+                for (pending, pressed) in pending.iter_mut().zip(pad.buttons_pressed) {
+                    *pending = pad.connected && (*pending || pressed);
+                }
+            }
+            self.clear_frame_edges();
+        } else {
+            self.begin_frame();
+        }
+    }
+
+    fn clear_frame_edges(&mut self) {
         self.fixed_step = None;
         self.keys_pressed.clear();
         self.keys_released.clear();
@@ -262,8 +310,12 @@ impl Input {
         self.fixed_step = None;
     }
 
-    fn edge_visible(&self) -> bool {
-        self.fixed_step.is_none_or(|step| step == 0)
+    fn edge_visible(&self, current: bool, pending: impl FnOnce(&FixedEdges) -> bool) -> bool {
+        match self.fixed_step {
+            None => current,
+            Some(0) => current || pending(&self.fixed_edges),
+            Some(_) => false,
+        }
     }
 
     /// Feed a winit window event.
@@ -324,6 +376,7 @@ impl Input {
             // Release events are lost while unfocused; drop held state so keys
             // and buttons don't stay stuck after alt-tabbing away.
             WindowEvent::Focused(false) => {
+                self.begin_frame();
                 self.keys_down.clear();
                 self.mouse_buttons_down.clear();
                 self.modifiers = ModifiersState::empty();
@@ -382,11 +435,15 @@ impl Input {
     }
 
     pub fn key_pressed(&self, key: KeyCode) -> bool {
-        self.edge_visible() && self.keys_pressed.contains(&key)
+        self.edge_visible(self.keys_pressed.contains(&key), |edges| {
+            edges.keys_pressed.contains(&key)
+        })
     }
 
     pub fn key_released(&self, key: KeyCode) -> bool {
-        self.edge_visible() && self.keys_released.contains(&key)
+        self.edge_visible(self.keys_released.contains(&key), |edges| {
+            edges.keys_released.contains(&key)
+        })
     }
 
     pub fn shift_down(&self) -> bool {
@@ -436,11 +493,15 @@ impl Input {
     }
 
     pub fn mouse_pressed(&self, button: MouseButton) -> bool {
-        self.edge_visible() && self.mouse_buttons_pressed.contains(&button)
+        self.edge_visible(self.mouse_buttons_pressed.contains(&button), |edges| {
+            edges.mouse_pressed.contains(&button)
+        })
     }
 
     pub fn mouse_released(&self, button: MouseButton) -> bool {
-        self.edge_visible() && self.mouse_buttons_released.contains(&button)
+        self.edge_visible(self.mouse_buttons_released.contains(&button), |edges| {
+            edges.mouse_released.contains(&button)
+        })
     }
 
     /// Resolves a normalized axis from game-chosen physical keys.
@@ -532,7 +593,11 @@ impl Input {
 
     pub fn pad_button_pressed(&self, slot: usize, button: PadButton) -> bool {
         let index = button.index();
-        self.edge_visible() && index < PAD_BUTTON_SLOTS && self.pad(slot).buttons_pressed[index]
+        self.pad_connected(slot)
+            && index < PAD_BUTTON_SLOTS
+            && self.edge_visible(self.pad(slot).buttons_pressed[index], |edges| {
+                edges.pad_pressed[slot][index]
+            })
     }
 
     /// Left stick with the configured dead zone applied; length capped at 1.
@@ -730,6 +795,9 @@ impl Input {
             }
         }
         if let Some(target) = self.pads.get_mut(slot) {
+            if !frame.connected {
+                self.fixed_edges.pad_pressed[slot].fill(false);
+            }
             let previous_pressed = target.buttons_pressed;
             *target = PadSnapshot {
                 connected: frame.connected,
@@ -793,6 +861,7 @@ impl Input {
 
     /// Disconnects every pad (mirrors focus-loss semantics).
     pub fn clear_gamepads(&mut self) {
+        self.fixed_edges.pad_pressed.fill([false; PAD_BUTTON_SLOTS]);
         for pad in &mut self.pads {
             pad.cleared();
         }
@@ -1041,6 +1110,29 @@ mod tests {
             !input.key_pressed(KeyCode::KeyP),
             "the next frame clears the edge"
         );
+    }
+
+    #[test]
+    fn sub_tick_frames_keep_edges_for_the_next_fixed_update_only() {
+        let mut input = Input::new();
+        input.simulate_key(KeyCode::Space, true);
+        input.simulate_key(KeyCode::Space, false);
+        input.simulate_mouse_button(MouseButton::Left, true);
+        input.simulate_gamepad_button(0, PadButton::South, true);
+        input.finish_rendered_frame(true);
+        input.finish_rendered_frame(true);
+        assert!(!input.key_pressed(KeyCode::Space));
+        input.begin_fixed_step(0);
+        assert!(input.key_pressed(KeyCode::Space));
+        assert!(input.key_released(KeyCode::Space));
+        assert!(input.mouse_pressed(MouseButton::Left));
+        assert!(input.pad_button_pressed(0, PadButton::South));
+        input.begin_fixed_step(1);
+        assert!(!input.key_pressed(KeyCode::Space));
+        input.finish_rendered_frame(false);
+        input.begin_fixed_step(0);
+        assert!(!input.key_pressed(KeyCode::Space));
+        assert!(!input.pad_button_pressed(0, PadButton::South));
     }
 
     #[test]

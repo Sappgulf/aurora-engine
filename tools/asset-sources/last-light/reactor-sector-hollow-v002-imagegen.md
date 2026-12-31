@@ -1,7 +1,8 @@
 # Hollow Orbit v002 image provenance
 
 - Generated: 2026-09-14 via the host-native ImageGen tool.
-- Runtime output: `games/last-light/assets/reactor-sector-hollow-v002.png`
+- PNG master: `tools/asset-sources/last-light/masters/reactor-sector-hollow-v002.png`
+- Runtime output: `games/last-light/assets/reactor-sector-hollow-v002.webp`
 - Source candidate: `tools/asset-sources/last-light/reactor-sector-hollow-v002-source.png`
 - Contract: 1672×941 RGB PNG, 1×1 environment plate.
 - Intended use: Hollow Orbit floor plate and mission-select/launcher cover.

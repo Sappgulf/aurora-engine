@@ -1,0 +1,22 @@
+<!doctype html>
+<html lang="en">
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Aurora Lighting Studio</title>
+<link data-trunk rel="rust" data-bin="mesh_demo" data-wasm-opt="z">
+<style>
+  * { box-sizing: border-box }
+  body { margin: 0; background: #14191c; color: #efe9db; font: 16px/1.6 system-ui, sans-serif }
+  main { max-width: 1060px; margin: auto; padding: 1.25rem }
+  h1 { margin: 0; font-size: 2rem; letter-spacing: -.045em }
+  p { margin: .5rem 0 }
+  canvas { display: block; width: 100%; aspect-ratio: 16/9; background: #19232d; border: 1px solid #4b565c; border-radius: .5rem }
+  a, kbd { color: #f3cc91 }
+</style>
+<main>
+  <h1>Aurora Lighting Studio</h1>
+  <p>Compare a textured glTF crate, a rough ceramic block, and a polished metal sphere under the same light.</p>
+  <canvas id="aurora-canvas" tabindex="0" aria-label="Orbiting 3D scene with a textured crate and two material samples"></canvas>
+  <p><kbd>Space</kbd> hold camera · <kbd>I</kbd> environment lighting · <kbd>S</kbd> shadows · <kbd>K</kbd> sky · <kbd>[</kbd> <kbd>]</kbd> exposure</p>
+  <p><a href="../">All Aurora demos</a></p>
+</main>

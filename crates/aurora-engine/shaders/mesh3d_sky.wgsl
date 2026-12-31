@@ -16,6 +16,7 @@ struct Scene {
     // rgb = horizon color
     sky_horizon: vec4<f32>,
     shadow_params: vec4<f32>,
+    environment: vec4<f32>,
 }
 
 @group(0) @binding(0)
@@ -57,5 +58,5 @@ fn fs_main(in: SkyOutput) -> @location(0) vec4<f32> {
     let sun = scene.light_color.rgb * scene.light_color.a * scene.sky_zenith.a;
     color += sun * (disk * 6.0 + glow);
 
-    return vec4<f32>(color, 1.0);
+    return vec4<f32>(color * scene.environment.y, 1.0);
 }

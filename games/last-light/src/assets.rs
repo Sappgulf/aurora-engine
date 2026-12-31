@@ -668,14 +668,14 @@ impl TextureAsset {
     }
     pub fn path(self) -> &'static str {
         match self {
-            Self::ReactorSector => "reactor-sector-v001.png",
+            Self::ReactorSector => "reactor-sector-v001.webp",
             Self::ReactorSectorReclaim => "reactor-sector-reclaim-v001.png",
             Self::ReactorSectorVoice => "reactor-sector-voice-v001.png",
             Self::ReactorSectorTerms => "reactor-sector-terms-v003.png",
             Self::ReactorSectorGarden => "reactor-sector-garden-v003.png",
             Self::ReactorSectorChoir => "reactor-sector-choir-v001.png",
             Self::ReactorSectorVesper => "reactor-sector-vesper-v003.png",
-            Self::ReactorSectorHollow => "reactor-sector-hollow-v002.png",
+            Self::ReactorSectorHollow => "reactor-sector-hollow-v002.webp",
             Self::Units => "last-light-units-atlas-v001.png",
             Self::WardenMove => "warden-move-strip-v001.png",
             Self::WardenAttack => "warden-attack-strip-v001.png",
@@ -703,7 +703,7 @@ impl TextureAsset {
     }
     fn bytes(self) -> &'static [u8] {
         match self {
-            Self::ReactorSector => include_bytes!("../assets/reactor-sector-v001.png"),
+            Self::ReactorSector => include_bytes!("../assets/reactor-sector-v001.webp"),
             Self::ReactorSectorReclaim => {
                 include_bytes!("../assets/reactor-sector-reclaim-v001.png")
             }
@@ -712,7 +712,9 @@ impl TextureAsset {
             Self::ReactorSectorGarden => include_bytes!("../assets/reactor-sector-garden-v003.png"),
             Self::ReactorSectorChoir => include_bytes!("../assets/reactor-sector-choir-v001.png"),
             Self::ReactorSectorVesper => include_bytes!("../assets/reactor-sector-vesper-v003.png"),
-            Self::ReactorSectorHollow => include_bytes!("../assets/reactor-sector-hollow-v002.png"),
+            Self::ReactorSectorHollow => {
+                include_bytes!("../assets/reactor-sector-hollow-v002.webp")
+            }
             Self::Units => include_bytes!("../assets/last-light-units-atlas-v001.png"),
             Self::WardenMove => include_bytes!("../assets/warden-move-strip-v001.png"),
             Self::WardenAttack => include_bytes!("../assets/warden-attack-strip-v001.png"),
@@ -774,15 +776,12 @@ mod tests {
     use super::*;
     use std::collections::HashSet;
 
-    fn png_dimensions(bytes: &[u8]) -> Option<(u32, u32)> {
-        const PNG_SIGNATURE: &[u8; 8] = b"\x89PNG\r\n\x1a\n";
-        if bytes.len() < 24 || &bytes[..8] != PNG_SIGNATURE || &bytes[12..16] != b"IHDR" {
-            return None;
-        }
-        Some((
-            u32::from_be_bytes(bytes[16..20].try_into().ok()?),
-            u32::from_be_bytes(bytes[20..24].try_into().ok()?),
-        ))
+    fn image_dimensions(bytes: &[u8]) -> Option<(u32, u32)> {
+        image::ImageReader::new(std::io::Cursor::new(bytes))
+            .with_guessed_format()
+            .ok()?
+            .into_dimensions()
+            .ok()
     }
 
     fn png_color_type(bytes: &[u8]) -> Option<u8> {
@@ -799,14 +798,14 @@ mod tests {
     }
 
     #[test]
-    fn catalog_matches_embedded_png_dimensions_and_grids() {
+    fn catalog_matches_embedded_image_dimensions_and_grids() {
         for asset in TextureAsset::ALL {
             let spec = asset.spec();
             assert_eq!(spec.asset, asset);
             assert!(spec.grid.0 > 0 && spec.grid.1 > 0);
             assert_eq!(spec.frame_count(), spec.grid.0 * spec.grid.1);
             assert_eq!(
-                png_dimensions(asset.bytes_for_validation()),
+                image_dimensions(asset.bytes_for_validation()),
                 Some(spec.pixel_size),
                 "{} has drifted from its catalog dimensions",
                 asset.path()
@@ -857,10 +856,15 @@ mod tests {
         }
 
         let hollow = TextureAsset::ReactorSectorHollow;
-        assert_eq!(hollow.path(), "reactor-sector-hollow-v002.png");
+        assert_eq!(hollow.path(), "reactor-sector-hollow-v002.webp");
         assert_eq!(hollow.spec().role, TextureRole::EnvironmentPlate);
         assert_eq!(hollow.spec().pixel_size, (1672, 941));
-        assert_eq!(png_color_type(hollow.bytes_for_validation()), Some(2));
+        let image = image::load_from_memory_with_format(
+            hollow.bytes_for_validation(),
+            image::ImageFormat::WebP,
+        )
+        .expect("runtime Hollow Orbit plate decodes");
+        assert!(!image.color().has_alpha());
 
         let engineer_build = TextureAsset::EngineerBuild;
         assert_eq!(engineer_build.path(), "engineer-build-strip-v002.png");

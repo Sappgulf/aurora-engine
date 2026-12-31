@@ -38,8 +38,14 @@ pub struct DiagnosticSnapshot {
     pub fixed_steps_executed: usize,
     pub fixed_step_backlog: f32,
     pub fixed_steps_discarded: usize,
+    pub fixed_cpu_ms: f32,
+    pub update_cpu_ms: f32,
     pub render_cpu_ms: f32,
+    pub sprite_upload_cpu_ms: f32,
+    pub gpu_passes: Option<crate::GpuPassTimings>,
     pub draw_calls: usize,
+    pub mesh_draw_calls: usize,
+    pub shadow_draw_calls: usize,
     pub drawn_sprites: usize,
     pub invalid_sprites: usize,
     pub dropped_sprites: usize,
@@ -76,11 +82,12 @@ impl DiagnosticSnapshot {
         assets: &AssetLoadQueue,
         runtime: RuntimeStatus,
     ) -> Self {
-        let frame_ms = time.delta * 1_000.0;
+        let wall_delta = time.wall_delta();
+        let frame_ms = wall_delta * 1_000.0;
         Self {
             frame: time.frame,
-            fps: if time.delta > f32::EPSILON {
-                1.0 / time.delta
+            fps: if wall_delta > f32::EPSILON {
+                1.0 / wall_delta
             } else {
                 0.0
             },
@@ -89,8 +96,14 @@ impl DiagnosticSnapshot {
             fixed_steps_executed: time.fixed_steps_executed_last_frame(),
             fixed_step_backlog: time.fixed_step_backlog(),
             fixed_steps_discarded: time.fixed_steps_discarded_last_frame(),
+            fixed_cpu_ms: 0.0,
+            update_cpu_ms: 0.0,
             render_cpu_ms: render.cpu_frame_ms,
+            sprite_upload_cpu_ms: render.sprite_upload_cpu_ms,
+            gpu_passes: render.gpu_passes,
             draw_calls: render.draw_calls,
+            mesh_draw_calls: render.mesh_draw_calls,
+            shadow_draw_calls: render.shadow_draw_calls,
             drawn_sprites: render.drawn_sprites,
             invalid_sprites: render.invalid_sprites,
             dropped_sprites: render.dropped_sprites,
@@ -115,6 +128,31 @@ impl DiagnosticSnapshot {
             save_recoveries: runtime.save_recoveries,
             save_failures: runtime.save_failures,
         }
+    }
+}
+
+impl DiagnosticSnapshot {
+    pub(crate) fn frame_telemetry(self) -> serde_json::Value {
+        serde_json::json!({
+            "frame": self.frame,
+            "fps": self.fps,
+            "frame_ms": self.frame_ms,
+            "fixed_cpu_ms": self.fixed_cpu_ms,
+            "update_cpu_ms": self.update_cpu_ms,
+            "render_cpu_ms": self.render_cpu_ms,
+            "sprite_upload_cpu_ms": self.sprite_upload_cpu_ms,
+            "gpu_passes_ms": self.gpu_passes.map(|passes| serde_json::json!({
+                "shadow": passes.shadow_ms,
+                "mesh": passes.mesh_ms,
+                "sprites": passes.sprites_ms,
+                "post": passes.post_ms,
+            })),
+            "sprite_upload_bytes": self.sprite_upload_bytes,
+            "draw_calls": self.draw_calls,
+            "mesh_draw_calls": self.mesh_draw_calls,
+            "shadow_draw_calls": self.shadow_draw_calls,
+            "fixed_steps_discarded": self.fixed_steps_discarded,
+        })
     }
 }
 

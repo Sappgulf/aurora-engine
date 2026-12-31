@@ -7802,6 +7802,9 @@ impl Game for LastLight {
             "screen": screen,
             "mission": self.mission.id,
             "mission_time": self.mission_time,
+            "nav_queries": self.simulation.nav_search.queries,
+            "nav_expanded_cells": self.simulation.nav_search.expanded_cells,
+            "visible_fog_cells": self.fog.visible_cell_count(),
             "mission_cursor": self.mission_cursor,
             "selected": self.simulation.world.selection().ids().len(),
             "controller_mode": self.controller_mode,
@@ -7923,7 +7926,6 @@ impl Game for LastLight {
             building_commands,
             glow,
             ui,
-            mission_cover,
         ) = {
             let gpu = renderer.gpu();
             (
@@ -7952,12 +7954,6 @@ impl Game for LastLight {
                 assets::load_texture(&gpu, TextureAsset::BuildingCommands),
                 Texture::soft_circle(&gpu, 64, Color::WHITE),
                 Texture::solid(&gpu, Color::WHITE),
-                Texture::from_bytes(
-                    &gpu,
-                    include_bytes!("../assets/reactor-sector-hollow-v002.png"),
-                    "menu.cover.aurora-last-light",
-                )
-                .expect("cover texture should decode"),
             )
         };
         let environment_plates = [
@@ -7980,6 +7976,7 @@ impl Game for LastLight {
             .get(&TextureAsset::ReactorSector)
             .copied()
             .expect("default environment plate must be loaded");
+        self.tex_mission_cover = environment_plates[&TextureAsset::ReactorSectorHollow];
         self.environment_textures = environment_plates;
         self.tex_units = renderer.add_texture(units);
         self.tex_warden_move = renderer.add_texture(warden_move);
@@ -7998,7 +7995,6 @@ impl Game for LastLight {
         self.tex_down_reactions = renderer.add_texture(down_reactions);
         self.tex_structures = renderer.add_texture(structures);
         self.tex_portraits = renderer.add_texture(portraits);
-        self.tex_mission_cover = renderer.add_texture(mission_cover);
         self.tex_resources = renderer.add_texture(resources);
         self.tex_resource_effects = renderer.add_texture(resource_effects);
         self.tex_terrain_details = renderer.add_texture(terrain_details);

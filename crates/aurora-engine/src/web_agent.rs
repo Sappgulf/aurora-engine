@@ -33,10 +33,12 @@ use winit::window::Window;
 use crate::agent::{
     parse_key_code, parse_mouse_button, parse_pad_button, parse_pad_stick, AgentCommand,
 };
+use crate::diagnostics::DiagnosticSnapshot;
 use crate::input::Input;
 
 thread_local! {
     static QUEUE: RefCell<Vec<AgentCommand>> = const { RefCell::new(Vec::new()) };
+    static DIAGNOSTICS: RefCell<Option<DiagnosticSnapshot>> = const { RefCell::new(None) };
     static STATE: RefCell<Value> = const { RefCell::new(Value::Null) };
     static WAKE: RefCell<Option<Box<dyn Fn()>>> = const { RefCell::new(None) };
 }
@@ -73,6 +75,10 @@ pub fn drain(input: &mut Input) -> Vec<(String, Value)> {
 /// Called from the app loop after updates: publishes fresh game state.
 pub fn publish(state: Option<Value>) {
     STATE.with(|slot| *slot.borrow_mut() = state.unwrap_or(Value::Null));
+}
+
+pub(crate) fn publish_diagnostics(snapshot: DiagnosticSnapshot) {
+    DIAGNOSTICS.with(|slot| *slot.borrow_mut() = Some(snapshot));
 }
 
 fn queue_command(command: AgentCommand) {
@@ -193,6 +199,14 @@ pub fn install() {
         })
     }) as Box<dyn FnMut() -> String>);
     bridge!("auroraState", state);
+
+    let diagnostics = Closure::wrap(Box::new(move || {
+        DIAGNOSTICS.with(|slot| {
+            let telemetry = slot.borrow().map(DiagnosticSnapshot::frame_telemetry);
+            serde_json::to_string(&telemetry).unwrap_or_else(|_| "null".to_owned())
+        })
+    }) as Box<dyn FnMut() -> String>);
+    bridge!("auroraDiagnostics", diagnostics);
 
     log::info!("web agent bridge installed on window");
 }

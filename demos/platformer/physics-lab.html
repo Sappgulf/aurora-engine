@@ -1,0 +1,29 @@
+<!doctype html>
+<html lang="en">
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Aurora Physics Lab</title>
+<link data-trunk rel="rust" data-bin="physics_lab" data-wasm-opt="z">
+<style>
+  * { box-sizing: border-box }
+  body { margin: 0; background: #0a131f; color: #e0edf6; font: 16px/1.5 system-ui, sans-serif }
+  main { max-width: 1060px; margin: auto; padding: 1.25rem }
+  h1 { margin: 0; font-size: 2rem; letter-spacing: -.045em }
+  p { margin: .5rem 0 }
+  canvas { display: block; width: 100%; aspect-ratio: 16/9; background: #071019; border: 1px solid #335266; border-radius: .5rem; touch-action: none }
+  dl { display: grid; grid-template-columns: max-content 1fr; gap: .35rem .9rem }
+  dt { color: #83e4ca }
+  dd { margin: 0 }
+  a { color: #83e4ca }
+</style>
+<main>
+  <h1>Aurora Physics Lab</h1>
+  <p>Try the lift, ramp, drop-through ledges, and thin wall. Aim the collision probe with your pointer. Its short line points along the contact normal.</p>
+  <canvas id="aurora-canvas" tabindex="0" aria-label="Physics Lab playfield"></canvas>
+  <dl>
+    <dt>Play</dt><dd>A / D or arrows to move, Space to jump, S + Space to drop, Shift to dash, R to reset.</dd>
+    <dt>Inspect</dt><dd>P to pause, N to advance one tick, F9 to start or stop recording, F10 to replay.</dd>
+    <dt>Edit</dt><dd>F2 to enter, drag a solid, ledge, or lift. E selects the next item, arrows nudge, Z undoes, Y redoes, and Enter plays from the checkpoint.</dd>
+  </dl>
+  <p><a href="../">All Aurora demos</a></p>
+</main>

@@ -148,12 +148,25 @@ line.
 
 ```bash
 cargo run -p playground      # free-roam particles / camera
-cargo run -p platformer      # 3 data-driven levels: checkpoints, movers, replay verify; bot-tested
+cargo run -p platformer      # five campaign levels with checkpoints and replay verification
 cargo run -p aurora_run      # earlier arcade vertical slice
 cargo run -p triangle_demo   # M0 NDC triangle
-cargo run -p mesh_demo       # 3D: glTF + PBR + shadow maps + sky; S/K/H toggles
+cargo run -p mesh_demo       # lighting studio
+cargo run -p platformer --bin physics_lab
 cargo run -p skirmish        # free-play two-base RTS skirmish vs. the engine's SimpleAggroAi
 ```
+
+The Physics Lab has a moving lift, a ramp seam, drop-through ledges, and a thin
+wall. Aim the probe with the mouse, pause with **P**, advance one tick with
+**N**, and record or replay with **F9** and **F10**. Press **F2** to edit and drag
+geometry. **E** selects the next object, the arrow keys nudge it, and **Z**
+or **Y** undo or redo the edit. **Enter** plays the edited
+level from its checkpoint. Lab edits and recordings live in the session.
+
+In the Lighting Studio, **Space** holds the camera, **I** compares ambient and
+environment lighting, **S** toggles shadows, **K** toggles the sky, and
+**[** / **]** adjust exposure. The 3D renderer supports embedded PNG base-color
+textures on UV0 and a built-in studio light probe.
 
 ## Features
 
@@ -291,6 +304,23 @@ npm run test:browser
 
 See [playtests/README.md](playtests/README.md) for checkpoints and assertions.
 
+The engine preview bundles the platformer, Physics Lab, Lighting Studio, and
+Last Light in one local site.
+
+```bash
+npm run preview:build
+npm run test:engine-preview
+```
+
+The preview test opens the browser builds and records WASM transfer size,
+first observed frame time, and frame p50/p95/p99. On macOS,
+`AURORA_HARDWARE=1 npm run test:engine-preview` checks headed Chrome.
+The telemetry includes CPU phases and GPU pass samples when the adapter
+supports timestamp queries. A GPU sample is the last completed readback.
+For the native bridge, set `AURORA_AGENT_PORT` and send a `diagnostics`
+command. For headless tactical scale, run
+`cargo test -p last_light crowded_corridor_orders -- --nocapture`.
+
 ## Local release gate
 
 Aurora deliberately uses a reproducible local release gate instead of hosted
@@ -309,7 +339,7 @@ npm run test:browser
 ```
 
 `./scripts/check-web-budget.sh` enforces the current 18 MiB WASM and 20 MiB
-source-art budgets after the web build. The limits are deliberately visible: an
+runtime-art budgets after the web build. The limits are deliberately visible: an
 asset addition that exceeds either one needs a delivery decision, not a silent
 download-size regression.
 

@@ -1136,6 +1136,107 @@ pub fn raycast_any(
     None
 }
 
+/// Cast a finite segment and return its nearest geometric contact.
+/// One-way platforms and ramps report contacts only when approached from
+/// their walkable side. A cast inside a solid reports an immediate hit.
+pub fn cast_segment(
+    context: &CollisionContext<'_>,
+    origin: Vec2,
+    delta: Vec2,
+) -> Option<SegmentHit> {
+    let end = origin + delta;
+    if !origin.is_finite() || !end.is_finite() || !delta.is_finite() || delta == Vec2::ZERO {
+        return None;
+    }
+
+    let mut nearest: Option<SegmentHit> = None;
+    let mut offer = |fraction: f32, normal: Vec2| {
+        if (0.0..=1.0).contains(&fraction) && nearest.is_none_or(|hit| fraction < hit.fraction) {
+            nearest = Some(SegmentHit {
+                fraction,
+                point: origin + delta * fraction,
+                normal,
+            });
+        }
+    };
+
+    let map_bounds = Aabb {
+        min: origin.min(end).map(f32::next_down),
+        max: origin.max(end),
+    };
+    let tile_bounds = context.tilemap.into_iter().flat_map(|map| {
+        map.solid_cells_intersecting(map_bounds)
+            .into_iter()
+            .filter_map(|cell| map.cell_bounds(cell))
+    });
+    for rect in context
+        .solids
+        .iter()
+        .copied()
+        .chain(context.platforms.iter().map(|platform| platform.bounds))
+        .chain(tile_bounds)
+    {
+        if let Some((fraction, normal)) = segment_box(rect, origin, delta) {
+            offer(fraction, normal);
+        }
+    }
+    if delta.y < 0.0 {
+        for ledge in context.one_ways {
+            let fraction = (ledge.max.y - origin.y) / delta.y;
+            let x = origin.x + fraction * delta.x;
+            if x >= ledge.min.x && x <= ledge.max.x {
+                offer(fraction, Vec2::Y);
+            }
+        }
+    }
+    for slope in context.slopes {
+        let normal = slope_normal(slope);
+        let approach = normal.dot(delta);
+        if approach < 0.0 {
+            let surface = Vec2::new(slope.bounds.min.x, slope.surface_at(slope.bounds.min.x));
+            let fraction = normal.dot(surface - origin) / approach;
+            let x = origin.x + fraction * delta.x;
+            if x >= slope.bounds.min.x && x <= slope.bounds.max.x {
+                offer(fraction, normal);
+            }
+        }
+    }
+    nearest
+}
+
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct SegmentHit {
+    pub fraction: f32,
+    pub point: Vec2,
+    pub normal: Vec2,
+}
+
+fn segment_box(rect: Aabb, origin: Vec2, delta: Vec2) -> Option<(f32, Vec2)> {
+    let mut enter = 0.0_f32;
+    let mut exit = 1.0_f32;
+    let mut normal = solid_normal(&rect, origin);
+    for (axis, basis) in [Vec2::X, Vec2::Y].into_iter().enumerate() {
+        if delta[axis] == 0.0 {
+            if origin[axis] < rect.min[axis] || origin[axis] > rect.max[axis] {
+                return None;
+            }
+            continue;
+        }
+        let a = (rect.min[axis] - origin[axis]) / delta[axis];
+        let b = (rect.max[axis] - origin[axis]) / delta[axis];
+        let near = a.min(b);
+        if near > enter {
+            enter = near;
+            normal = -basis * delta[axis].signum();
+        }
+        exit = exit.min(a.max(b));
+        if enter > exit {
+            return None;
+        }
+    }
+    Some((enter, normal))
+}
+
 fn solid_normal(rect: &Aabb, point: Vec2) -> Vec2 {
     // Distance to each face; smallest wins. Handles corner samples sanely by
     // tie-breaking upward (the common walkable case).
@@ -1169,6 +1270,53 @@ mod tests {
 
     const GRAVITY: f32 = 1_800.0;
     const DT: f32 = 1.0 / 60.0;
+
+    #[test]
+    fn segment_cast_hits_thin_nearest_geometry_and_respects_range() {
+        let solids = [
+            Aabb {
+                min: Vec2::new(8.0, -1.0),
+                max: Vec2::new(10.0, 1.0),
+            },
+            Aabb {
+                min: Vec2::new(3.2, -1.0),
+                max: Vec2::new(3.3, 1.0),
+            },
+        ];
+        let context = CollisionContext {
+            solids: &solids,
+            ..CollisionContext::empty()
+        };
+        assert_eq!(
+            cast_segment(&context, Vec2::ZERO, Vec2::new(3.1, 0.0)),
+            None
+        );
+        let hit = cast_segment(&context, Vec2::ZERO, Vec2::new(10.0, 0.0)).unwrap();
+        assert!(hit.point.abs_diff_eq(Vec2::new(3.2, 0.0), 0.000_001));
+        assert_eq!(hit.normal, Vec2::NEG_X);
+        assert_eq!(
+            cast_segment(&context, Vec2::ZERO, Vec2::splat(f32::INFINITY)),
+            None
+        );
+    }
+
+    #[test]
+    fn segment_cast_on_one_way_is_directional() {
+        let ledges = [Aabb {
+            min: Vec2::splat(-2.0),
+            max: Vec2::ZERO,
+        }];
+        let context = CollisionContext {
+            one_ways: &ledges,
+            ..CollisionContext::empty()
+        };
+        let start = Vec2::new(-1.0, 2.0);
+        let delta = Vec2::new(0.0, -4.0);
+        let hit = cast_segment(&context, start, delta).unwrap();
+        assert_eq!(hit.fraction, 0.5);
+        assert_eq!(hit.normal, Vec2::Y);
+        assert_eq!(cast_segment(&context, start + delta, -delta), None);
+    }
 
     fn ground_solids() -> Vec<Aabb> {
         vec![Aabb::new(Vec2::new(-500.0, -100.0), Vec2::new(500.0, 0.0))]

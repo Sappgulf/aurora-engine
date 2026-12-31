@@ -12,6 +12,7 @@ struct Scene {
     sky_horizon: vec4<f32>,
     // x = shadows enabled, y = depth bias, z = shadow texel size
     shadow_params: vec4<f32>,
+    environment: vec4<f32>,
 }
 
 @group(0) @binding(0)
@@ -19,6 +20,7 @@ var<uniform> scene: Scene;
 
 struct Object {
     model: mat4x4<f32>,
+    normal_model: mat4x4<f32>,
     base_color: vec4<f32>,
     emissive: vec4<f32>,
     // x = metallic, y = roughness
@@ -33,6 +35,15 @@ var shadow_map: texture_depth_2d;
 
 @group(2) @binding(1)
 var shadow_sampler_cmp: sampler_comparison;
+
+@group(0) @binding(1)
+var environment_map: texture_2d<f32>;
+@group(0) @binding(2)
+var environment_sampler: sampler;
+@group(3) @binding(0)
+var base_color_map: texture_2d<f32>;
+@group(3) @binding(1)
+var base_color_sampler: sampler;
 
 struct VertexInput {
     @location(0) position: vec3<f32>,
@@ -53,14 +64,20 @@ fn vs_main(in: VertexInput) -> VertexOutput {
     let world = object.model * vec4<f32>(in.position, 1.0);
     out.clip_position = scene.view_proj * world;
     out.world_pos = world.xyz;
-    // Assumes a uniformly scaled model matrix, so the 3x3 part alone is
-    // enough to rotate normals correctly without an inverse-transpose.
-    out.world_normal = normalize((object.model * vec4<f32>(in.normal, 0.0)).xyz);
+    out.world_normal = (object.normal_model * vec4<f32>(in.normal, 0.0)).xyz;
     out.uv = in.uv;
     return out;
 }
 
 const PI: f32 = 3.14159265359;
+
+fn environment_sample(direction: vec3<f32>, level: f32) -> vec3<f32> {
+    let uv = vec2<f32>(
+        atan2(direction.z, direction.x) / (2.0 * PI) + 0.5,
+        asin(clamp(direction.y, -1.0, 1.0)) / PI + 0.5
+    );
+    return textureSampleLevel(environment_map, environment_sampler, uv, level).rgb;
+}
 
 fn distribution_ggx(n_dot_h: f32, roughness: f32) -> f32 {
     let a = roughness * roughness;
@@ -117,7 +134,8 @@ fn fs_main(in: VertexOutput) -> @location(0) vec4<f32> {
 
     let metallic = object.metallic_roughness.x;
     let roughness = clamp(object.metallic_roughness.y, 0.04, 1.0);
-    let base_color = object.base_color.rgb;
+    let base = object.base_color * textureSample(base_color_map, base_color_sampler, in.uv);
+    let base_color = base.rgb;
 
     let f0 = mix(vec3<f32>(0.04), base_color, metallic);
 
@@ -143,8 +161,16 @@ fn fs_main(in: VertexOutput) -> @location(0) vec4<f32> {
     // Hemispheric ambient from the sky gradient so unlit faces read as dim,
     // not pure black.
     let up = clamp(n.y * 0.5 + 0.5, 0.0, 1.0);
-    color += mix(scene.sky_horizon.rgb, scene.sky_zenith.rgb, up) * base_color * 0.22;
+    if scene.environment.x > 0.0 {
+        let fresnel = fresnel_schlick(n_dot_v, f0);
+        let irradiance = environment_sample(n, 4.0);
+        let reflection = environment_sample(reflect(-v, n), roughness * 4.0);
+        let ambient = irradiance * base_color * (1.0 - metallic) * (1.0 - fresnel) * 1.5;
+        color += (ambient + reflection * fresnel) * scene.environment.x;
+    } else {
+        color += mix(scene.sky_horizon.rgb, scene.sky_zenith.rgb, up) * base_color * 0.22;
+    }
     color += object.emissive.rgb;
 
-    return vec4<f32>(color, object.base_color.a);
+    return vec4<f32>(color * scene.environment.y, base.a);
 }
