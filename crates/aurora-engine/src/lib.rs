@@ -121,9 +121,9 @@ pub use profile::{
 #[cfg(feature = "3d")]
 pub use renderer::Mesh3DHandle;
 pub use renderer::{GpuContext, PointLight, RenderBudget, RenderQuality, Renderer};
-pub use renderer::{RenderStats, TextureHandle};
 #[cfg(feature = "3d")]
-pub use renderer::{ShadowSettings, SkySettings};
+pub use renderer::{PointLight3D, ShadowSettings, SkySettings, MAX_POINT_LIGHTS_3D};
+pub use renderer::{RenderStats, TextureHandle};
 pub use rts::{
     ArmorClass, BlobId, BlockId, BuildId, BuildItem, BuildQueue, BuildQueueError, BuildRecipe,
     CombatEvent, CombatProfile, DamageType, FactionId, FlubberBlob, FlubberId, FogOfWar, FogState,

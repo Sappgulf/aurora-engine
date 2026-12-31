@@ -189,6 +189,29 @@ impl Default for ShadowSettings {
     }
 }
 
+#[cfg(feature = "3d")]
+fn shadow_projection(direction: Vec3, center: Vec3, shadow: ShadowSettings) -> Mat4 {
+    let direction = if direction.length_squared() > 1e-8 {
+        direction.normalize()
+    } else {
+        Vec3::new(-0.4, -1.0, -0.3).normalize()
+    };
+    let up = if direction.y.abs() > 0.99 {
+        Vec3::Z
+    } else {
+        Vec3::Y
+    };
+    let half = shadow.extent;
+    // Move in whole blocks of texels. Edges then never shimmer as the center
+    // follows a camera, and the cached map stays valid between moves.
+    let step = 2.0 * half / shadow.map_size.max(1) as f32 * 64.0;
+    let facing = Mat4::look_at_rh(Vec3::ZERO, direction, up);
+    let snapped = (facing.transform_point3(center) / step).round() * step;
+    let center = facing.inverse().transform_point3(snapped);
+    let view = Mat4::look_at_rh(center - direction * (half * 2.0), center, up);
+    Mat4::orthographic_rh(-half, half, -half, half, 0.1, half * 4.0) * view
+}
+
 /// Gradient sky rendered as the Mesh3D background and reused as hemispheric
 /// ambient light by the PBR shader.
 #[cfg(feature = "3d")]
@@ -220,10 +243,65 @@ impl Default for SkySettings {
 struct QueuedMesh3D {
     camera_visible: bool,
     light_visible: bool,
+    casts_shadow: bool,
     mesh: Mesh3DHandle,
     base_color_texture: Option<TextureHandle>,
     transform: Mat4,
     material: Material3D,
+}
+
+/// Maximum local lights evaluated by the 3D pass each frame.
+#[cfg(feature = "3d")]
+pub const MAX_POINT_LIGHTS_3D: usize = 16;
+
+/// Local light with a smooth falloff that reaches zero at `range`.
+/// Point lights shade every mesh but do not cast shadows.
+#[cfg(feature = "3d")]
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct PointLight3D {
+    pub position: Vec3,
+    pub color: Color,
+    pub intensity: f32,
+    pub range: f32,
+}
+
+#[cfg(feature = "3d")]
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, bytemuck::Pod, bytemuck::Zeroable)]
+struct PointLight3DUniform {
+    // xyz = world position, w = range
+    position_range: [f32; 4],
+    // rgb = color multiplied by intensity
+    radiance: [f32; 4],
+}
+
+/// Keeps finite, contributing lights in submission order, up to the budget.
+#[cfg(feature = "3d")]
+fn pack_point_lights(
+    lights: &[PointLight3D],
+) -> ([PointLight3DUniform; MAX_POINT_LIGHTS_3D], usize) {
+    let mut packed = [PointLight3DUniform::default(); MAX_POINT_LIGHTS_3D];
+    let mut count = 0;
+    for light in lights {
+        let color = [light.color.r, light.color.g, light.color.b].map(|v| v * light.intensity);
+        if !light.position.is_finite()
+            || !light.range.is_finite()
+            || light.range <= 0.0
+            || !color.iter().all(|v| v.is_finite() && *v >= 0.0)
+            || color.iter().all(|v| *v == 0.0)
+        {
+            continue;
+        }
+        if count == MAX_POINT_LIGHTS_3D {
+            break;
+        }
+        packed[count] = PointLight3DUniform {
+            position_range: light.position.extend(light.range).to_array(),
+            radiance: [color[0], color[1], color[2], 0.0],
+        };
+        count += 1;
+    }
+    (packed, count)
 }
 
 /// Camera + single directional light state written to the scene uniform
@@ -267,8 +345,11 @@ struct Scene3DUniform {
     sky_horizon: [f32; 4],
     // x = shadows enabled, y = depth bias, z = shadow texel size
     shadow_params: [f32; 4],
-    // x = environment intensity, y = exposure multiplier
+    // x = environment intensity, y = exposure multiplier, z = point light count
     environment: [f32; 4],
+    // rgb = linear fog color, a = exponential density per world unit
+    fog: [f32; 4],
+    point_lights: [PointLight3DUniform; MAX_POINT_LIGHTS_3D],
 }
 
 #[cfg(feature = "3d")]
@@ -514,6 +595,10 @@ pub struct Renderer {
     #[cfg(feature = "3d")]
     exposure: f32,
     #[cfg(feature = "3d")]
+    point_lights3d: ([PointLight3DUniform; MAX_POINT_LIGHTS_3D], usize),
+    #[cfg(feature = "3d")]
+    fog: [f32; 4],
+    #[cfg(feature = "3d")]
     mesh3d_white_texture: Texture,
     // Directional-light shadow map (depth-only pass + comparison sampling)
     #[cfg(feature = "3d")]
@@ -545,6 +630,8 @@ pub struct Renderer {
     shadow_map_size: u32,
     #[cfg(feature = "3d")]
     raster_shadow_cache: RasterShadowCache,
+    #[cfg(feature = "3d")]
+    shadow_center: Vec3,
     #[cfg(feature = "3d")]
     sky: SkySettings,
 }
@@ -1699,6 +1786,10 @@ impl Renderer {
             #[cfg(feature = "3d")]
             exposure: 1.0,
             #[cfg(feature = "3d")]
+            point_lights3d: pack_point_lights(&[]),
+            #[cfg(feature = "3d")]
+            fog: [0.0; 4],
+            #[cfg(feature = "3d")]
             mesh3d_white_texture,
             #[cfg(feature = "3d")]
             shadow_texture,
@@ -1726,6 +1817,8 @@ impl Renderer {
             shadow_map_size,
             #[cfg(feature = "3d")]
             raster_shadow_cache: RasterShadowCache::default(),
+            #[cfg(feature = "3d")]
+            shadow_center: Vec3::ZERO,
             #[cfg(feature = "3d")]
             sky: SkySettings::default(),
         })
@@ -2098,6 +2191,25 @@ impl Renderer {
         }
     }
 
+    /// Replaces the local lights used by the mesh pipeline. Lights persist
+    /// between frames; entries beyond [`MAX_POINT_LIGHTS_3D`] are ignored.
+    #[cfg(feature = "3d")]
+    pub fn set_point_lights3d(&mut self, lights: &[PointLight3D]) {
+        self.point_lights3d = pack_point_lights(lights);
+    }
+
+    /// Blends meshes toward `color` (linear) with exponential distance fog.
+    /// A density of zero disables it. The sky is not fogged.
+    #[cfg(feature = "3d")]
+    pub fn set_fog3d(&mut self, color: Color, density: f32) {
+        let density = if density.is_finite() {
+            density.clamp(0.0, 1.0)
+        } else {
+            0.0
+        };
+        self.fog = [color.r, color.g, color.b, density];
+    }
+
     /// Points [`Renderer::reload_shaders`] at a directory of WGSL overrides.
     /// Each file name must match the embedded shader (`sprite.wgsl`,
     /// `post.wgsl`, `triangle.wgsl`, plus `mesh3d*.wgsl` under the `3d`
@@ -2252,28 +2364,19 @@ impl Renderer {
     }
 
     /// Ortho light-space projection covering a half-`extent` box around the
-    /// origin, used both for the shadow depth pass and bias sampling.
+    /// shadow center, used both for the shadow depth pass and bias sampling.
     #[cfg(feature = "3d")]
     fn light_view_projection(&self) -> Mat4 {
-        let direction = self.mesh3d_scene.light_dir;
-        let direction = if direction.length_squared() > 1e-8 {
-            direction
-        } else {
-            Vec3::new(-0.4, -1.0, -0.3)
+        shadow_projection(self.mesh3d_scene.light_dir, self.shadow_center, self.shadow)
+    }
+
+    /// Centers the raster shadow region, by default on the world origin. Move
+    /// it with the view so large scenes keep their shadows.
+    #[cfg(feature = "3d")]
+    pub fn set_shadow_center(&mut self, center: Vec3) {
+        if center.is_finite() {
+            self.shadow_center = center;
         }
-        .normalize_or_zero();
-        let center = Vec3::ZERO;
-        let eye = center - direction * (self.shadow.extent * 2.0);
-        let up = if direction.y.abs() > 0.99 {
-            Vec3::Z
-        } else {
-            Vec3::Y
-        };
-        let half = self.shadow.extent;
-        let view = Mat4::look_at_rh(eye, center, up);
-        let projection =
-            Mat4::orthographic_rh(-half, half, -half, half, 0.1, self.shadow.extent * 4.0);
-        projection * view
     }
 
     /// Queues a mesh instance for the next frame (call during `on_update`).
@@ -2291,10 +2394,34 @@ impl Renderer {
         material: Material3D,
         base_color_texture: Option<TextureHandle>,
     ) {
+        self.push_mesh3d(mesh, transform, material, base_color_texture, true);
+    }
+
+    /// Queues a mesh that casts no shadow, such as a glowing particle.
+    #[cfg(feature = "3d")]
+    pub fn queue_shadowless_mesh3d(
+        &mut self,
+        mesh: Mesh3DHandle,
+        transform: Mat4,
+        material: Material3D,
+    ) {
+        self.push_mesh3d(mesh, transform, material, None, false);
+    }
+
+    #[cfg(feature = "3d")]
+    fn push_mesh3d(
+        &mut self,
+        mesh: Mesh3DHandle,
+        transform: Mat4,
+        material: Material3D,
+        base_color_texture: Option<TextureHandle>,
+        casts_shadow: bool,
+    ) {
         if self.meshes3d.get(mesh.0).is_some_and(Option::is_some) && transform.is_finite() {
             self.mesh3d_queue.push(QueuedMesh3D {
                 camera_visible: true,
-                light_visible: true,
+                light_visible: casts_shadow,
+                casts_shadow,
                 mesh,
                 base_color_texture,
                 transform,
@@ -2357,7 +2484,10 @@ impl Renderer {
         let ray_nodes = if self.prefer_ray_shadows && self.shadow.enabled {
             self.ray_shadows.update(
                 &self.queue,
-                mesh3d_queue.iter().map(|item| (item.mesh, item.transform)),
+                mesh3d_queue
+                    .iter()
+                    .filter(|item| item.casts_shadow)
+                    .map(|item| (item.mesh, item.transform)),
             )
         } else {
             0
@@ -2387,11 +2517,12 @@ impl Renderer {
                 };
                 if let Some(bounds) = mesh.bounds {
                     item.camera_visible = bounds.potentially_visible(camera_clip * item.transform);
-                    item.light_visible =
-                        light_clip.is_some_and(|m| bounds.potentially_visible(m * item.transform));
+                    item.light_visible = item.casts_shadow
+                        && light_clip
+                            .is_some_and(|m| bounds.potentially_visible(m * item.transform));
                 } else {
                     item.camera_visible = true;
-                    item.light_visible = light_clip.is_some();
+                    item.light_visible = item.casts_shadow && light_clip.is_some();
                 }
                 culled_meshes += usize::from(!item.camera_visible);
                 item.camera_visible || item.light_visible
@@ -2454,7 +2585,14 @@ impl Renderer {
                     1.0 / self.shadow.map_size.max(1) as f32,
                     ray_nodes as f32,
                 ],
-                environment: [self.environment_intensity, self.exposure, 0.0, 0.0],
+                environment: [
+                    self.environment_intensity,
+                    self.exposure,
+                    self.point_lights3d.1 as f32,
+                    0.0,
+                ],
+                fog: self.fog,
+                point_lights: self.point_lights3d.0,
             };
             self.queue.write_buffer(
                 &self.mesh3d_scene_buffer,
@@ -3199,6 +3337,30 @@ mod tests {
 
     #[cfg(feature = "3d")]
     #[test]
+    fn shadow_region_follows_its_center_in_whole_texels() {
+        use super::{shadow_projection, ShadowSettings, Vec3};
+        let shadow = ShadowSettings {
+            extent: 16.0,
+            ..ShadowSettings::default()
+        };
+        let sun = Vec3::new(-0.4, -1.0, -0.3);
+        let far = Vec3::new(300.0, 5.0, -200.0);
+        let at = |center| shadow_projection(sun, center, shadow);
+        assert!(at(Vec3::ZERO).project_point3(far).abs().max_element() > 1.0);
+        let inside = at(far).project_point3(far);
+        assert!(inside.truncate().abs().max_element() < 0.05);
+        // Any fixed point lands on the same sub-texel spot after a move.
+        let moved = at(far + Vec3::new(3.0, 0.0, 1.0)).project_point3(far);
+        let texels = (moved - inside).truncate() * shadow.map_size as f32 * 0.5;
+        assert!(
+            (texels - texels.round()).abs().max_element() < 0.05,
+            "{texels}"
+        );
+        assert_eq!(at(far), at(far + Vec3::splat(0.0001)));
+    }
+
+    #[cfg(feature = "3d")]
+    #[test]
     fn shadow_cache_tracks_every_light_visible_caster_and_invalidation() {
         use super::*;
         let make = |mesh: usize, pos: Vec3, light_visible: bool| QueuedMesh3D {
@@ -3208,6 +3370,7 @@ mod tests {
             base_color_texture: None,
             camera_visible: true,
             light_visible,
+            casts_shadow: true,
         };
         let items = vec![
             make(0, Vec3::ZERO, true),
@@ -3256,6 +3419,39 @@ mod tests {
     fn quality_presets_use_bounded_light_budgets() {
         assert!(RenderQuality::Performance.light_budget() < RenderQuality::Balanced.light_budget());
         assert!(RenderQuality::Balanced.light_budget() < RenderQuality::Cinematic.light_budget());
+    }
+
+    #[cfg(feature = "3d")]
+    #[test]
+    fn point_lights_skip_invalid_entries_and_respect_the_budget() {
+        use super::{pack_point_lights, PointLight3D, MAX_POINT_LIGHTS_3D};
+        use crate::Color;
+        use glam::Vec3;
+        let light = PointLight3D {
+            position: Vec3::X,
+            color: Color::WHITE,
+            intensity: 2.0,
+            range: 5.0,
+        };
+        let (packed, count) = pack_point_lights(&[
+            PointLight3D {
+                range: 0.0,
+                ..light
+            },
+            PointLight3D {
+                position: Vec3::splat(f32::NAN),
+                ..light
+            },
+            PointLight3D {
+                intensity: 0.0,
+                ..light
+            },
+            light,
+        ]);
+        assert_eq!(count, 1);
+        assert_eq!(packed[0].position_range, [1.0, 0.0, 0.0, 5.0]);
+        assert_eq!(packed[0].radiance[0], 2.0);
+        assert_eq!(pack_point_lights(&[light; 40]).1, MAX_POINT_LIGHTS_3D);
     }
 
     #[test]

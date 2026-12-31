@@ -220,7 +220,7 @@ impl Mesh3D {
                 let b = a + stride;
                 let c = a + 1;
                 let d = b + 1;
-                indices.extend_from_slice(&[a, b, c, c, b, d]);
+                indices.extend_from_slice(&[a, c, b, c, d, b]);
             }
         }
         Self::new(vertices, indices).expect("uv sphere geometry is valid")
@@ -345,13 +345,18 @@ mod tests {
 
     #[test]
     fn procedural_winding_agrees_with_vertex_normals() {
-        for mesh in [Mesh3D::unit_plane(), Mesh3D::cube()] {
+        for mesh in [
+            Mesh3D::unit_plane(),
+            Mesh3D::cube(),
+            Mesh3D::uv_sphere(8, 4),
+        ] {
             for face in mesh.indices.chunks_exact(3) {
                 let a = mesh.vertices[face[0] as usize];
                 let b = mesh.vertices[face[1] as usize];
                 let c = mesh.vertices[face[2] as usize];
                 let n = (b.position - a.position).cross(c.position - a.position);
-                assert!(n.dot(a.normal) > 0.);
+                // Sphere poles contain zero-area triangles.
+                assert!(n.length() < 1e-6 || n.dot(a.normal + b.normal + c.normal) > 0.);
             }
         }
     }

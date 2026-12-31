@@ -2,7 +2,7 @@
 
 mod editor;
 
-pub use editor::{Command, Editor};
+pub use editor::{Command, Editor, NodeSpec};
 
 use glam::{EulerRot, Mat4, Quat, Vec3};
 use serde::{Deserialize, Serialize};
@@ -13,6 +13,8 @@ pub const VERSION: u32 = 2;
 pub const MAX_FILE_BYTES: usize = 32 * 1024 * 1024;
 pub const MAX_MODEL_BYTES: usize = 16 * 1024 * 1024;
 const MAX_ENTITIES: usize = 512;
+/// Most particles one emitter keeps alive.
+pub const MAX_PARTICLES: usize = 500;
 const MAX_COLLECTIONS: usize = 32;
 pub type Id = u32;
 
@@ -47,9 +49,57 @@ pub struct Scene {
     pub id: Id,
     pub name: String,
     pub entities: Vec<Entity>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub environment: Option<Environment>,
 }
 
 pub type Prefab = Scene;
+
+/// Per-scene look. Colors are sRGB channel values in 0..=1. An absent
+/// environment keeps the neutral studio look of earlier project files.
+#[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct Environment {
+    pub sky: bool,
+    /// Background without a sky; the sky's zenith with one.
+    pub background: [f32; 3],
+    pub horizon: [f32; 3],
+    /// Studio environment lighting.
+    pub ambient: f32,
+    pub exposure: f32,
+    pub bloom: f32,
+    /// Exponential density per world unit.
+    pub fog: f32,
+}
+
+impl Default for Environment {
+    fn default() -> Self {
+        Self {
+            sky: false,
+            background: [0.358, 0.373, 0.394],
+            horizon: [0.78, 0.86, 0.94],
+            ambient: 2.0,
+            exposure: 1.1,
+            bloom: 0.4,
+            fog: 0.0,
+        }
+    }
+}
+
+impl Environment {
+    fn validate(self) -> Result<(), String> {
+        if !valid_color(self.background)
+            || !valid_color(self.horizon)
+            || !(0.0..=8.0).contains(&self.ambient)
+            || !(0.1..=8.0).contains(&self.exposure)
+            || !(0.0..=3.0).contains(&self.bloom)
+            || !(0.0..=0.5).contains(&self.fog)
+        {
+            return Err("Scene environment is out of range".into());
+        }
+        Ok(())
+    }
+}
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -138,6 +188,18 @@ pub struct Components {
     pub camera: Option<Camera>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub spin: Option<Spin>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub point_light: Option<PointLight>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub motion: Option<Motion>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub body: Option<Body>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub player: Option<Character>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub trigger: Option<Trigger>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub particles: Option<Particles>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -148,6 +210,10 @@ pub enum Shape {
     Plane,
     Cylinder,
     Pylon,
+    Cone,
+    Torus,
+    Capsule,
+    Ramp,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
@@ -215,6 +281,241 @@ impl Default for Spin {
     }
 }
 
+/// Local light with a smooth falloff reaching zero at `range`. No shadows.
+#[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct PointLight {
+    pub color: [f32; 3],
+    pub intensity: f32,
+    pub range: f32,
+}
+
+impl Default for PointLight {
+    fn default() -> Self {
+        Self {
+            color: [1.0, 0.78, 0.52],
+            intensity: 12.0,
+            range: 8.0,
+        }
+    }
+}
+
+/// Smooth back-and-forth travel in the parent's space during Play.
+#[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Motion {
+    /// Furthest displacement from the authored position, in both directions.
+    pub offset: [f32; 3],
+    /// Seconds for one full cycle.
+    pub period: f32,
+    /// Starting point in the cycle, 0..=1.
+    pub phase: f32,
+}
+
+impl Default for Motion {
+    fn default() -> Self {
+        Self {
+            offset: [0.0, 0.5, 0.0],
+            period: 3.0,
+            phase: 0.0,
+        }
+    }
+}
+
+impl Motion {
+    /// Displacement at `seconds`. Zero at time zero so the first Play frame
+    /// matches the authored pose for any phase.
+    pub fn displacement(self, seconds: f32) -> Vec3 {
+        let start = self.phase * std::f32::consts::TAU;
+        let turn = (seconds / self.period).rem_euclid(1.0) * std::f32::consts::TAU;
+        Vec3::from(self.offset) * ((start + turn).sin() - start.sin())
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum BodyKind {
+    /// Never pushed by physics. Spin and motion still move it, and it carries
+    /// whatever stands on it.
+    Solid,
+    /// Falls, collides, and gets pushed, together with its children.
+    Dynamic,
+    /// Decoration that everything passes through.
+    None,
+}
+
+/// How an object and its children collide during Play. Meshes and models
+/// without a body anywhere above them are solid.
+#[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct Body {
+    pub kind: BodyKind,
+    /// Kilograms. Only affects dynamic bodies.
+    pub mass: f32,
+    pub friction: f32,
+    pub bounce: f32,
+}
+
+impl Default for Body {
+    fn default() -> Self {
+        Self {
+            kind: BodyKind::Dynamic,
+            mass: 1.0,
+            friction: 0.6,
+            bounce: 0.1,
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum PlayerView {
+    First,
+    Third,
+}
+
+/// Walking, jumping character the person controls during Play. The object's
+/// position is the middle of the character.
+#[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct Character {
+    pub view: PlayerView,
+    /// Units per second.
+    pub speed: f32,
+    /// Peak height of a jump in units.
+    pub jump: f32,
+    pub height: f32,
+}
+
+impl Default for Character {
+    fn default() -> Self {
+        Self {
+            view: PlayerView::Third,
+            speed: 5.0,
+            jump: 1.4,
+            height: 1.8,
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum TriggerAction {
+    /// The player picks the object up and scores `points`.
+    Collect,
+    /// Sends the player or a dynamic body back to where it started.
+    Respawn,
+    /// Throws the player or a dynamic body `height` units upward.
+    Launch,
+    /// Finishes the scene, continuing in `scene` when one is set.
+    Goal,
+}
+
+/// Volume that reacts when something enters it: the object's mesh if it has
+/// one, otherwise a unit box.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct Trigger {
+    pub action: TriggerAction,
+    pub points: u32,
+    pub height: f32,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub scene: Option<Id>,
+    #[serde(skip_serializing_if = "String::is_empty")]
+    pub message: String,
+}
+
+impl Default for Trigger {
+    fn default() -> Self {
+        Self {
+            action: TriggerAction::Collect,
+            points: 1,
+            height: 4.0,
+            scene: None,
+            message: String::new(),
+        }
+    }
+}
+
+/// Continuous glowing particles emitted along the object's +Y axis.
+#[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct Particles {
+    pub color: [f32; 3],
+    pub glow: f32,
+    /// Particles per second.
+    pub rate: f32,
+    /// Seconds each particle lives.
+    pub lifetime: f32,
+    pub speed: f32,
+    /// Half-angle of the emission cone in degrees.
+    pub spread: f32,
+    pub size: f32,
+    /// Downward acceleration. Negative values rise.
+    pub gravity: f32,
+}
+
+impl Default for Particles {
+    fn default() -> Self {
+        Self {
+            color: [1.0, 0.55, 0.2],
+            glow: 3.0,
+            rate: 40.0,
+            lifetime: 1.4,
+            speed: 1.6,
+            spread: 18.0,
+            size: 0.12,
+            gravity: -0.6,
+        }
+    }
+}
+
+/// One live particle relative to its emitter.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Particle {
+    /// Travel in the emitter's rotated, unscaled frame.
+    pub offset: Vec3,
+    /// Extra world-space drop due to gravity.
+    pub drop: f32,
+    pub size: f32,
+}
+
+impl Particles {
+    /// Every particle alive at `seconds`. Purely a function of time, so any
+    /// moment can be drawn without simulating the ones before it.
+    pub fn at(self, seconds: f32) -> impl Iterator<Item = Particle> {
+        let count = (self.rate * self.lifetime).ceil().max(1.0) as u32;
+        (0..count).map(move |slot| {
+            let turn = seconds / self.lifetime + slot as f32 / count as f32;
+            let life = turn.rem_euclid(1.0);
+            let age = life * self.lifetime;
+            let mut seed = slot
+                .wrapping_mul(0x9E37_79B9)
+                .wrapping_add((turn.floor() as i32 as u32).wrapping_mul(0x85EB_CA6B));
+            let mut random = || {
+                // SplitMix-style scramble: cheap, and uncorrelated between slots.
+                seed = seed.wrapping_add(0x9E37_79B9);
+                let mut value = (seed ^ (seed >> 16)).wrapping_mul(0x21F0_AAAD);
+                value = (value ^ (value >> 15)).wrapping_mul(0x735A_2D97);
+                ((value ^ (value >> 15)) >> 8) as f32 / 16_777_216.0
+            };
+            let tilt = self.spread.to_radians() * random().sqrt();
+            let around = random() * std::f32::consts::TAU;
+            let speed = self.speed * (0.7 + 0.6 * random());
+            Particle {
+                offset: Vec3::new(
+                    tilt.sin() * around.cos(),
+                    tilt.cos(),
+                    tilt.sin() * around.sin(),
+                ) * speed
+                    * age,
+                drop: 0.5 * self.gravity * age * age,
+                size: self.size * (life * 8.0).min(1.0) * (1.0 - life),
+            }
+        })
+    }
+}
+
 impl Entity {
     pub fn new(id: Id, name: String) -> Self {
         Self {
@@ -279,6 +580,9 @@ impl Project {
         for scene in &self.scenes {
             claim_id(&mut ids, scene.id)?;
             valid_name(&scene.name)?;
+            if let Some(environment) = scene.environment {
+                environment.validate()?;
+            }
             validate_entities(&scene.entities, &mut ids)?;
             let mut expanded = scene.entities.len();
             for entity in &scene.entities {
@@ -303,6 +607,9 @@ impl Project {
                 if entity.prefab.is_some() {
                     return Err("Nested linked prefabs are not supported".into());
                 }
+            }
+            if prefab.environment.is_some() {
+                return Err("Prefabs do not have an environment".into());
             }
             if prefab
                 .entities
@@ -377,6 +684,7 @@ impl Project {
                 id: 1,
                 name: "Main".to_owned(),
                 entities: Vec::new(),
+                environment: None,
             }],
             prefabs: Vec::new(),
             assets: Vec::new(),
@@ -429,6 +737,10 @@ impl Scene {
                     .map_or(entity.transform, |(_, local)| local);
                 if let Some(spin) = entity.components.spin {
                     transform.rotation[1] += (spin.degrees_per_second * seconds).rem_euclid(360.0);
+                }
+                if let Some(motion) = entity.components.motion {
+                    transform.position =
+                        (Vec3::from(transform.position) + motion.displacement(seconds)).to_array();
                 }
                 matrix *= transform.matrix();
                 world.insert(id, matrix);
@@ -504,6 +816,7 @@ fn validate_entities(entities: &[Entity], claimed: &mut BTreeSet<Id>) -> Result<
         id: 0,
         name: String::new(),
         entities: entities.to_vec(),
+        environment: None,
     }
     .world_transforms(0.0, None);
     for matrix in world.values() {
@@ -520,11 +833,13 @@ fn validate_entities(entities: &[Entity], claimed: &mut BTreeSet<Id>) -> Result<
     Ok(())
 }
 
+fn valid_color(rgb: [f32; 3]) -> bool {
+    rgb.iter().all(|v| (0.0..=1.0).contains(v))
+}
+
 fn validate_components(components: &Components) -> Result<(), String> {
-    let color =
-        |rgb: [f32; 3]| Vec3::from(rgb).is_finite() && rgb.iter().all(|v| (0.0..=1.0).contains(v));
     let invalid_mesh = components.mesh.is_some_and(|mesh| {
-        !color(mesh.color)
+        !valid_color(mesh.color)
             || !(0.04..=1.0).contains(&mesh.roughness)
             || !(0.0..=1.0).contains(&mesh.metallic)
             || !(0.0..=8.0).contains(&mesh.emission)
@@ -534,7 +849,7 @@ fn validate_components(components: &Components) -> Result<(), String> {
     }
     if components
         .light
-        .is_some_and(|light| !color(light.color) || !(0.0..=12.0).contains(&light.intensity))
+        .is_some_and(|light| !valid_color(light.color) || !(0.0..=12.0).contains(&light.intensity))
     {
         return Err("Light is out of range".to_owned());
     }
@@ -549,6 +864,60 @@ fn validate_components(components: &Components) -> Result<(), String> {
         .is_some_and(|spin| !(-720.0..=720.0).contains(&spin.degrees_per_second))
     {
         return Err("Spin speed must be -720 to 720 degrees per second".to_owned());
+    }
+    if components.point_light.is_some_and(|light| {
+        !valid_color(light.color)
+            || !(0.0..=500.0).contains(&light.intensity)
+            || !(0.1..=200.0).contains(&light.range)
+    }) {
+        return Err("Point light is out of range".to_owned());
+    }
+    if components.motion.is_some_and(|motion| {
+        !motion
+            .offset
+            .iter()
+            .all(|v| v.is_finite() && v.abs() <= 1000.0)
+            || !(0.1..=600.0).contains(&motion.period)
+            || !(0.0..=1.0).contains(&motion.phase)
+    }) {
+        return Err("Motion is out of range".to_owned());
+    }
+    if components.body.is_some_and(|body| {
+        !(0.01..=10_000.0).contains(&body.mass)
+            || !(0.0..=2.0).contains(&body.friction)
+            || !(0.0..=1.0).contains(&body.bounce)
+    }) {
+        return Err("Physics body is out of range".to_owned());
+    }
+    if components.player.is_some_and(|player| {
+        !(0.1..=50.0).contains(&player.speed)
+            || !(0.0..=50.0).contains(&player.jump)
+            || !(0.4..=20.0).contains(&player.height)
+    }) {
+        return Err("Player is out of range".to_owned());
+    }
+    if components.trigger.as_ref().is_some_and(|trigger| {
+        trigger.points > 1_000_000
+            || !(0.1..=100.0).contains(&trigger.height)
+            || trigger.message.chars().count() > 80
+            || trigger.message.chars().any(char::is_control)
+    }) {
+        return Err("Trigger is out of range, or its message exceeds 80 characters".to_owned());
+    }
+    if components.particles.is_some_and(|particles| {
+        !valid_color(particles.color)
+            || !(0.0..=8.0).contains(&particles.glow)
+            || !(0.1..=400.0).contains(&particles.rate)
+            || !(0.1..=20.0).contains(&particles.lifetime)
+            || !(0.0..=50.0).contains(&particles.speed)
+            || !(0.0..=180.0).contains(&particles.spread)
+            || !(0.01..=10.0).contains(&particles.size)
+            || !(-50.0..=50.0).contains(&particles.gravity)
+            || particles.rate * particles.lifetime > MAX_PARTICLES as f32
+    }) {
+        return Err(format!(
+            "Particles are out of range. Rate × lifetime may not exceed {MAX_PARTICLES}"
+        ));
     }
     Ok(())
 }

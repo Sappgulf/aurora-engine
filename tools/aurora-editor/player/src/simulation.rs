@@ -1,0 +1,993 @@
+//! Play-mode physics and gameplay, built from a scene's authored objects.
+//! It never edits the document: stopping Play simply drops the simulation.
+use aurora_project::{
+    BodyKind, Character, Evaluated, Id, PlayerView, Shape as MeshShape, Trigger, TriggerAction,
+};
+use glam::{EulerRot, Mat4, Quat, Vec2, Vec3};
+use rapier3d::control::{CharacterAutostep, CharacterLength, KinematicCharacterController};
+use rapier3d::na;
+use rapier3d::parry::query::intersection_test;
+use rapier3d::prelude::*;
+use std::collections::{BTreeMap, BTreeSet, HashMap};
+
+const GRAVITY: f32 = 9.81;
+/// Characters fall faster than objects, which makes jumps feel responsive.
+const PLAYER_GRAVITY: f32 = 22.0;
+const PLAYER_MASS: f32 = 20.0;
+/// How far below the lowest object something falls before it is out of play.
+const FALL_LIMIT: f32 = 25.0;
+/// Grace period for jumping just after a ledge or just before landing.
+const JUMP_GRACE: f32 = 0.12;
+
+/// One frame of player intent. `walk` is (right, forward) relative to the view.
+#[derive(Clone, Copy, Debug, Default)]
+pub struct Controls {
+    pub walk: Vec2,
+    pub jump: bool,
+}
+
+#[derive(Clone, Copy)]
+struct Pose {
+    position: Vec3,
+    rotation: Quat,
+}
+
+impl Pose {
+    fn of(matrix: Mat4) -> Self {
+        let (_, rotation, position) = matrix.to_scale_rotation_translation();
+        Self { position, rotation }
+    }
+    fn read(body: &RigidBody) -> Self {
+        let q = body.rotation();
+        Self {
+            position: (*body.translation()).into_glam(),
+            rotation: Quat::from_xyzw(q.i, q.j, q.k, q.w),
+        }
+    }
+    fn matrix(self) -> Mat4 {
+        Mat4::from_rotation_translation(self.rotation, self.position)
+    }
+    fn isometry(self) -> Isometry<f32> {
+        let q = self.rotation;
+        Isometry::from_parts(
+            na::Translation3::new(self.position.x, self.position.y, self.position.z),
+            na::UnitQuaternion::from_quaternion(na::Quaternion::new(q.w, q.x, q.y, q.z)),
+        )
+    }
+    fn lerp(self, next: Self, alpha: f32) -> Self {
+        Self {
+            position: self.position.lerp(next.position, alpha),
+            rotation: self.rotation.slerp(next.rotation, alpha),
+        }
+    }
+}
+
+trait IntoGlam {
+    fn into_glam(self) -> Vec3;
+}
+impl IntoGlam for Vector<f32> {
+    fn into_glam(self) -> Vec3 {
+        Vec3::new(self.x, self.y, self.z)
+    }
+}
+
+fn vector(v: Vec3) -> Vector<f32> {
+    vector![v.x, v.y, v.z]
+}
+
+/// A dynamic body or the player, which moves itself and everything below it.
+struct Actor {
+    part: usize,
+    body: RigidBodyHandle,
+    start: Pose,
+    previous: Pose,
+    current: Pose,
+}
+
+/// Solid object animated by spin or motion.
+struct Platform {
+    part: usize,
+    body: RigidBodyHandle,
+    current: Pose,
+}
+
+struct Zone {
+    part: usize,
+    shape: SharedShape,
+    offset: Isometry<f32>,
+    /// Whether something was inside on the previous step.
+    occupied: bool,
+}
+
+struct Avatar {
+    actor: usize,
+    config: Character,
+    shape: SharedShape,
+    velocity: Vec3,
+    grounded: bool,
+    since_ground: f32,
+    since_jump: f32,
+    facing: f32,
+}
+
+pub struct Goal {
+    pub scene: Option<Id>,
+    pub message: String,
+}
+
+pub struct Simulation {
+    /// Parent index and controlling actor of each evaluated part.
+    parents: Vec<Option<usize>>,
+    owners: Vec<Option<usize>>,
+    actors: Vec<Actor>,
+    platforms: Vec<Platform>,
+    zones: Vec<Zone>,
+    avatar: Option<Avatar>,
+    collected: BTreeSet<usize>,
+    lowest: f32,
+    pub yaw: f32,
+    pub pitch: f32,
+    pub points: u32,
+    pub collectibles: usize,
+    pub message: Option<String>,
+    pub goal: Option<Goal>,
+    pipeline: PhysicsPipeline,
+    parameters: IntegrationParameters,
+    islands: IslandManager,
+    broad_phase: DefaultBroadPhase,
+    narrow_phase: NarrowPhase,
+    bodies: RigidBodySet,
+    colliders: ColliderSet,
+    impulse_joints: ImpulseJointSet,
+    multibody_joints: MultibodyJointSet,
+    ccd: CCDSolver,
+    queries: QueryPipeline,
+}
+
+/// Collider for triangles placed by `matrix`, which may be scaled or sheared.
+fn collider(
+    shape: Option<MeshShape>,
+    triangles: &[[Vec3; 3]],
+    matrix: Mat4,
+    hollow: bool,
+) -> Option<(SharedShape, Isometry<f32>)> {
+    let (scale, rotation, position) = matrix.to_scale_rotation_translation();
+    let clean = Mat4::from_scale_rotation_translation(scale, rotation, position)
+        .abs_diff_eq(matrix, 1e-3 * scale.max_element().max(1.0));
+    let pose = Pose { position, rotation };
+    let uniform = scale.max_element() - scale.min_element() < 1e-3 * scale.max_element();
+    let half = scale * 0.5;
+    match shape {
+        Some(MeshShape::Cube) if clean => {
+            return Some((SharedShape::cuboid(half.x, half.y, half.z), pose.isometry()));
+        }
+        // Thickness below the visible surface stops fast objects tunnelling.
+        Some(MeshShape::Plane) if clean => {
+            let position = position + rotation * Vec3::new(0.0, -0.1, 0.0);
+            return Some((
+                SharedShape::cuboid(half.x, 0.1, half.z),
+                Pose { position, rotation }.isometry(),
+            ));
+        }
+        Some(MeshShape::Sphere) if clean && uniform => {
+            return Some((SharedShape::ball(half.x), pose.isometry()));
+        }
+        Some(MeshShape::Capsule) if clean && uniform => {
+            let radius = scale.x * 0.25;
+            return Some((SharedShape::capsule_y(radius, radius), pose.isometry()));
+        }
+        _ => {}
+    }
+    let points: Vec<Point<f32>> = triangles
+        .iter()
+        .flatten()
+        .map(|&point| Point::from(vector(matrix.transform_point3(point))))
+        .collect();
+    // Only shapes that never move can keep their holes and hollows.
+    if hollow && matches!(shape, None | Some(MeshShape::Torus)) {
+        let indices = (0..points.len() as u32 / 3).map(|i| [i * 3, i * 3 + 1, i * 3 + 2]);
+        return SharedShape::trimesh(points, indices.collect())
+            .ok()
+            .map(|shape| (shape, Isometry::identity()));
+    }
+    SharedShape::convex_hull(&points).map(|shape| (shape, Isometry::identity()))
+}
+
+impl Simulation {
+    /// `model` returns the triangles of an imported model.
+    pub fn new<'a>(parts: &[Evaluated<'_>], model: impl Fn(Id) -> Option<&'a [[Vec3; 3]]>) -> Self {
+        let index: BTreeMap<_, _> = parts
+            .iter()
+            .enumerate()
+            .map(|(at, part)| ((part.owner, part.item.id), at))
+            .collect();
+        let parents: Vec<_> = parts
+            .iter()
+            .map(|part| {
+                let key = match part.item.parent {
+                    // Prefab members carry the owner of their scene instance.
+                    Some(parent) if part.owner == part.item.id => (parent, parent),
+                    Some(parent) => (part.owner, parent),
+                    None if part.owner != part.item.id => (part.owner, part.owner),
+                    None => return None,
+                };
+                index.get(&key).copied()
+            })
+            .collect();
+        let chain = |at: usize| std::iter::successors(Some(at), |&at| parents[at]);
+        let kind = |at: usize| parts[at].item.components.body.map(|body| body.kind);
+        // Exactly one part is controlled by the person.
+        let avatar_part = parts
+            .iter()
+            .position(|part| part.item.components.player.is_some());
+        let is_actor = |at: usize| Some(at) == avatar_part || kind(at) == Some(BodyKind::Dynamic);
+
+        let mut bodies = RigidBodySet::new();
+        let mut colliders = ColliderSet::new();
+        let mut actors = Vec::new();
+        let mut actor_of = BTreeMap::new();
+        for (at, part) in parts.iter().enumerate().filter(|(at, _)| is_actor(*at)) {
+            let start = Pose::of(part.matrix);
+            let builder = if Some(at) == avatar_part {
+                RigidBodyBuilder::kinematic_position_based()
+            } else {
+                RigidBodyBuilder::dynamic().ccd_enabled(true)
+            };
+            let body = bodies.insert(builder.position(start.isometry()));
+            actor_of.insert(at, actors.len());
+            actors.push(Actor {
+                part: at,
+                body,
+                start,
+                previous: start,
+                current: start,
+            });
+        }
+        let owners: Vec<Option<usize>> = (0..parts.len())
+            .map(|at| chain(at).find_map(|at| actor_of.get(&at).copied()))
+            .collect();
+
+        let mut shapes: BTreeMap<u8, Vec<[Vec3; 3]>> = BTreeMap::new();
+        for mesh in parts.iter().filter_map(|part| part.item.components.mesh) {
+            shapes
+                .entry(mesh.shape as u8)
+                .or_insert_with(|| crate::viewport::shape_triangles(mesh.shape));
+        }
+        let mut lowest = f32::INFINITY;
+        let mut platforms: Vec<Platform> = Vec::new();
+        let mut pieces: Vec<Vec<Collider>> = actors.iter().map(|_| Vec::new()).collect();
+        for (at, part) in parts.iter().enumerate() {
+            lowest = lowest.min(part.matrix.w_axis.y);
+            let components = &part.item.components;
+            let ghost = chain(at).any(|at| {
+                kind(at) == Some(BodyKind::None) || parts[at].item.components.trigger.is_some()
+            });
+            if ghost || owners[at].is_some_and(|actor| Some(actors[actor].part) == avatar_part) {
+                continue;
+            }
+            let material = chain(at)
+                .find_map(|at| parts[at].item.components.body)
+                .unwrap_or_default();
+            let geometry = [
+                components
+                    .mesh
+                    .map(|mesh| (Some(mesh.shape), shapes[&(mesh.shape as u8)].as_slice())),
+                components.model.and_then(&model).map(|faces| (None, faces)),
+            ];
+            for (shape, triangles) in geometry.into_iter().flatten() {
+                let moving = chain(at).any(|at| {
+                    let item = &parts[at].item.components;
+                    item.spin.is_some() || item.motion.is_some()
+                });
+                let base = match owners[at] {
+                    Some(actor) => actors[actor].start.matrix(),
+                    None if moving => Pose::of(part.matrix).matrix(),
+                    None => Mat4::IDENTITY,
+                };
+                let local = base.inverse() * part.matrix;
+                let Some((shape, offset)) = collider(shape, triangles, local, owners[at].is_none())
+                else {
+                    continue;
+                };
+                let built = ColliderBuilder::new(shape)
+                    .position(offset)
+                    .friction(material.friction)
+                    .restitution(material.bounce)
+                    .build();
+                if let Some(actor) = owners[at] {
+                    pieces[actor].push(built);
+                } else if moving {
+                    let current = Pose::of(part.matrix);
+                    let body = bodies.insert(
+                        RigidBodyBuilder::kinematic_position_based().position(current.isometry()),
+                    );
+                    colliders.insert_with_parent(built, body, &mut bodies);
+                    platforms.push(Platform {
+                        part: at,
+                        body,
+                        current,
+                    });
+                } else {
+                    colliders.insert(built);
+                }
+            }
+        }
+        for (actor, pieces) in actors.iter().zip(pieces) {
+            let count = pieces.len() as f32;
+            let mass = parts[actor.part]
+                .item
+                .components
+                .body
+                .map_or(1.0, |b| b.mass);
+            for mut piece in pieces {
+                piece.set_mass(mass / count);
+                colliders.insert_with_parent(piece, actor.body, &mut bodies);
+            }
+        }
+
+        let avatar = avatar_part.map(|at| {
+            let config = parts[at].item.components.player.expect("avatar part");
+            let actor = actor_of[&at];
+            let radius = (config.height * 0.2).min(0.35 * config.height.max(1.0));
+            let shape = SharedShape::capsule_y(config.height * 0.5 - radius, radius);
+            colliders.insert_with_parent(
+                ColliderBuilder::new(shape.clone()).friction(0.0),
+                actors[actor].body,
+                &mut bodies,
+            );
+            let forward = actors[actor].start.rotation * Vec3::NEG_Z;
+            Avatar {
+                actor,
+                config,
+                shape,
+                velocity: Vec3::ZERO,
+                grounded: false,
+                since_ground: f32::INFINITY,
+                since_jump: f32::INFINITY,
+                facing: (-forward.x).atan2(-forward.z),
+            }
+        });
+
+        let mut zones = Vec::new();
+        let mut collectibles = 0;
+        for (at, part) in parts.iter().enumerate() {
+            let Some(trigger) = &part.item.components.trigger else {
+                continue;
+            };
+            collectibles += usize::from(trigger.action == TriggerAction::Collect);
+            let (shape, triangles) = part
+                .item
+                .components
+                .mesh
+                .map_or((MeshShape::Cube, None), |mesh| {
+                    (mesh.shape, Some(shapes[&(mesh.shape as u8)].as_slice()))
+                });
+            let local = Pose::of(part.matrix).matrix().inverse() * part.matrix;
+            // A plane has no volume, so give it enough to notice footsteps.
+            let shape = if shape == MeshShape::Plane {
+                let size = local.to_scale_rotation_translation().0 * 0.5;
+                Some((
+                    SharedShape::cuboid(size.x, 0.15, size.z),
+                    Isometry::identity(),
+                ))
+            } else {
+                collider(Some(shape), triangles.unwrap_or_default(), local, false)
+            };
+            if let Some((shape, offset)) = shape {
+                zones.push(Zone {
+                    part: at,
+                    shape,
+                    offset,
+                    occupied: false,
+                });
+            }
+        }
+
+        let mut simulation = Self {
+            parents,
+            owners,
+            actors,
+            platforms,
+            zones,
+            yaw: avatar.as_ref().map_or(0.0, |avatar| avatar.facing),
+            pitch: match avatar.as_ref().map(|avatar| avatar.config.view) {
+                Some(PlayerView::Third) => 0.28,
+                _ => 0.0,
+            },
+            avatar,
+            collected: BTreeSet::new(),
+            lowest: if lowest.is_finite() { lowest } else { 0.0 },
+            points: 0,
+            collectibles,
+            message: None,
+            goal: None,
+            pipeline: PhysicsPipeline::new(),
+            parameters: IntegrationParameters::default(),
+            islands: IslandManager::new(),
+            broad_phase: DefaultBroadPhase::new(),
+            narrow_phase: NarrowPhase::new(),
+            bodies,
+            colliders,
+            impulse_joints: ImpulseJointSet::new(),
+            multibody_joints: MultibodyJointSet::new(),
+            ccd: CCDSolver::new(),
+            queries: QueryPipeline::new(),
+        };
+        simulation.queries.update(&simulation.colliders);
+        simulation
+    }
+
+    pub fn has_player(&self) -> bool {
+        self.avatar.is_some()
+    }
+
+    pub fn dynamic_bodies(&self) -> usize {
+        self.actors.len() - usize::from(self.avatar.is_some())
+    }
+
+    pub fn collected(&self) -> usize {
+        self.collected.len()
+    }
+
+    /// Player position and whether it stands on something.
+    pub fn player(&self) -> Option<(Vec3, bool)> {
+        self.avatar
+            .as_ref()
+            .map(|avatar| (self.actors[avatar.actor].current.position, avatar.grounded))
+    }
+
+    pub fn look(&mut self, yaw: f32, pitch: f32) {
+        self.yaw = (self.yaw + yaw).rem_euclid(std::f32::consts::TAU);
+        self.pitch = (self.pitch + pitch).clamp(-1.4, 1.4);
+    }
+
+    /// Advance one fixed step. `parts` holds the authored pose of every object
+    /// at the end of the step, in the order given to `new`.
+    pub fn step(&mut self, dt: f32, parts: &[Evaluated<'_>], controls: Controls) {
+        for actor in &mut self.actors {
+            actor.previous = actor.current;
+        }
+        let mut carried = HashMap::new();
+        for platform in &mut self.platforms {
+            let next = Pose::of(parts[platform.part].matrix);
+            carried.insert(platform.body, (platform.current, next));
+            platform.current = next;
+            self.bodies[platform.body].set_next_kinematic_position(next.isometry());
+        }
+        self.parameters.dt = dt;
+        self.pipeline.step(
+            &vector![0.0, -GRAVITY, 0.0],
+            &self.parameters,
+            &mut self.islands,
+            &mut self.broad_phase,
+            &mut self.narrow_phase,
+            &mut self.bodies,
+            &mut self.colliders,
+            &mut self.impulse_joints,
+            &mut self.multibody_joints,
+            &mut self.ccd,
+            Some(&mut self.queries),
+            &(),
+            &(),
+        );
+        let player = self.avatar.as_ref().map(|avatar| avatar.actor);
+        for (at, actor) in self.actors.iter_mut().enumerate() {
+            if Some(at) != player {
+                actor.current = Pose::read(&self.bodies[actor.body]);
+            }
+        }
+        // The player moves last, against platforms already in their new places.
+        self.move_player(dt, controls, &carried);
+        self.run_triggers(parts);
+        for at in 0..self.actors.len() {
+            if self.actors[at].current.position.y < self.lowest - FALL_LIMIT {
+                if self
+                    .avatar
+                    .as_ref()
+                    .is_some_and(|avatar| avatar.actor == at)
+                {
+                    self.respawn(at);
+                } else {
+                    // Out of sight for good; stop spending time on it.
+                    self.bodies[self.actors[at].body].set_enabled(false);
+                }
+            }
+        }
+    }
+
+    fn move_player(
+        &mut self,
+        dt: f32,
+        controls: Controls,
+        carried: &HashMap<RigidBodyHandle, (Pose, Pose)>,
+    ) {
+        let Some(avatar) = &mut self.avatar else {
+            return;
+        };
+        let body = self.actors[avatar.actor].body;
+        let filter = QueryFilter::default().exclude_rigid_body(body);
+        let mut position = self.actors[avatar.actor].current.position;
+
+        let walk = controls.walk.clamp_length_max(1.0);
+        let forward = Vec3::new(-self.yaw.sin(), 0.0, -self.yaw.cos());
+        let right = Vec3::new(self.yaw.cos(), 0.0, -self.yaw.sin());
+        let wanted = (right * walk.x + forward * walk.y) * avatar.config.speed;
+        let grip = 1.0 - (-dt * if avatar.grounded { 16.0 } else { 5.0 }).exp();
+        let horizontal = Vec3::new(avatar.velocity.x, 0.0, avatar.velocity.z);
+        let horizontal = horizontal.lerp(wanted, grip);
+
+        avatar.since_ground = if avatar.grounded {
+            0.0
+        } else {
+            avatar.since_ground + dt
+        };
+        avatar.since_jump = if controls.jump {
+            0.0
+        } else {
+            avatar.since_jump + dt
+        };
+        let mut vertical = avatar.velocity.y - PLAYER_GRAVITY * dt;
+        if avatar.since_jump <= JUMP_GRACE && avatar.since_ground <= JUMP_GRACE {
+            vertical = (2.0 * PLAYER_GRAVITY * avatar.config.jump).sqrt();
+            avatar.since_jump = f32::INFINITY;
+            avatar.since_ground = f32::INFINITY;
+        }
+        let rising = vertical > 0.0;
+        avatar.velocity = horizontal + Vec3::Y * vertical;
+
+        // Ride whatever moving platform is underfoot, and never sink into one
+        // that rises faster than the player falls.
+        let half = avatar.config.height * 0.5;
+        let ray = Ray::new(Point::from(vector(position)), vector![0.0, -1.0, 0.0]);
+        let below = |ray: &Ray, reach: f32| {
+            self.queries
+                .cast_ray(&self.bodies, &self.colliders, ray, reach, true, filter)
+        };
+        if avatar.grounded {
+            // A platform that just dropped away is still the one underfoot.
+            if let Some((from, to)) = below(&ray, half + 0.5)
+                .and_then(|(handle, _)| self.colliders[handle].parent())
+                .and_then(|parent| carried.get(&parent))
+            {
+                let moved = to.matrix() * from.matrix().inverse();
+                position = moved.transform_point3(position);
+            }
+        }
+        if !rising {
+            let ray = Ray::new(Point::from(vector(position)), vector![0.0, -1.0, 0.0]);
+            if let Some((_, distance)) = below(&ray, half) {
+                if distance > 0.0 {
+                    position.y += half + 0.02 - distance;
+                }
+            }
+        }
+
+        let controller = KinematicCharacterController {
+            offset: CharacterLength::Absolute(0.02),
+            autostep: Some(CharacterAutostep {
+                max_height: CharacterLength::Relative(0.18),
+                min_width: CharacterLength::Absolute(0.15),
+                include_dynamic_bodies: false,
+            }),
+            max_slope_climb_angle: 50.0_f32.to_radians(),
+            min_slope_slide_angle: 50.0_f32.to_radians(),
+            snap_to_ground: (!rising).then_some(CharacterLength::Relative(0.15)),
+            ..KinematicCharacterController::default()
+        };
+        let mut hits = Vec::new();
+        let desired = avatar.velocity * dt;
+        // The controller also adds platform motion, but only on some steps, which
+        // reads as jitter. An empty body set hides platform velocities from it.
+        let moved = controller.move_shape(
+            dt,
+            &RigidBodySet::new(),
+            &self.colliders,
+            &self.queries,
+            avatar.shape.as_ref(),
+            &Isometry::translation(position.x, position.y, position.z),
+            vector(desired),
+            filter,
+            |hit| hits.push(hit),
+        );
+        let travel = moved.translation.into_glam();
+        avatar.grounded = moved.grounded && !rising;
+        if avatar.grounded || (rising && travel.y < desired.y * 0.5) {
+            avatar.velocity.y = 0.0;
+        }
+        controller.solve_character_collision_impulses(
+            dt,
+            &mut self.bodies,
+            &self.colliders,
+            &self.queries,
+            avatar.shape.as_ref(),
+            PLAYER_MASS,
+            &hits,
+            filter,
+        );
+
+        match avatar.config.view {
+            PlayerView::First => avatar.facing = self.yaw,
+            PlayerView::Third if walk.length() > 0.1 => {
+                let target = (-wanted.x).atan2(-wanted.z);
+                let turn = (target - avatar.facing + std::f32::consts::PI)
+                    .rem_euclid(std::f32::consts::TAU)
+                    - std::f32::consts::PI;
+                avatar.facing += turn * (1.0 - (-14.0 * dt).exp());
+            }
+            PlayerView::Third => {}
+        }
+        let next = Pose {
+            position: position + travel,
+            rotation: Quat::from_rotation_y(avatar.facing),
+        };
+        self.actors[avatar.actor].current = next;
+        self.bodies[body].set_next_kinematic_position(next.isometry());
+    }
+
+    fn run_triggers(&mut self, parts: &[Evaluated<'_>]) {
+        let player = self.avatar.as_ref().map(|avatar| avatar.actor);
+        for zone in 0..self.zones.len() {
+            let at = self.zones[zone].part;
+            let trigger = parts[at]
+                .item
+                .components
+                .trigger
+                .clone()
+                .unwrap_or_default();
+            if self.is_collected(at) {
+                continue;
+            }
+            let pose = Pose::of(self.place(at, parts, 1.0)).isometry() * self.zones[zone].offset;
+            let mut inside = false;
+            for actor in 0..self.actors.len() {
+                // Something carrying its own trigger must not set it off.
+                if self.owners[at] == Some(actor) || !self.touches(actor, zone, &pose) {
+                    continue;
+                }
+                let is_player = Some(actor) == player;
+                inside |= is_player;
+                let entered = is_player && !self.zones[zone].occupied;
+                self.fire(&trigger, actor, is_player, entered, at);
+            }
+            self.zones[zone].occupied = inside;
+        }
+    }
+
+    fn touches(&self, actor: usize, zone: usize, pose: &Isometry<f32>) -> bool {
+        let body = &self.bodies[self.actors[actor].body];
+        body.is_enabled()
+            && body.colliders().iter().any(|&handle| {
+                let collider = &self.colliders[handle];
+                intersection_test(
+                    pose,
+                    self.zones[zone].shape.as_ref(),
+                    collider.position(),
+                    collider.shape(),
+                )
+                .unwrap_or(false)
+            })
+    }
+
+    fn fire(&mut self, trigger: &Trigger, actor: usize, player: bool, entered: bool, at: usize) {
+        match trigger.action {
+            TriggerAction::Collect if player => {
+                self.collected.insert(at);
+                self.points = self.points.saturating_add(trigger.points);
+            }
+            TriggerAction::Goal if player => {
+                if self.goal.is_none() && entered {
+                    self.goal = Some(Goal {
+                        scene: trigger.scene,
+                        message: trigger.message.clone(),
+                    });
+                }
+                return;
+            }
+            TriggerAction::Respawn => self.respawn(actor),
+            TriggerAction::Launch => {
+                if let Some(avatar) = self.avatar.as_mut().filter(|_| player) {
+                    avatar.velocity.y = (2.0 * PLAYER_GRAVITY * trigger.height).sqrt();
+                    avatar.grounded = false;
+                } else {
+                    let body = &mut self.bodies[self.actors[actor].body];
+                    let mut velocity = *body.linvel();
+                    velocity.y = (2.0 * GRAVITY * trigger.height).sqrt();
+                    body.set_linvel(velocity, true);
+                }
+            }
+            _ => return,
+        }
+        if entered && !trigger.message.is_empty() {
+            self.message = Some(trigger.message.clone());
+        }
+    }
+
+    fn respawn(&mut self, at: usize) {
+        let actor = &mut self.actors[at];
+        let body = &mut self.bodies[actor.body];
+        body.set_position(actor.start.isometry(), true);
+        body.set_linvel(Vector::zeros(), true);
+        body.set_angvel(Vector::zeros(), true);
+        (actor.previous, actor.current) = (actor.start, actor.start);
+        if let Some(avatar) = self.avatar.as_mut().filter(|avatar| avatar.actor == at) {
+            avatar.velocity = Vec3::ZERO;
+            avatar.grounded = false;
+        }
+    }
+
+    fn is_collected(&self, at: usize) -> bool {
+        std::iter::successors(Some(at), |&at| self.parents[at])
+            .any(|at| self.collected.contains(&at))
+    }
+
+    /// World matrix of a part, `alpha` of the way through the latest step.
+    fn place(&self, at: usize, parts: &[Evaluated<'_>], alpha: f32) -> Mat4 {
+        let Some(actor) = self.owners[at].map(|actor| &self.actors[actor]) else {
+            return parts[at].matrix;
+        };
+        let authored = Pose::of(parts[actor.part].matrix).matrix();
+        actor.previous.lerp(actor.current, alpha).matrix() * authored.inverse() * parts[at].matrix
+    }
+
+    /// Moves the parts to their simulated places and removes hidden ones.
+    pub fn apply(&self, parts: &mut Vec<Evaluated<'_>>, alpha: f32) {
+        let placed: Vec<_> = (0..parts.len())
+            .map(|at| self.place(at, parts, alpha))
+            .collect();
+        let hidden = self
+            .avatar
+            .as_ref()
+            .filter(|avatar| avatar.config.view == PlayerView::First)
+            .map(|avatar| avatar.actor);
+        let mut at = 0;
+        parts.retain_mut(|part| {
+            part.matrix = placed[at];
+            let own_body = hidden.is_some()
+                && self.owners[at] == hidden
+                && (part.item.components.mesh.is_some() || part.item.components.model.is_some());
+            let keep = !own_body && !self.is_collected(at);
+            at += 1;
+            keep
+        });
+    }
+
+    /// Eye position and look direction for the player's view.
+    pub fn view(&self, alpha: f32) -> Option<(Vec3, Vec3)> {
+        let avatar = self.avatar.as_ref()?;
+        let actor = &self.actors[avatar.actor];
+        let middle = actor.previous.lerp(actor.current, alpha).position;
+        let forward = Quat::from_euler(EulerRot::YXZ, self.yaw, -self.pitch, 0.0) * Vec3::NEG_Z;
+        let height = avatar.config.height;
+        if avatar.config.view == PlayerView::First {
+            return Some((middle + Vec3::Y * height * 0.4, forward));
+        }
+        // Pull in when a wall would come between the camera and the player.
+        let pivot = middle + Vec3::Y * height * 0.45;
+        let distance = height * 3.2;
+        let ray = Ray::new(Point::from(vector(pivot)), vector(-forward));
+        let filter = QueryFilter::exclude_dynamic().exclude_rigid_body(actor.body);
+        let clear = self
+            .queries
+            .cast_ray(&self.bodies, &self.colliders, &ray, distance, true, filter)
+            .map_or(distance, |(_, hit)| (hit - 0.25).max(0.3));
+        Some((pivot - forward * clear, forward))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use aurora_project::Project;
+
+    const STEP: f32 = 1.0 / 60.0;
+
+    fn scene(entities: &str) -> Project {
+        let project = format!(
+            r#"{{"version":2,"name":"Test","startup":1,"next_id":100,"prefabs":[],
+            "scenes":[{{"id":1,"name":"Main","entities":[{entities}]}}]}}"#
+        );
+        Project::parse(&project).unwrap()
+    }
+
+    fn entity(id: u32, parent: &str, position: [f32; 3], scale: [f32; 3], parts: &str) -> String {
+        format!(
+            r#"{{"id":{id},"name":"Object {id}","parent":{parent},"transform":{{"position":{position:?},
+            "rotation":[0,0,0],"scale":{scale:?}}},"components":{{{parts}}}}}"#
+        )
+    }
+
+    const CUBE: &str =
+        r#""mesh":{"shape":"cube","color":[1,1,1],"roughness":0.5,"metallic":0,"emission":0}"#;
+
+    struct Run {
+        project: Project,
+        simulation: Simulation,
+        time: f32,
+    }
+
+    impl Run {
+        fn new(entities: &[String]) -> Self {
+            let project = scene(&entities.join(","));
+            let simulation = Simulation::new(&Self::parts(&project, 0.0), |_| None);
+            Self {
+                project,
+                simulation,
+                time: 0.0,
+            }
+        }
+        fn parts(project: &Project, time: f32) -> Vec<Evaluated<'_>> {
+            let scene = &project.scenes[0];
+            project.evaluate(scene, &scene.world_transforms(time, None), time)
+        }
+        fn step(&mut self, seconds: f32, controls: Controls) {
+            for _ in 0..(seconds / STEP).round() as u32 {
+                self.time += STEP;
+                let parts = Self::parts(&self.project, self.time);
+                self.simulation.step(STEP, &parts, controls);
+            }
+        }
+        fn place(&self, id: Id) -> Option<Vec3> {
+            let mut parts = Self::parts(&self.project, self.time);
+            self.simulation.apply(&mut parts, 1.0);
+            parts
+                .iter()
+                .find(|part| part.item.id == id)
+                .map(|part| part.matrix.w_axis.truncate())
+        }
+        fn player(&self) -> Vec3 {
+            self.simulation.player().unwrap().0
+        }
+    }
+
+    fn ground() -> String {
+        entity(1 + 1, "null", [0.0, -0.5, 0.0], [40.0, 1.0, 40.0], CUBE)
+    }
+
+    fn hero(position: [f32; 3]) -> String {
+        entity(3, "null", position, [1.0; 3], r#""player":{}"#)
+    }
+
+    fn forward() -> Controls {
+        Controls {
+            walk: Vec2::Y,
+            jump: false,
+        }
+    }
+
+    #[test]
+    fn dynamic_objects_land_on_meshes_that_have_no_physics_setup() {
+        let crate_body = format!(r#"{CUBE},"body":{{"kind":"dynamic"}}"#);
+        let lamp = entity(5, "4", [0.0, 1.0, 0.0], [1.0; 3], "");
+        let mut run = Run::new(&[
+            ground(),
+            entity(4, "null", [0.0, 4.0, 0.0], [1.0; 3], &crate_body),
+            lamp,
+        ]);
+        run.step(3.0, Controls::default());
+        assert!((run.place(4).unwrap().y - 0.5).abs() < 0.03);
+        // Children keep their place on the body that carries them.
+        assert!((run.place(5).unwrap().y - 1.5).abs() < 0.03);
+    }
+
+    #[test]
+    fn player_walks_forward_jumps_to_height_and_stops_at_walls() {
+        let wall = entity(4, "null", [0.0, 1.0, -6.0], [10.0, 4.0, 1.0], CUBE);
+        let mut run = Run::new(&[ground(), hero([0.0, 1.0, 0.0]), wall]);
+        run.step(0.5, Controls::default());
+        assert!(run.simulation.player().unwrap().1, "stands on the ground");
+        let rest = run.player().y;
+        run.step(
+            STEP,
+            Controls {
+                jump: true,
+                ..Controls::default()
+            },
+        );
+        let mut peak = rest;
+        for _ in 0..60 {
+            run.step(STEP, Controls::default());
+            peak = peak.max(run.player().y);
+        }
+        assert!((peak - rest - 1.4).abs() < 0.15, "jumped {}", peak - rest);
+        run.step(0.5, forward());
+        assert!(run.player().z < -1.5, "walks at speed");
+        run.step(3.0, forward());
+        assert!((-5.3..-4.9).contains(&run.player().z), "{}", run.player().z);
+    }
+
+    #[test]
+    fn player_pushes_crates_and_climbs_ramps() {
+        let crate_body = format!(r#"{CUBE},"body":{{"kind":"dynamic","mass":2}}"#);
+        let mut run = Run::new(&[
+            ground(),
+            hero([0.0, 1.0, 0.0]),
+            entity(4, "null", [0.0, 0.5, -2.0], [1.0; 3], &crate_body),
+        ]);
+        run.step(2.0, forward());
+        assert!(run.place(4).unwrap().z < -3.0);
+
+        let ramp = CUBE.replace("cube", "ramp");
+        let mut run = Run::new(&[
+            ground(),
+            hero([0.0, 1.0, 0.0]),
+            entity(4, "null", [0.0, 1.0, -4.0], [4.0, 2.0, 4.0], &ramp),
+        ]);
+        run.step(1.1, forward());
+        assert!(run.player().y > 2.0, "{}", run.player());
+    }
+
+    #[test]
+    fn moving_platforms_carry_the_player() {
+        let platform = format!(r#"{CUBE},"motion":{{"offset":[4,0,0],"period":8,"phase":0}}"#);
+        let mut run = Run::new(&[
+            hero([0.0, 1.0, 0.0]),
+            entity(4, "null", [0.0, -0.5, 0.0], [3.0, 1.0, 3.0], &platform),
+        ]);
+        run.step(2.0, Controls::default());
+        assert!((run.place(4).unwrap().x - 4.0).abs() < 0.01);
+        assert!((run.player().x - 4.0).abs() < 0.3, "{}", run.player());
+
+        // Riding a lift stays smooth in both directions.
+        let lift = format!(r#"{CUBE},"motion":{{"offset":[0,3,0],"period":6,"phase":0}}"#);
+        let mut run = Run::new(&[
+            hero([0.0, 1.0, 0.0]),
+            entity(4, "null", [0.0, -0.5, 0.0], [3.0, 1.0, 3.0], &lift),
+        ]);
+        run.step(0.5, Controls::default());
+        for _ in 0..360 {
+            run.step(STEP, Controls::default());
+            let gap = run.player().y - run.place(4).unwrap().y - 1.4;
+            assert!((-0.02..0.12).contains(&gap), "gap {gap} at {}", run.time);
+        }
+    }
+
+    #[test]
+    fn triggers_collect_launch_respawn_and_finish() {
+        let trigger = |id, z: f32, body: &str| {
+            let parts = format!(r#""trigger":{{{body}}}"#);
+            entity(id, "null", [0.0, 0.9, z], [1.0; 3], &parts)
+        };
+        let gem =
+            format!(r#"{CUBE},"trigger":{{"action":"collect","points":5,"message":"Got it"}}"#);
+        let mut run = Run::new(&[
+            ground(),
+            hero([0.0, 1.0, 0.0]),
+            entity(4, "null", [0.0, 0.9, -2.0], [1.0; 3], &gem),
+            trigger(5, -6.0, r#""action":"goal","message":"Done","scene":7"#),
+        ]);
+        run.step(0.7, forward());
+        assert_eq!((run.simulation.points, run.simulation.collected()), (5, 1));
+        assert_eq!(run.simulation.message.as_deref(), Some("Got it"));
+        assert!(run.place(4).is_none(), "collected objects disappear");
+        assert!(run.simulation.goal.is_none());
+        run.step(1.0, forward());
+        assert_eq!(run.simulation.goal.as_ref().unwrap().scene, Some(7));
+
+        let mut run = Run::new(&[
+            ground(),
+            hero([0.0, 1.0, 0.0]),
+            trigger(4, -2.0, r#""action":"respawn""#),
+        ]);
+        run.step(0.45, forward());
+        assert!(run.player().z > -1.0);
+
+        let mut run = Run::new(&[
+            ground(),
+            hero([0.0, 1.0, 0.0]),
+            trigger(4, 0.0, r#""action":"launch","height":6"#),
+        ]);
+        run.step(0.6, Controls::default());
+        assert!(run.player().y > 5.0, "{}", run.player());
+    }
+
+    #[test]
+    fn falling_out_of_the_world_returns_the_player_to_the_start() {
+        let mut run = Run::new(&[hero([0.0, 3.0, 0.0])]);
+        let mut lowest = 0.0_f32;
+        for _ in 0..240 {
+            run.step(STEP, Controls::default());
+            lowest = lowest.min(run.player().y);
+        }
+        assert!((-30.0..-15.0).contains(&lowest), "{lowest}");
+    }
+}

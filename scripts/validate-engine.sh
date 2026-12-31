@@ -11,7 +11,7 @@ cargo clippy --workspace --all-targets --all-features --locked -- -D warnings
 cargo test --workspace --all-features --locked
 cargo check --workspace --target wasm32-unknown-unknown --locked
 cargo clippy --workspace --target wasm32-unknown-unknown --all-targets --locked -- -D warnings
-node --test tools/aurora-editor/packaging.test.mjs
+node --test tools/aurora-editor/packaging.test.mjs tools/aurora-editor/agent.test.mjs
 npm run editor:build
 npm run test:editor
 

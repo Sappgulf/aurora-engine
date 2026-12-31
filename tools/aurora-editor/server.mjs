@@ -1,3 +1,4 @@
+import { AgentRelay } from "./agent.mjs";
 import { archiveDirectory, flatNativePlayer } from "./packaging.mjs";
 import { spawn } from "node:child_process";
 import { createReadStream } from "node:fs";
@@ -16,6 +17,9 @@ const origin = `http://${authority}`;
 const platform = process.platform;
 const player = join(dist, "native", platform === "win32" ? "aurora-scene.exe" : "aurora-scene");
 const maxBytes = 32 * 1024 * 1024;
+// Agent messages may carry a base64 model or capture inside JSON.
+const maxAgentBytes = 48 * 1024 * 1024;
+const relay = new AgentRelay();
 const mimes = {
   ".html": "text/html; charset=utf-8", ".js": "text/javascript; charset=utf-8",
   ".css": "text/css; charset=utf-8", ".json": "application/json", ".wasm": "application/wasm",
@@ -42,12 +46,12 @@ function execute(command, args, { cwd, input } = {}) {
   });
 }
 
-async function requestProject(request) {
+async function readBody(request, limit = maxBytes) {
   const chunks = [];
   let length = 0;
   for await (const chunk of request) {
     length += chunk.length;
-    if (length > maxBytes) return null;
+    if (length > limit) return null;
     chunks.push(chunk);
   }
   return Buffer.concat(chunks);
@@ -90,7 +94,8 @@ async function bundle(mode, data, directory) {
 }
 
 async function exportProject(request, response, mode) {
-  if (request.headers.origin !== origin || request.headers["content-type"] !== "application/json") {
+  const trusted = request.headers.origin === origin || relay.authorized(request);
+  if (!trusted || request.headers["content-type"] !== "application/json") {
     fail(response, 403, "Exports are available only from the local editor.");
     return;
   }
@@ -103,7 +108,7 @@ async function exportProject(request, response, mode) {
   exporting = true;
   let directory;
   try {
-    const data = await requestProject(request);
+    const data = await readBody(request);
     if (!data || data.length !== length) { fail(response, 400, "Incomplete project."); return; }
     try { await execute(player, ["--verify"], { input: data }); }
     catch (error) { fail(response, 422, error.message); return; }
@@ -122,6 +127,39 @@ async function exportProject(request, response, mode) {
   }
 }
 
+function sendJson(response, value) {
+  response.writeHead(200, { "Content-Type": "application/json", "Cache-Control": "no-store" }).end(JSON.stringify(value));
+}
+
+async function handleAgent(request, response, route) {
+  const { method, headers } = request;
+  // The page side: only this editor's own document may receive or answer requests.
+  const samePage = headers["sec-fetch-site"] === "same-origin";
+  if (method === "GET" && route === "events" && samePage) { relay.attach(response); return; }
+  if (method === "GET" && route === "setup" && samePage) {
+    sendJson(response, { command: process.execPath, args: [fileURLToPath(new URL("./mcp.mjs", import.meta.url))] });
+    return;
+  }
+  if (method === "POST" && route === "result" && headers.origin === origin) {
+    const body = await readBody(request, maxAgentBytes);
+    if (!body) { fail(response, 413, "Agent result is too large."); return; }
+    relay.answer(JSON.parse(body));
+    sendJson(response, {});
+    return;
+  }
+  // The agent side: requires the token stored in the user's own state directory.
+  if (!relay.authorized(request)) { fail(response, 403, "Agent access requires this editor's local token."); return; }
+  if (method === "GET" && route === "status") { sendJson(response, { connected: relay.connected, url: `${origin}/` }); return; }
+  if (method === "POST" && route === "call") {
+    const body = await readBody(request, maxAgentBytes);
+    if (!body) { fail(response, 413, "Agent request is too large."); return; }
+    const { method: name, params } = JSON.parse(body);
+    sendJson(response, await relay.call(name, params));
+    return;
+  }
+  fail(response, 404, "Not found.");
+}
+
 async function handle(request, response) {
   response.setHeader("X-Content-Type-Options", "nosniff");
   if (request.headers.host !== authority) { fail(response, 403, "Use the editor's loopback address."); return; }
@@ -130,6 +168,7 @@ async function handle(request, response) {
     await exportProject(request, response, path.split("/").at(-1));
     return;
   }
+  if (path.startsWith("/api/agent/")) { await handleAgent(request, response, path.slice("/api/agent/".length)); return; }
   if (!["GET", "HEAD"].includes(request.method)) { fail(response, 405, "Method not allowed."); return; }
   const viewport = path.startsWith("/player/");
   const root = resolve(dist, viewport ? "player" : "ui");
@@ -147,9 +186,24 @@ async function handle(request, response) {
 }
 
 await Promise.all([access(join(dist, "ui", "index.html")), access(join(dist, "player", "index.html")), access(player)]);
-createServer((request, response) => {
+const server = createServer((request, response) => {
   handle(request, response).catch(() => {
     if (!response.headersSent) fail(response, 400, "Invalid request.");
     else response.destroy();
   });
-}).listen(port, "127.0.0.1", () => console.log(`Aurora Editor · ${origin}/`));
+});
+server.on("error", (error) => {
+  console.error(error.code === "EADDRINUSE" ? `Port ${port} is already in use.` : error.message);
+  process.exit(error.code === "EADDRINUSE" ? 98 : 1);
+});
+server.listen(port, "127.0.0.1", () => {
+  try { relay.advertise(port); }
+  catch (error) { console.error("Agent access is unavailable:", error.message); }
+  console.log(`Aurora Editor · ${origin}/`);
+});
+process.on("exit", () => relay.withdraw());
+for (const signal of ["SIGINT", "SIGTERM", "SIGHUP"]) process.on(signal, () => process.exit(0));
+if (process.env.AURORA_EDITOR_EXIT_WITH_PARENT === "1") {
+  // The desktop app holds our stdin open, so it closes even if the app crashes.
+  process.stdin.on("end", () => process.exit(0)).on("error", () => process.exit(0)).resume();
+}

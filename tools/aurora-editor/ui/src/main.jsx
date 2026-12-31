@@ -1,6 +1,8 @@
 import React, { useEffect, useMemo, useRef, useState } from "react";
 import { createRoot } from "react-dom/client";
-import { importModel, loadDraft, saveDraft } from "./assets.js";
+import { connectAgents } from "./agent.js";
+import { importModel, keepUnreadableDraft, loadDraft, saveDraft } from "./assets.js";
+import { AgentsDialog, ShortcutsDialog } from "./dialogs.jsx";
 import { Icon } from "./icons.jsx";
 import { Profiler } from "./profiler.jsx";
 import "./style.css";
@@ -9,14 +11,39 @@ const maxFileBytes = 32 * 1024 * 1024;
 // A showcase tab is intentionally independent of the author's persisted draft.
 const isolatedSample = new URLSearchParams(window.location.search).get("showcase") === "1";
 const axisNames = ["X", "Y", "Z"];
-const shapeNames = { cube: "Cube", sphere: "Sphere", plane: "Plane", cylinder: "Cylinder", pylon: "Pylon" };
+const shapeNames = { cube: "Cube", sphere: "Sphere", plane: "Plane", cylinder: "Cylinder", pylon: "Pylon", cone: "Cone", torus: "Torus", capsule: "Capsule", ramp: "Ramp" };
 const defaults = {
   mesh: { shape: "cube", color: [.49, .66, .77], roughness: .62, metallic: .1, emission: 0 },
   light: { color: [1, .88, .74], intensity: 3.3 },
   camera: { fov: 50 },
   spin: { degrees_per_second: 32 },
+  point_light: { color: [1, .78, .52], intensity: 12, range: 8 },
+  motion: { offset: [0, .5, 0], period: 3, phase: 0 },
+  body: { kind: "dynamic", mass: 1, friction: .6, bounce: .1 },
+  player: { view: "third", speed: 5, jump: 1.4, height: 1.8 },
+  trigger: { action: "collect", points: 1, height: 4 },
+  particles: { color: [1, .55, .2], glow: 3, rate: 40, lifetime: 1.4, speed: 1.6, spread: 18, size: .12, gravity: -.6 },
 };
-const componentNames = { mesh: "Mesh", light: "Directional light", camera: "Camera", spin: "Spin" };
+const look = (color, extra) => ({ mesh: { ...defaults.mesh, color, ...extra } });
+// Ready-made gameplay objects: one click gives something that works in Play.
+const gameplay = {
+  Player: { position: [0, 1, 0], scale: [1.4, 1.8, 1.4], components: { ...look([.25, .55, .85], { shape: "capsule" }), player: defaults.player } },
+  Crate: { position: [0, 4, 0], components: { ...look([.72, .5, .3], { roughness: .85, metallic: 0 }), body: defaults.body } },
+  Pickup: { position: [0, 1, 0], rotation: [45, 0, 35], scale: [.5, .5, .5], components: { ...look([1, .8, .25], { emission: 1.5 }), spin: { degrees_per_second: 90 }, trigger: defaults.trigger } },
+  "Launch pad": { position: [0, .06, 0], scale: [1.6, .12, 1.6], components: { ...look([.2, .85, .75], { shape: "cylinder", emission: 1.5 }), trigger: { ...defaults.trigger, action: "launch" } } },
+  "Moving platform": { position: [0, 1, 0], scale: [3, .4, 3], components: { ...look([.55, .6, .68]), motion: { offset: [3, 0, 0], period: 6, phase: 0 } } },
+  Goal: { position: [0, 1.25, 0], scale: [2, 2.5, 2], components: { trigger: { ...defaults.trigger, action: "goal", message: "You made it!" }, particles: { ...defaults.particles, color: [.4, .9, 1] } } },
+  "Hazard zone": { position: [0, -4, 0], scale: [100, 1, 100], components: { trigger: { ...defaults.trigger, action: "respawn", message: "Try again!" } } },
+  Fire: { position: [0, .1, 0], components: { particles: defaults.particles, point_light: { ...defaults.point_light, range: 6 } } },
+};
+const componentNames = { mesh: "Mesh", light: "Directional light", point_light: "Point light", camera: "Camera", spin: "Spin", motion: "Motion", body: "Physics body", player: "Player", trigger: "Trigger", particles: "Particles" };
+const studioLook = { sky: false, background: [.358, .373, .394], horizon: [.78, .86, .94], ambient: 2, exposure: 1.1, bloom: .4, fog: 0 };
+const looks = {
+  Studio: null,
+  Daylight: { sky: true, background: [.23, .46, .80], horizon: [.74, .85, .94], ambient: 1.6, exposure: 1, bloom: .3, fog: .008 },
+  Sunset: { sky: true, background: [.25, .22, .42], horizon: [.98, .55, .34], ambient: .9, exposure: 1.1, bloom: .7, fog: .015 },
+  Night: { sky: false, background: [.035, .05, .10], horizon: [.10, .14, .24], ambient: .18, exposure: 1.2, bloom: .9, fog: .025 },
+};
 const classNames = (...names) => names.filter(Boolean).join(" ");
 const cleanTransform = () => ({ position:[0,0,0], rotation:[0,0,0], scale:[1,1,1] });
 const snapPresets = { move:[.1,.25,.5,1,2,5], rotate:[5,10,15,30,45,90], scale:[.05,.1,.25,.5,1] };
@@ -38,12 +65,12 @@ function PaneTitle({ children, icon, count, action, title, onAction, disabled })
     {action && <button type="button" className="icon-button" title={title} aria-label={title} onClick={onAction} disabled={disabled}>{action === "+" ? <Icon name="plus" size={15}/> : action}</button>}
   </div>;
 }
-function ValueInput({ value, label, change, disabled, type = "text", min, max, step = "any" }) {
+function ValueInput({ value, label, change, disabled, type = "text", min, max, maxLength, optional = false, step = "any" }) {
   const [draft, setDraft] = useState(String(value));
   const cancelled = useRef(false);
   useEffect(() => setDraft(String(value)), [value]);
   return <input
-    aria-label={label} type={type} min={min} max={max} step={step} value={draft} disabled={disabled}
+    aria-label={label} type={type} min={min} max={max} maxLength={maxLength} step={step} value={draft} disabled={disabled}
     onChange={(event) => setDraft(event.target.value)}
     onKeyDown={(event) => {
       if (event.key === "Enter") event.currentTarget.blur();
@@ -51,8 +78,10 @@ function ValueInput({ value, label, change, disabled, type = "text", min, max, s
     }}
     onBlur={(event) => {
       const next = type === "number" ? event.currentTarget.valueAsNumber : draft.trim();
-      const commit = !cancelled.current && event.currentTarget.validity.valid
-        && (type === "number" ? Number.isFinite(next) : Boolean(next));
+      // `step` only sizes the arrow buttons; finer typed values are still valid.
+      const { badInput, rangeUnderflow, rangeOverflow } = event.currentTarget.validity;
+      const commit = !cancelled.current && !badInput && !rangeUnderflow && !rangeOverflow
+        && (type === "number" ? Number.isFinite(next) : optional || Boolean(next));
       cancelled.current = false;
       if (commit && next !== value) change(next);
       else setDraft(String(value));
@@ -87,6 +116,48 @@ function ColorField({ name, value, change, disabled }) {
   return <label className="field"><span>{name}</span><span className="color-field">
     <input ref={input} aria-label={name} type="color" defaultValue={hex} key={hex} disabled={disabled} />
     <span>{hex.toUpperCase()}</span></span></label>;
+}
+
+function VectorField({ name, value, change, disabled, min }) {
+  return <fieldset className="axes">
+    <legend>{name}</legend>
+    {axisNames.map((axis, index) => <label key={axis}>
+      <span className={`axis axis-${axis.toLowerCase()}`}>{axis}</span>
+      <ValueInput label={`${name} ${axis}`} type="number" value={Number(value[index].toFixed(3))} min={min} disabled={disabled}
+        change={(next) => change(value.map((old, i) => i === index ? next : old))} />
+    </label>)}
+  </fieldset>;
+}
+
+function SceneSettings({ scene, edit, disabled }) {
+  const look = { ...studioLook, ...scene.environment };
+  const change = (field) => (value) => edit("set_environment", { environment: { ...look, [field]: value } });
+  const number = (field, name, min, max, step) => <Field type="number" name={name} min={min} max={max} step={step}
+    value={Number(look[field].toFixed(3))} change={change(field)} disabled={disabled} />;
+  const current = Object.keys(looks).find((name) => JSON.stringify({ ...studioLook, ...looks[name] }) === JSON.stringify(
+    Object.fromEntries(Object.keys(studioLook).map((key) => [key, look[key]]))));
+  return <aside className="inspector">
+    <PaneTitle icon="tune">Scene settings</PaneTitle>
+    <div className="inspector-content" key={scene.id}>
+      <div className="object-identity"><span className="identity-icon"><Icon size={23} name="scene"/></span>
+        <div><strong>{scene.name}</strong><small>Environment</small></div></div>
+      <div className="fields">
+        <label className="field"><span>Look</span><select value={current ?? ""} disabled={disabled}
+          onChange={(event) => edit("set_environment", { environment: looks[event.target.value] })}>
+          {!current && <option value="" disabled>Custom</option>}
+          {Object.keys(looks).map((name) => <option key={name}>{name}</option>)}
+        </select></label>
+        <label className="field"><span>Sky</span><Toggle value={look.sky} disabled={disabled} change={change("sky")} /></label>
+        <ColorField name={look.sky ? "Sky color" : "Background"} value={look.background} change={change("background")} disabled={disabled} />
+        {look.sky && <ColorField name="Horizon" value={look.horizon} change={change("horizon")} disabled={disabled} />}
+        {number("ambient", "Ambient light", 0, 8, .1)}
+        {number("exposure", "Exposure", .1, 8, .1)}
+        {number("bloom", "Bloom", 0, 3, .1)}
+        {number("fog", "Fog density", 0, .5, .005)}
+      </div>
+      <p className="empty">Select an object to edit it.</p>
+    </div>
+  </aside>;
 }
 
 function SceneTree({ objects, selected, choose, disabled, query = "" }) {
@@ -124,7 +195,7 @@ function SceneTree({ objects, selected, choose, disabled, query = "" }) {
     return (children.get(parent) ?? []).filter(item => !normalized || visible.has(item.id)).map((item) => {
       const hasChildren = children.has(item.id);
       const open = Boolean(normalized) || expanded.has(item.id);
-      const icon = item.prefab ? "linked" : item.components.light ? "light" : item.components.camera ? "camera" : (item.components.mesh || item.components.model) ? "cube" : "empty";
+      const icon = item.prefab ? "linked" : item.components.light || item.components.point_light ? "light" : item.components.camera ? "camera" : (item.components.mesh || item.components.model) ? "cube" : "empty";
       return <li key={item.id}>
         <div className={classNames("tree-row", selected === item.id && "selected")} style={{ "--depth": depth }}>
           {hasChildren
@@ -141,7 +212,7 @@ function SceneTree({ objects, selected, choose, disabled, query = "" }) {
   return <ul className="tree">{branch(null, 0)}</ul>;
 }
 
-function ComponentFields({ type, value, change, disabled }) {
+function ComponentFields({ type, value, change, disabled, scenes = [] }) {
   const number = (field, name, min, max, step) => <Field key={field} type="number" name={name} min={min} max={max} step={step}
     value={value[field]} change={(next) => change({ ...value, [field]: next })} disabled={disabled} />;
   const color = (name) => <ColorField name={name} value={value.color} change={(next) => change({ ...value, color: next })} disabled={disabled} />;
@@ -154,12 +225,45 @@ function ComponentFields({ type, value, change, disabled }) {
     {number("metallic", "Metallic", 0, 1, 0.01)}
     {number("emission", "Emission", 0, 8, 0.1)}
   </>;
+  const choice = (field, name, options) => <label className="field"><span>{name}</span><select value={value[field]} disabled={disabled}
+    onChange={(event) => change({ ...value, [field]: event.target.value })}>
+    {Object.entries(options).map(([key, label]) => <option key={key} value={key}>{label}</option>)}</select></label>;
+  if (type === "body") return <>
+    {choice("kind", "Behavior", { dynamic: "Dynamic: falls and gets pushed", solid: "Solid: never pushed", none: "None: passes through" })}
+    {value.kind === "dynamic" && number("mass", "Mass (kg)", .01, 10000, .5)}
+    {value.kind !== "none" && <>{number("friction", "Friction", 0, 2, .05)}{number("bounce", "Bounce", 0, 1, .05)}</>}
+  </>;
+  if (type === "player") return <>
+    {choice("view", "Camera", { third: "Third person", first: "First person" })}
+    {number("speed", "Speed (m/s)", .1, 50, .5)}{number("jump", "Jump height (m)", 0, 50, .1)}{number("height", "Body height (m)", .4, 20, .1)}
+  </>;
+  if (type === "trigger") return <>
+    {choice("action", "When entered", { collect: "Collect for points", launch: "Launch upward", respawn: "Return to start", goal: "Reach goal" })}
+    {value.action === "collect" && number("points", "Points", 0, 1000000, 1)}
+    {value.action === "launch" && number("height", "Launch height (m)", .1, 100, .5)}
+    {value.action === "goal" && <label className="field"><span>Continue in</span><select value={value.scene ?? ""} disabled={disabled}
+      onChange={(event) => change({ ...value, scene: Number(event.target.value) || undefined })}>
+      <option value="">Nothing: finish here</option>
+      {scenes.map((item) => <option key={item.id} value={item.id}>{item.name}</option>)}</select></label>}
+    <Field name="Message" value={value.message ?? ""} maxLength={80} optional change={(message) => change({ ...value, message })} disabled={disabled} />
+  </>;
+  if (type === "particles") return <>
+    {color("Particle color")}{number("glow", "Glow", 0, 8, .1)}{number("rate", "Per second", .1, 400, 5)}{number("lifetime", "Lifetime (s)", .1, 20, .1)}
+    {number("speed", "Speed (m/s)", 0, 50, .1)}{number("spread", "Spread (degrees)", 0, 180, 1)}{number("size", "Size (m)", .01, 10, .01)}{number("gravity", "Gravity", -50, 50, .1)}
+  </>;
   if (type === "light") return <>{color("Light color")}{number("intensity", "Intensity", 0, 12, 0.1)}</>;
+  if (type === "point_light") return <>{color("Light color")}{number("intensity", "Intensity", 0, 500, 1)}{number("range", "Range", 0.1, 200, 0.5)}</>;
+  if (type === "motion") return <>
+    <VectorField name="Travel" value={value.offset} change={(offset) => change({ ...value, offset })} disabled={disabled} />
+    {number("period", "Seconds per cycle", 0.1, 600, 0.1)}
+    {number("phase", "Start point", 0, 1, 0.05)}
+  </>;
   if (type === "camera") return number("fov", "Field of view", 15, 100, 1);
   return number("degrees_per_second", "Degrees per second", -720, 720, 1);
 }
 
-function Inspector({ entity, scene, edit, disabled, assets, prefabs, openPrefab, duplicable }) {
+function Inspector({ entity, scene, scenes, edit, disabled, assets, prefabs, openPrefab, duplicable, viewingPrefab }) {
+  if (!entity && scene && !viewingPrefab) return <SceneSettings scene={scene} edit={edit} disabled={disabled} />;
   if (!entity) return <aside className="inspector"><PaneTitle icon="tune">Inspector</PaneTitle><p className="empty">Select an object in the hierarchy or viewport.</p></aside>;
   const set = (op, data) => edit(op, { id: entity.id, ...data });
   const transform = entity.transform;
@@ -183,8 +287,8 @@ function Inspector({ entity, scene, edit, disabled, assets, prefabs, openPrefab,
   return <aside className="inspector">
     <PaneTitle icon="tune">Inspector</PaneTitle>
     <div className="inspector-content" key={entity.id}>
-      <div className="object-identity"><span className="identity-icon"><Icon size={23} name={source?"linked":model || components.mesh?"cube":components.camera?"camera":components.light?"light":"empty"}/></span>
-        <div><strong>{entity.name}</strong><small>{source?"Linked prefab":model?"Imported model":components.mesh?shapeNames[components.mesh.shape]:components.camera?"Scene camera":components.light?"Directional light":"Scene object"}</small></div></div>
+      <div className="object-identity"><span className="identity-icon"><Icon size={23} name={source?"linked":model || components.mesh?"cube":components.camera?"camera":components.light||components.point_light?"light":"empty"}/></span>
+        <div><strong>{entity.name}</strong><small>{source?"Linked prefab":model?"Imported model":components.mesh?shapeNames[components.mesh.shape]:components.camera?"Scene camera":components.light?"Directional light":components.point_light?"Point light":"Scene object"}</small></div></div>
       <div className="fields">
         <Field name="Name" value={entity.name} change={(name) => set("rename", { name })} disabled={disabled} />
         <label className="field"><span>Parent</span><select value={entity.parent ?? ""} disabled={disabled}
@@ -198,19 +302,9 @@ function Inspector({ entity, scene, edit, disabled, assets, prefabs, openPrefab,
         <div className="fields">
           {["position", "rotation", "scale"].map((property) => {
             const name = property[0].toUpperCase() + property.slice(1);
-            return <fieldset className="axes" key={property}>
-              <legend>{name}</legend>
-              {axisNames.map((axis, index) => <label key={axis}>
-                <span className={`axis axis-${axis.toLowerCase()}`}>{axis}</span>
-                <ValueInput label={`${name} ${axis}`} type="number" value={Number(transform[property][index].toFixed(3))}
-                  min={property === "scale" ? 0.01 : undefined} disabled={disabled}
-                  change={(value) => {
-                    const vector = [...transform[property]];
-                    vector[index] = value;
-                    set("set_transform", { transform: { ...transform, [property]: vector } });
-                  }} />
-              </label>)}
-            </fieldset>;
+            return <VectorField key={property} name={name} value={transform[property]} disabled={disabled}
+              min={property === "scale" ? 0.01 : undefined}
+              change={(vector) => set("set_transform", { transform: { ...transform, [property]: vector } })} />;
           })}
           <button className="text-button" type="button" onClick={() => set("set_transform", { transform:cleanTransform() })}
             disabled={disabled || JSON.stringify(transform) === JSON.stringify(cleanTransform())}>Reset transform</button>
@@ -228,7 +322,7 @@ function Inspector({ entity, scene, edit, disabled, assets, prefabs, openPrefab,
       {Object.entries(components).filter(([type]) => type !== "model").map(([type, value]) => <details open className="inspector-section" key={type}>
         <summary>{componentNames[type]}</summary>
         <div className="fields">
-          <ComponentFields type={type} value={value} disabled={disabled} change={(next) => component(type, next)} />
+          <ComponentFields type={type} value={value} scenes={scenes?.filter((item) => item.id !== scene.id)} disabled={disabled} change={(next) => component(type, next)} />
           <button className="text-button" type="button" disabled={disabled} onClick={() => component(type, null)}>Remove {componentNames[type].toLowerCase()}</button>
         </div>
       </details>)}
@@ -259,11 +353,15 @@ function EditorApp() {
   const booted = useRef(false);
   const revision = useRef(-1);
   const loadingSaved = useRef(false);
+  const draft = useRef(null);
   const [status, setStatus] = useState(null);
   const [project, setProject] = useState(null);
   const [notice, setNotice] = useState("");
   const [exporting, setExporting] = useState(false);
   const [menu, setMenu] = useState(null);
+  const [dialog, setDialog] = useState(null);
+  const [agents, setAgents] = useState("offline");
+  const commands = useRef({});
   const [query, setQuery] = useState("");
   const [wideView, setWideView] = useState(false);
   const [compactPanel,setCompactPanel] = useState("hierarchy");
@@ -305,6 +403,13 @@ function EditorApp() {
     if (action === "reveal" || action === "prefab" || action === "scene") setQuery("");
     if (action === "select" || action === "reveal" || action === "prefab") setCompactPanel("inspector");
     child.auroraGame(action, JSON.stringify(args));
+    // Movement keys belong to the game, and Space must not press Play again.
+    if (action === "play" && !status?.playing) {
+      setMenu(null);
+      frame.current.focus();
+      child.focus();
+      child.document.querySelector("canvas")?.focus();
+    }
   }
   function edit(op, data = {}) {
     if (op === "duplicate") setQuery("");
@@ -326,7 +431,7 @@ function EditorApp() {
         if (isolatedSample) return;
         loadingSaved.current = true;
         loadDraft().then((saved) => {
-          if (saved) send("load", saved);
+          if (saved) { draft.current = saved; send("load", saved); }
           else loadingSaved.current = false;
         }).catch(() => {
           loadingSaved.current = false;
@@ -336,12 +441,21 @@ function EditorApp() {
       }
       if (loadingSaved.current && next.revision === 0 && !next.error) return;
       loadingSaved.current = false;
+      if (draft.current !== null) {
+        // The next autosave would replace a draft this version cannot open.
+        if (next.revision === 0 && next.error) {
+          keepUnreadableDraft(draft.current).catch(() => {});
+          setNotice("Your saved workspace could not be opened. A copy was kept in this browser.");
+        }
+        draft.current = null;
+      }
       if (revision.current !== next.revision) {
         revision.current = next.revision;
         const doc = JSON.parse(child.auroraDocument);
         doc.assets = (doc.assets ?? []).map(({ id, name }) => ({ id, name }));
         setProject(doc);
-        if (!isolatedSample && next.revision !== 0 && !next.error) {
+        // The document is always valid; an error only describes a rejected edit.
+        if (!isolatedSample && next.revision !== 0) {
           setStorageStatus("Saving…");
           saveDraft(child.auroraDocument).then(() => {
             if (revision.current === next.revision) setStorageStatus("Saved locally");
@@ -351,15 +465,29 @@ function EditorApp() {
       setPendingView(previous => previous && (next.error || (next.scene === previous.scene
         && (previous.entity == null || next.selection === previous.entity))) ? null : previous);
       {
-        setStatus((previous) => previous && ["revision", "scene", "selection", "playing", "gizmo", "can_undo", "can_redo", "error", "ray_shadows_active", "spatial_antialiasing_active", "snapping", "profiling", "surface", "rendered"].every((key) => JSON.stringify(previous[key]) === JSON.stringify(next[key])) ? previous : next);
+        setStatus((previous) => previous && ["revision", "scene", "selection", "playing", "gizmo", "can_undo", "can_redo", "error", "ray_shadows_active", "spatial_antialiasing_active", "snapping", "profiling", "surface", "rendered", "overlays"].every((key) => JSON.stringify(previous[key]) === JSON.stringify(next[key])) ? previous : next);
       }
     }, 40);
     return () => clearInterval(interval);
   }, []);
+  useEffect(() => {
+    if (isolatedSample) return;
+    return connectAgents(() => frame.current?.contentWindow, setAgents);
+  }, []);
 
   useEffect(() => {
     const onKey = (event) => {
+      if ((event.metaKey || event.ctrlKey) && event.key.toLowerCase() === "s") {
+        event.preventDefault();
+        commands.current.save?.();
+        return;
+      }
       if (event.target.closest("input, select, textarea, dialog")) return;
+      if (event.key === "?") setDialog("shortcuts");
+      if ((event.key === "Delete" || event.key === "Backspace") && !editingDisabled && selected) {
+        event.preventDefault();
+        edit("remove", { id: selected.id });
+      }
       if ((event.metaKey || event.ctrlKey) && event.key.toLowerCase() === "z" && !editingDisabled) {
         event.preventDefault();
         send(event.shiftKey ? "redo" : "undo");
@@ -422,6 +550,37 @@ function EditorApp() {
     const value = window.prompt(label, initial);
     if (value?.trim()) action(value.trim());
   }
+  function saveProject() {
+    if (!project) return;
+    setMenu(null);
+    download(new Blob([frame.current.contentWindow.auroraDocument], { type: "application/json" }), `${assetFilename(project.name)}.aurora.json`);
+  }
+  function addComponent(name, type, rotation = [0,0,0]) {
+    setMenu(null);
+    const parent = activePrefab?.entities.find((item) => !item.parent)?.id ?? null;
+    edit("add_tree", { parent, nodes: [{ name, transform: { position: [0,3,0], rotation, scale: [1,1,1] }, components: { [type]: defaults[type] } }] });
+  }
+  function addGameplay(name) {
+    setMenu(null);
+    const { components, ...pose } = gameplay[name];
+    const parent = activePrefab ? selected?.id ?? activePrefab.entities.find((item) => !item.parent)?.id : null;
+    edit("add_tree", { parent, nodes: [{ name, transform: { ...cleanTransform(), ...pose }, components }] });
+  }
+  // The desktop app's menu bar and keys pressed inside the viewport use these.
+  commands.current = {
+    save: saveProject,
+    open: () => { if (!editingDisabled) fileInput.current.click(); },
+    new: () => { if (!editingDisabled && window.confirm("Start a new project? Save the current one first if you want to keep it.")) send("blank"); },
+    import: () => { if (!editingDisabled) assetInput.current.click(); },
+    play: () => { if (project) send("play"); },
+    undo: () => { if (!editingDisabled) send("undo"); },
+    redo: () => { if (!editingDisabled) send("redo"); },
+    export_native: () => exportScene("native"),
+    export_web: () => exportScene("web"),
+    shortcuts: () => setDialog("shortcuts"),
+    agents: () => setDialog("agents"),
+  };
+  useEffect(() => { window.auroraMenu = (name) => commands.current[name]?.(); }, []);
   function add(shape) {
     setMenu(null);
     const parent = activePrefab ? selected?.id ?? activePrefab.entities.find((item) => !item.parent)?.id : null;
@@ -438,11 +597,12 @@ function EditorApp() {
         {menu === "project" && <div className="menu">
           <button type="button" disabled={editingDisabled} onClick={() => ask("Project name", project.name, (name) => edit("name_project", { name }))}>Rename project</button>
           <button type="button" disabled={editingDisabled} onClick={() => { setMenu(null); fileInput.current.click(); }}>Open project…</button>
-          <button type="button" disabled={!project} onClick={() => {
+          <button type="button" disabled={!project} onClick={saveProject}>Save project</button>
+          <button type="button" disabled={editingDisabled} onClick={() => { setMenu(null); commands.current.new(); }}>New project</button>
+          <button type="button" disabled={editingDisabled} onClick={() => {
             setMenu(null);
-            download(new Blob([frame.current.contentWindow.auroraDocument], { type: "application/json" }), `${assetFilename(project.name)}.aurora.json`);
-          }}>Save project</button>
-          <button type="button" disabled={editingDisabled} onClick={() => { setMenu(null); send("blank"); }}>New project</button>
+            if (window.confirm("Open the playable sample? It replaces the open project, so save that first if you want to keep it.")) send("playground");
+          }}>Open playable sample</button>
           <button type="button" disabled={editingDisabled} onClick={() => {
             setMenu(null);
             window.open(isolatedSample ? "./" : "./?showcase=1", "_blank", "noopener");
@@ -458,6 +618,8 @@ function EditorApp() {
         <button type="button" aria-label="Redo" title="Redo" disabled={editingDisabled || !status?.can_redo} onClick={() => send("redo")}><Icon name="redo"/> <span>Redo</span></button>
       </div>
       <div className="actions">
+        <button type="button" className="agents-button" title="Connect AI agents to this editor" onClick={() => { setMenu(null); setDialog("agents"); }}>
+          <i className={`agent-dot agent-${agents}`} aria-hidden="true"/> Agents</button>
         <button type="button" disabled={!project} onClick={() => send("play")}><Icon name={status?.playing?"stop":"play"} size={14}/> {status?.playing ? "Stop" : "Play"}</button>
         <div className="toolbar-menu">
           <button type="button" className="accent" disabled={!project || exporting} aria-expanded={menu === "export"} onClick={() => setMenu(menu === "export" ? null : "export")}>
@@ -500,6 +662,10 @@ function EditorApp() {
           {menu === "object" && <div className="menu object-menu">
             {Object.entries(shapeNames).map(([shape, name]) => <button key={shape} type="button" onClick={() => add(shape)}>{name}</button>)}
             <button type="button" onClick={() => add(null)}>Empty object</button>
+            {Object.keys(gameplay).map((name) => <button key={name} type="button" onClick={() => addGameplay(name)}>{name}</button>)}
+            <button type="button" onClick={() => addComponent("Point light", "point_light")}>Point light</button>
+            <button type="button" onClick={() => addComponent("Sun", "light", [-50,-30,0])}>Directional light</button>
+            <button type="button" disabled={Boolean(activePrefab)} onClick={() => { setMenu(null); send("camera_from_view"); }}>Camera from view</button>
           </div>}
           <label className="tree-search"><Icon name="search" size={15}/><input type="search" aria-label="Filter hierarchy" placeholder="Filter objects" value={query} onChange={e=>setQuery(e.target.value)}/></label>
           {scene?.entities.length ? <SceneTree query={query} key={scene.id} objects={scene.entities} selected={status?.selection} disabled={editingDisabled} choose={(id) => send("select", id)} />
@@ -509,7 +675,12 @@ function EditorApp() {
 
       <main className="stage" aria-label="Scene workspace">
         <div className="viewport-header"><div className="view-title"><Icon name="cube"/><strong>{activePrefab?.name ?? scene?.name ?? "Scene"}</strong><span className="view-mode">{status?.playing?"Play":"3D"}</span></div>
-          <div className="view-actions"><button type="button" aria-label="Frame selection" title="Frame selection (F)" disabled={!selected || editingDisabled} onClick={()=>send("focus")}><Icon name="frame"/> <span>Frame</span></button>
+          <div className="view-actions">
+            {[["Front",0,0],["Right",90,0],["Top",0,88]].map(([name,yaw,pitch]) => <button key={name} type="button" className="view-preset"
+              aria-label={`${name} view`} disabled={editingDisabled} onClick={() => send("view",{yaw,pitch})}>{name}</button>)}
+            <button type="button" className="overlay-toggle" aria-label="Show overlays" title="Grid, gizmo, and markers" aria-pressed={status?.overlays ?? true} disabled={editingDisabled}
+              onClick={() => send("overlays", !status.overlays)}><Icon name="grid"/></button>
+            <button type="button" aria-label="Frame selection" title="Frame selection (F)" disabled={!selected || editingDisabled} onClick={()=>send("focus")}><Icon name="frame"/> <span>Frame</span></button>
             <button type="button" aria-label="Reset view" title="Reset perspective view" disabled={editingDisabled} onClick={()=>send("reset_view")}><Icon name="home"/></button>
             <button type="button" aria-label={wideView?"Restore panels":"Expand viewport"} aria-pressed={wideView} title={wideView?"Restore panels (Esc)":"Expand viewport"} onClick={()=>setWideView(!wideView)}><Icon name={wideView?"restore":"expand"}/></button>
           </div></div>
@@ -517,7 +688,12 @@ function EditorApp() {
           <iframe ref={frame} src="/player/?editor=1" title="Aurora 3D viewport" onLoad={({currentTarget}) => {
             // Keyboard events do not bubble out of the WebGPU iframe.
             currentTarget.contentWindow.addEventListener("keydown", event => {
-              if (event.key === "Escape") setWideView(false);
+              if (event.key === "Escape") {
+                setWideView(false);
+                if (JSON.parse(currentTarget.contentWindow.auroraState?.() || "null")?.playing) commands.current.play();
+              }
+              if (event.key === "?") setDialog("shortcuts");
+              if ((event.metaKey || event.ctrlKey) && event.key.toLowerCase() === "s") {event.preventDefault(); commands.current.save();}
               if ((event.metaKey || event.ctrlKey) && event.key.toLowerCase() === "d") {event.preventDefault(); setQuery("");}
             }, {capture:true});
           }} />
@@ -534,7 +710,7 @@ function EditorApp() {
               {snapPresets[snapTool].map(size => <option key={size} value={size}>{size}{snapTool === "rotate" ? "°" : snapTool === "move" ? "m" : "×"}</option>)}
             </select>}
           </div>
-          <div className="viewport-hint"><span className="view-mode-dot"/> {status?.playing?"Scene camera":"Perspective"} <span className="hint-separator">/</span> RMB orbit · MMB pan · Scroll zoom</div>
+          <div className="viewport-hint"><span className="view-mode-dot"/> {status?.play?.player ? <>Playing <span className="hint-separator">/</span> WASD move · Space jump · Drag look · R restart · Esc stop</> : <>{status?.playing?"Scene camera":"Perspective"} <span className="hint-separator">/</span> RMB orbit · MMB pan · Scroll zoom</>}</div>
         </div>
         <section className="prefabs" aria-label="Project library">
           <div className="pane-title">
@@ -593,8 +769,8 @@ function EditorApp() {
         </section>
       </main>
 
-      <Inspector entity={viewBlocked ? null : selected} scene={scene} edit={edit} disabled={editingDisabled}
-        assets={project?.assets} prefabs={project?.prefabs} openPrefab={(id) => send("prefab", id)} duplicable={duplicable} />
+      <Inspector entity={viewBlocked ? null : selected} scene={scene} scenes={project?.scenes} edit={edit} disabled={editingDisabled}
+        assets={project?.assets} prefabs={project?.prefabs} openPrefab={(id) => send("prefab", id)} duplicable={duplicable} viewingPrefab={Boolean(activePrefab) || pendingView !== null} />
     </div>
     <footer className="statusbar">
       <div className="session-state"><i aria-hidden="true"/><span>{scene ? storageStatus : "Starting Aurora…"}</span><span className="foot-count">{scene ? `${scene.entities.length} objects` : ""}</span></div>
@@ -610,6 +786,8 @@ function EditorApp() {
       </div>}
       <span role="status" className={classNames(status?.error && "error")}>{status?.error || notice || (status?.playing ? "Playing" : "")}</span>
     </footer>
+    {dialog === "agents" && <AgentsDialog state={agents} close={() => setDialog(null)} />}
+    {dialog === "shortcuts" && <ShortcutsDialog close={() => setDialog(null)} />}
   </div>;
 }
 

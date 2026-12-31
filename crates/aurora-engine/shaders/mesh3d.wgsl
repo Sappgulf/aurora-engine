@@ -1,3 +1,10 @@
+struct PointLight {
+    // xyz = world position, w = range
+    position_range: vec4<f32>,
+    // rgb = color multiplied by intensity
+    radiance: vec4<f32>,
+}
+
 struct Scene {
     view_proj: mat4x4<f32>,
     inv_view_proj: mat4x4<f32>,
@@ -12,7 +19,11 @@ struct Scene {
     sky_horizon: vec4<f32>,
     // x = shadows enabled, y = depth bias, z = shadow texel size
     shadow_params: vec4<f32>,
+    // x = environment intensity, y = exposure, z = point light count
     environment: vec4<f32>,
+    // rgb = linear fog color, a = density
+    fog: vec4<f32>,
+    point_lights: array<PointLight, 16>,
 }
 
 @group(0) @binding(0)
@@ -177,6 +188,30 @@ fn ray_visibility(origin: vec3<f32>, direction: vec3<f32>, count: u32) -> f32 {
     return 1.0;
 }
 
+fn point_light(
+    light: PointLight, world_pos: vec3<f32>, n: vec3<f32>, v: vec3<f32>,
+    base_color: vec3<f32>, f0: vec3<f32>, metallic: f32, roughness: f32
+) -> vec3<f32> {
+    let offset = light.position_range.xyz - world_pos;
+    let distance_squared = dot(offset, offset);
+    let range = light.position_range.w;
+    if distance_squared >= range * range { return vec3<f32>(0.0); }
+    let l = offset / sqrt(max(distance_squared, 1e-8));
+    let n_dot_l = dot(n, l);
+    if n_dot_l <= 0.0 { return vec3<f32>(0.0); }
+    let h = normalize(v + l);
+    let n_dot_v = max(dot(n, v), 1e-4);
+    let f = fresnel_schlick(max(dot(h, v), 0.0), f0);
+    let specular = distribution_ggx(max(dot(n, h), 0.0), roughness)
+        * geometry_smith(n_dot_v, n_dot_l, roughness) * f / max(4.0 * n_dot_v * n_dot_l, 1e-4);
+    let diffuse = (vec3<f32>(1.0) - f) * (1.0 - metallic) * base_color / PI;
+    // Inverse-square falloff windowed so it reaches exactly zero at range.
+    let ratio = distance_squared / (range * range);
+    let window = (1.0 - ratio * ratio) * (1.0 - ratio * ratio);
+    let falloff = window / max(distance_squared, 0.01);
+    return (diffuse + specular) * light.radiance.rgb * n_dot_l * falloff;
+}
+
 @fragment
 fn fs_main(in: VertexOutput) -> @location(0) vec4<f32> {
     let n = normalize(in.world_normal);
@@ -229,7 +264,15 @@ fn fs_main(in: VertexOutput) -> @location(0) vec4<f32> {
     } else {
         color += mix(scene.sky_horizon.rgb, scene.sky_zenith.rgb, up) * base_color * 0.22;
     }
+    for (var i = 0u; i < min(u32(scene.environment.z), 16u); i += 1u) {
+        color += point_light(scene.point_lights[i], in.world_pos, n, v, base_color, f0, metallic, roughness);
+    }
     color += object.emissive.rgb;
+    if scene.fog.a > 0.0 {
+        let visibility = exp(-scene.fog.a * distance(scene.camera_pos.xyz, in.world_pos));
+        // Fog matches the clear color, which is not exposure-scaled.
+        return vec4<f32>(mix(scene.fog.rgb, color * scene.environment.y, visibility), base.a);
+    }
 
     return vec4<f32>(color * scene.environment.y, base.a);
 }

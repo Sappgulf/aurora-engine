@@ -22,4 +22,4 @@ case "$(uname -s)" in
 esac
 mkdir -p "$DIST/native"
 cp "$TARGET/release/$executable" "$DIST/native/$executable"
-npx --no-install vite build tools/aurora-editor/ui --outDir "$DIST/ui"
+npx --no-install vite build tools/aurora-editor/ui --outDir "$DIST/ui" --emptyOutDir

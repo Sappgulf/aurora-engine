@@ -6,7 +6,7 @@ const hardware = process.env.AURORA_HARDWARE === "1";
 const baseURL = `http://127.0.0.1:${Number(process.env.AURORA_EDITOR_PORT || 43128)}`;
 export default defineConfig({
   testDir: "../playtests",
-  testMatch: "editor.spec.mjs",
+  testMatch: ["editor.spec.mjs", "editor-agent.spec.mjs"],
   outputDir: "../test-results/editor",
   workers: 1,
   timeout: 120_000,

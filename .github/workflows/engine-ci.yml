@@ -39,8 +39,8 @@ jobs:
         uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020
         with:
           node-version: 22
-      - name: Host-native export archive contract
-        run: node --test tools/aurora-editor/packaging.test.mjs
+      - name: Export archive and agent server contracts
+        run: node --test tools/aurora-editor/packaging.test.mjs tools/aurora-editor/agent.test.mjs
 
   web:
     name: WebAssembly and editor UI

@@ -2,8 +2,25 @@ use super::*;
 use std::collections::VecDeque;
 
 const HISTORY_LIMIT: usize = 80;
+/// One undo step may contain at most this many commands.
+const BATCH_LIMIT: usize = 512;
 // Snapshot transforms are cheap; large reimports must not pin 80 old model payloads.
 const HISTORY_ASSET_BUDGET: usize = 96 * 1024 * 1024;
+
+/// A new object with its descendants, for creating whole structures at once.
+#[derive(Clone, Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct NodeSpec {
+    pub name: String,
+    #[serde(default)]
+    pub transform: Transform,
+    #[serde(default)]
+    pub components: Components,
+    #[serde(default)]
+    pub prefab: Option<Id>,
+    #[serde(default)]
+    pub children: Vec<NodeSpec>,
+}
 
 #[derive(Clone, Debug, Deserialize)]
 #[serde(tag = "op", rename_all = "snake_case", deny_unknown_fields)]
@@ -42,6 +59,15 @@ pub enum Command {
         parent: Option<Id>,
         shape: Option<Shape>,
     },
+    /// Create object trees under one parent. The first root is selected.
+    AddTree {
+        parent: Option<Id>,
+        nodes: Vec<NodeSpec>,
+    },
+    /// `None` restores the neutral studio look.
+    SetEnvironment {
+        environment: Option<Environment>,
+    },
     Rename {
         id: Id,
         name: String,
@@ -56,7 +82,7 @@ pub enum Command {
     },
     SetComponents {
         id: Id,
-        components: Components,
+        components: Box<Components>,
     },
     Remove {
         id: Id,
@@ -208,6 +234,20 @@ impl Editor {
         self.apply_snapshot(candidate)
     }
 
+    /// Apply several commands as one undo step, or none of them.
+    pub fn apply_batch(&mut self, commands: Vec<Command>) -> Result<(), String> {
+        if commands.is_empty() || commands.len() > BATCH_LIMIT {
+            return Err(format!("A batch needs 1–{BATCH_LIMIT} commands"));
+        }
+        let mut candidate = self.current.clone();
+        for (index, command) in commands.into_iter().enumerate() {
+            candidate
+                .edit(command)
+                .map_err(|error| format!("Command {}: {error}", index + 1))?;
+        }
+        self.apply_snapshot(candidate)
+    }
+
     fn apply_snapshot(&mut self, candidate: Snapshot) -> Result<(), String> {
         candidate.project.validate()?;
         if candidate != self.current {
@@ -312,6 +352,37 @@ impl Snapshot {
             .collect())
     }
 
+    fn add_nodes(
+        &mut self,
+        parent: Option<Id>,
+        nodes: Vec<NodeSpec>,
+        depth: usize,
+    ) -> Result<Option<Id>, String> {
+        if depth > 12 {
+            return Err("Objects can be nested up to 12 parents deep".into());
+        }
+        let mut first = None;
+        for node in nodes {
+            if self.scene_mut().entities.len() >= MAX_ENTITIES {
+                return Err(format!(
+                    "A scene or prefab supports up to {MAX_ENTITIES} objects"
+                ));
+            }
+            let id = self.project.allocate()?;
+            first.get_or_insert(id);
+            self.scene_mut().entities.push(Entity {
+                id,
+                name: node.name,
+                parent,
+                transform: node.transform,
+                components: node.components,
+                prefab: node.prefab,
+            });
+            self.add_nodes(Some(id), node.children, depth + 1)?;
+        }
+        Ok(first)
+    }
+
     fn edit(&mut self, command: Command) -> Result<(), String> {
         match command {
             Command::NameProject { name } => self.project.name = name,
@@ -321,6 +392,7 @@ impl Snapshot {
                     id,
                     name,
                     entities: Vec::new(),
+                    environment: None,
                 });
                 self.scene = id;
                 self.selected = None;
@@ -412,11 +484,23 @@ impl Snapshot {
                 self.scene_mut().entities.push(entity);
                 self.selected = Some(id);
             }
+            Command::AddTree { parent, nodes } => {
+                if nodes.is_empty() {
+                    return Err("Provide at least one object".into());
+                }
+                self.selected = self.add_nodes(parent, nodes, 0)?;
+            }
+            Command::SetEnvironment { environment } => {
+                if self.project.scene(self.scene).is_none() {
+                    return Err("Return to a scene before changing its environment".into());
+                }
+                self.scene_mut().environment = environment;
+            }
             Command::Rename { id, name } => self.entity_mut(id)?.name = name,
             Command::Reparent { id, parent } => self.entity_mut(id)?.parent = parent,
             Command::SetTransform { id, transform } => self.entity_mut(id)?.transform = transform,
             Command::SetComponents { id, components } => {
-                self.entity_mut(id)?.components = components
+                self.entity_mut(id)?.components = *components;
             }
             Command::Remove { id } => {
                 self.entity_mut(id)?;
@@ -491,7 +575,12 @@ impl Snapshot {
                 }
                 let entities = self.copy_tree(&sources, None)?;
                 let id = self.project.allocate()?;
-                self.project.prefabs.push(Prefab { id, name, entities });
+                self.project.prefabs.push(Prefab {
+                    id,
+                    name,
+                    entities,
+                    environment: None,
+                });
             }
             Command::SpawnPrefab {
                 prefab,
@@ -556,6 +645,90 @@ mod tests {
             })
             .unwrap();
         editor.selected().unwrap()
+    }
+
+    #[test]
+    fn batches_and_trees_are_one_undo_step_or_nothing() {
+        let mut e = Editor::new(Project::blank()).unwrap();
+        let commands = |source: &str| serde_json::from_str::<Vec<Command>>(source).unwrap();
+        e.apply_batch(commands(
+            r#"[{"op":"add_tree","parent":null,"nodes":[{"name":"Lamp","children":[
+                {"name":"Bulb","components":{"point_light":{"color":[1,1,1],"intensity":5,"range":4}}}]},
+                {"name":"Post","components":{"mesh":{"shape":"torus","color":[1,1,1],"roughness":0.5,"metallic":0,"emission":0}}}]},
+               {"op":"set_environment","environment":{"sky":true,"fog":0.02}}]"#,
+        ))
+        .unwrap();
+        assert_eq!(e.scene().entities.len(), 3);
+        assert_eq!(e.scene().entities[1].parent, Some(e.scene().entities[0].id));
+        assert_eq!(e.scene().entities[2].parent, None);
+        assert_eq!(e.selected(), Some(e.scene().entities[0].id));
+        assert_eq!(e.scene().environment.unwrap().ambient, 2.0);
+        let saved = serde_json::to_string(e.project()).unwrap();
+        assert_eq!(&Project::parse(&saved).unwrap(), e.project());
+        let before = e.current.clone();
+        let revision = e.revision();
+        let error = e
+            .apply_batch(commands(
+                r#"[{"op":"name_project","name":"Changed"},{"op":"remove","id":999}]"#,
+            ))
+            .unwrap_err();
+        assert!(error.starts_with("Command 2:"), "{error}");
+        assert_eq!((e.current.clone(), e.revision()), (before, revision));
+        e.undo();
+        assert_eq!(e.project(), &Project::blank());
+    }
+
+    #[test]
+    fn particles_stay_within_budget_and_vary_between_generations() {
+        let particles = Particles::default();
+        let now: Vec<_> = particles.at(3.0).collect();
+        assert_eq!(now.len(), 56);
+        assert!(now
+            .iter()
+            .all(|p| p.offset.is_finite() && (0.0..=particles.size).contains(&p.size)));
+        assert_eq!(now, particles.at(3.0).collect::<Vec<_>>());
+        assert_ne!(
+            now,
+            particles.at(3.0 + particles.lifetime).collect::<Vec<_>>()
+        );
+        let mut components = Components {
+            particles: Some(Particles {
+                rate: 400.0,
+                lifetime: 20.0,
+                ..particles
+            }),
+            ..Components::default()
+        };
+        assert!(validate_components(&components).is_err());
+        components.particles = Some(particles);
+        assert!(validate_components(&components).is_ok());
+    }
+
+    #[test]
+    fn gameplay_components_fill_in_omitted_fields() {
+        let components: Components = serde_json::from_str(
+            r#"{"body":{"kind":"none"},"player":{"view":"first"},"trigger":{"action":"goal","scene":4}}"#,
+        )
+        .unwrap();
+        assert_eq!(components.body.unwrap().mass, 1.0);
+        assert_eq!(components.player.unwrap().speed, 5.0);
+        assert_eq!(components.trigger.unwrap().scene, Some(4));
+    }
+
+    #[test]
+    fn motion_starts_at_the_authored_pose_and_loops() {
+        let motion = Motion {
+            offset: [0.0, 2.0, 0.0],
+            period: 4.0,
+            phase: 0.3,
+        };
+        assert_eq!(motion.displacement(0.0), Vec3::ZERO);
+        assert!(motion.displacement(8.0).length() < 1e-4);
+        let plain = Motion {
+            phase: 0.0,
+            ..motion
+        };
+        assert!((plain.displacement(1.0).y - 2.0).abs() < 1e-5);
     }
 
     #[test]

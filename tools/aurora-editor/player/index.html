@@ -4,6 +4,37 @@
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width,initial-scale=1">
 <title>Aurora Scene Player</title>
+<script>
+// Browsers stop animation frames in hidden or covered windows. In the editor,
+// fall back to a timer there so agents can keep working. This runs before the
+// engine loads, which is when it starts requesting frames.
+if (location.search === "?editor=1") {
+  const request = window.requestAnimationFrame.bind(window), cancel = window.cancelAnimationFrame.bind(window);
+  const pending = new Map(), waiting = new WeakMap();
+  let next = 1, paused = false;
+  const take = (id) => {
+    const entry = pending.get(id);
+    if (!entry) return null;
+    pending.delete(id);
+    cancel(entry.frame);
+    clearTimeout(entry.timer);
+    return entry.callback;
+  };
+  window.requestAnimationFrame = (callback) => {
+    const id = next++;
+    const run = (fallback) => { const ready = take(id); if (ready) { paused = fallback; waiting.delete(ready); ready(performance.now()); } };
+    // The engine cancels and repeats its request while waiting. Count from the
+    // first one, or the fallback would keep moving out of reach.
+    if (!waiting.has(callback)) waiting.set(callback, performance.now());
+    const elapsed = performance.now() - waiting.get(callback);
+    // Once paused, keep a usable pace until real frames return.
+    pending.set(id, { callback, frame: request(() => run(false)),
+      timer: setTimeout(() => run(true), Math.max(0, (paused ? 33 : 250) - elapsed)) });
+    return id;
+  };
+  window.cancelAnimationFrame = (id) => { take(id); };
+}
+</script>
 <link data-trunk rel="rust" data-bin="aurora-scene" data-wasm-opt="z">
 <link data-trunk rel="copy-file" href="boot.js">
 <style>

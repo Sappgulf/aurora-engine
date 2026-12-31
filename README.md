@@ -165,6 +165,70 @@ The Inspector offers numeric transforms and editable Mesh, Directional light,
 Camera, and Spin components. Every object has a transform. The player uses the
 first authored camera and directional light in the active scene when present.
 
+### Mac app
+
+```bash
+npm run editor:build
+npm run editor:install
+```
+
+This builds a self-contained `Aurora Editor.app` for macOS 26 or later and
+installs it in `/Applications`. It bundles its own Node runtime, so it runs
+without this checkout. Its autosaved workspace is separate from the browser's;
+use **Save project** to move work between them. The app is signed for local
+use, not notarized for distribution.
+
+### Make it playable
+
+Every mesh is solid in Play without any setup. Add these from the hierarchy's
+**+** menu, or as components on any object:
+
+- **Player**: a walking, jumping character with a third- or first-person camera.
+  WASD or arrow keys move, Space jumps, dragging or Q/E looks around, R restarts,
+  and Esc stops. Gamepads work too.
+- **Physics body**: *Dynamic* objects fall and get pushed together with their
+  children. *None* makes decoration that everything passes through. Objects with
+  Spin or Motion become moving platforms that carry whatever stands on them.
+- **Trigger**: collect for points, launch upward, return to the start, or reach a
+  goal, which can continue in another scene. It uses the object's mesh, or a unit
+  box when there is none.
+- **Particles**: glowing emitters for fire, sparks, and beacons.
+
+Choose **Open playable sample** in the project menu to try a small platformer.
+Physics uses [Rapier](https://rapier.rs) at a fixed 60 steps per second. Play
+never changes the project, and the same rules run in native and web exports.
+There are no touch controls, scripts, or joints yet.
+
+### Connect agents
+
+The editor includes an MCP server, so Claude Code and other MCP clients can
+work in the project you have open: build and edit objects, set up scenes,
+prefabs, lighting and cameras, import models, take screenshots, play-test, save,
+and export. You see each edit live and can undo it.
+
+Choose **Agents** in the editor toolbar and copy the command for your client.
+From this checkout, the included `.mcp.json` offers the server automatically,
+or add it yourself:
+
+```bash
+claude mcp add --scope user aurora-editor -- node "$PWD/tools/aurora-editor/mcp.mjs"
+```
+
+Requests stay on this computer and need a token that the running editor stores
+in `~/.aurora-editor`, readable only by your user account. Agents can read and
+write the project and model files whose paths they are given. The separate
+[engine MCP server](tools/aurora-mcp/README.md) covers engine source, tests,
+and the platformer.
+
+### Scenes, lights, and motion
+
+Click a scene's name to edit its environment: sky, background, ambient light,
+exposure, bloom, and fog, with Studio, Daylight, Sunset, and Night looks.
+**Point light** adds a local light; the nearest 16 are drawn, without shadows.
+**Motion** moves an object back and forth during Play. **Camera from view**, in
+the Add object menu, creates a scene camera that matches what you see. Press
+**?** for keyboard shortcuts.
+
 **Import glTF** accepts static triangle GLB or glTF. For glTF with sidecars,
 select the model and its local buffers and PNG/JPEG images together. Imported
 geometry, node transforms, base-color maps, and material factors travel in the
@@ -364,6 +428,12 @@ textures on UV0 and a built-in studio light probe.
 | CORE boss arena: 3-stomp fight, bot-verified | ✅ |
 | Agent level-authoring loop (level-check --solve + MCP `aurora_level_author`) | ✅ |
 | MCP evidence gallery (12 tools total) | ✅ |
+| Live editor MCP: agents build, capture, play, save, and export the open project | ✅ |
+| 3D point lights (16, unshadowed), exponential fog, per-scene environment | ✅ `3d` feature |
+| Editor gameplay: rigid bodies, character controller, triggers, particles, in-game HUD | ✅ |
+| Agent playtests: `playtest` holds inputs in the live level and reports the outcome | ✅ |
+| Raster shadows follow the view in large scenes | ✅ `3d` feature |
+| Self-contained Aurora Editor app for macOS | ✅ |
 
 ## Library sketch
 

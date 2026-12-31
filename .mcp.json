@@ -1,0 +1,8 @@
+{
+  "mcpServers": {
+    "aurora-editor": {
+      "command": "node",
+      "args": ["tools/aurora-editor/mcp.mjs"]
+    }
+  }
+}

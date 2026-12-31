@@ -34,6 +34,16 @@ export async function saveDraft(json) {
   });
 }
 
+export async function keepUnreadableDraft(json) {
+  const db = await openDatabase();
+  return new Promise((resolve, reject) => {
+    const transaction = db.transaction("draft", "readwrite");
+    transaction.oncomplete = () => resolve();
+    transaction.onabort = () => reject(transaction.error);
+    transaction.objectStore("draft").put(json, "unreadable");
+  });
+}
+
 function dataUrl(blob) {
   return new Promise((resolve, reject) => {
     const reader = new FileReader();

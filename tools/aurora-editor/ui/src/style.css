@@ -40,7 +40,7 @@ ul {padding:0;list-style:none}
   box-shadow:0 9px 25px #0007;background:#2b2c31;border:1px solid #4a4b52;border-radius:6px}
 .menu button {width:100%;justify-content:flex-start}
 .align-end {right:0;left:auto}
-.object-menu {right:9px;left:auto;top:37px}
+.object-menu {right:9px;left:auto;top:37px;max-height:min(62vh,560px);overflow-y:auto}
 .compact-tabs {display:none}
 .workspace {min-height:0;display:grid;grid-template-columns:clamp(207px,15vw,248px) minmax(0,1fr) clamp(254px,19vw,302px)}
 .outliner,.inspector {min-width:0;min-height:0;overflow:auto;background:var(--panel);scrollbar-width:thin}
@@ -233,3 +233,22 @@ ul {padding:0;list-style:none}
   .stage {grid-template-rows:auto minmax(0,1fr) clamp(140px,16vh,174px)}
   [data-panel=library]:not(.wide-view) .prefabs {grid-template-rows:auto minmax(0,1fr)}
 }
+.view-actions button[aria-pressed=true] {color:#dce9f9}
+.view-actions button[aria-pressed=false] {opacity:.55}
+.field input[type=checkbox] {width:auto;min-height:0;justify-self:start;accent-color:var(--accent)}
+.agent-dot {width:7px;height:7px;border-radius:50%;background:#6b6d75;flex:none}
+.agent-connected,.agent-active {background:#8fc3a5}
+.agent-working {background:#e2c27a}
+.dialog {width:min(560px,calc(100vw - 32px));max-height:calc(100dvh - 48px);overflow:auto;padding:0;color:inherit;background:#26272b;border:1px solid #4a4b52;border-radius:8px;box-shadow:0 18px 60px #000a}
+.dialog::backdrop {background:#0c0d0f99}
+.dialog header {display:flex;align-items:center;justify-content:space-between;padding:12px 16px;border-bottom:1px solid var(--line)}
+.dialog h2 {font-size:15px;font-weight:650}
+.dialog-body {display:grid;gap:12px;padding:14px 16px 18px;line-height:1.5;color:var(--quiet)}
+.dialog-body h3 {margin:4px 0 0;font-size:12px;font-weight:650;color:#e0e1e5}
+.dialog pre {margin:0;padding:9px 11px;overflow:auto;background:var(--field);border:1px solid var(--line);border-radius:4px;color:#dfe3e9;font:11px/1.55 ui-monospace,SFMono-Regular,Consolas,monospace;white-space:pre-wrap;overflow-wrap:anywhere;user-select:text}
+.copy-row {display:flex;align-items:center;justify-content:space-between;gap:8px}
+.copy-row button {border-color:#43444a;min-height:26px;font-size:11px}
+.shortcuts {display:grid;grid-template-columns:auto 1fr;gap:7px 18px;margin:0}
+.shortcuts dt {color:#e0e1e5;font-weight:600}.shortcuts dd {margin:0}
+@media (max-width:930px) {.view-preset {display:none}}
+@media (max-width:760px) {.actions .agents-button,.view-actions .overlay-toggle {display:none}}

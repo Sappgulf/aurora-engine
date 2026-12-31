@@ -4,7 +4,7 @@ use glam::Vec2;
 use std::fmt;
 use std::sync::Arc;
 #[cfg(not(target_arch = "wasm32"))]
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use winit::application::ApplicationHandler;
 use winit::event::WindowEvent;
@@ -12,7 +12,7 @@ use winit::event_loop::{ActiveEventLoop, ControlFlow, EventLoop, EventLoopProxy}
 use winit::window::{Window, WindowId};
 
 #[cfg(target_arch = "wasm32")]
-use web_time::Duration;
+use web_time::{Duration, Instant};
 
 use crate::assets::AssetManifest;
 use crate::audio::Audio;
@@ -227,6 +227,7 @@ fn run_result<G: Game>(game: G) -> Result<(), EngineStartError> {
         asset_load_queue,
         audio,
         lifecycle: LifecycleState::default(),
+        last_frame: None,
         quality_controller: QualityController::new(16.67),
         profile,
         profile_store,
@@ -302,6 +303,7 @@ struct EngineApp<G: Game> {
     asset_load_queue: AssetLoadQueue,
     audio: Audio,
     lifecycle: LifecycleState,
+    last_frame: Option<Instant>,
     quality_controller: QualityController,
     profile: EngineProfile,
     profile_store: SaveStore<EngineProfile>,
@@ -478,6 +480,9 @@ impl PadBackend {
         }
     }
 }
+
+/// Redraw cadence for surfaces that do not animate.
+const IDLE_FRAME_INTERVAL: Duration = Duration::from_millis(250);
 
 fn record_lifecycle_transition(diagnostics: &mut Diagnostics, lifecycle: &LifecycleState) {
     diagnostics.record_lifecycle_transition();
@@ -946,6 +951,7 @@ impl<G: Game> ApplicationHandler<UserEvent> for EngineApp<G> {
                 }
             }
             WindowEvent::RedrawRequested => {
+                self.last_frame = Some(Instant::now());
                 if self.lifecycle.suspended() {
                     self.input.begin_frame();
                     return;
@@ -1204,16 +1210,20 @@ impl<G: Game> ApplicationHandler<UserEvent> for EngineApp<G> {
             .as_ref()
             .map(Game::continuous_redraw)
             .unwrap_or(true);
-        if continuous {
+        // The browser paces frames itself, and polling stalls in hidden pages.
+        if continuous && !cfg!(target_arch = "wasm32") {
             event_loop.set_control_flow(ControlFlow::Poll);
         } else {
-            // Keep static surfaces responsive to hardware/agent input while
-            // avoiding a 60 Hz render loop. An input event requests an
-            // immediate frame; this cadence is only the safety-net poll.
-            event_loop.set_control_flow(ControlFlow::wait_duration(Duration::from_millis(250)));
+            event_loop.set_control_flow(ControlFlow::wait_duration(IDLE_FRAME_INTERVAL));
         }
 
-        if self.renderer.is_some() && !self.lifecycle.suspended() {
+        // Every drawn frame ends here too, so an unconditional request would
+        // redraw a static surface at full speed forever. Input and agent
+        // commands request their own frames; this is only a safety net.
+        let due = self
+            .last_frame
+            .is_none_or(|last| last.elapsed() + Duration::from_millis(10) >= IDLE_FRAME_INTERVAL);
+        if (continuous || due) && self.renderer.is_some() && !self.lifecycle.suspended() {
             self.request_redraw();
         }
     }

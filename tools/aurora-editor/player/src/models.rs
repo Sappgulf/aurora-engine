@@ -144,6 +144,12 @@ impl Models {
         self.0.get(&id)
     }
 
+    pub fn triangles(&self, id: Id) -> Option<&[[Vec3; 3]]> {
+        self.0
+            .get(&id)
+            .map(|model| model.picker.triangles.as_slice())
+    }
+
     pub fn sync(
         &mut self,
         project: &Project,
@@ -178,10 +184,10 @@ impl Models {
                 bounds: (Vec3::splat(f32::INFINITY), Vec3::splat(f32::NEG_INFINITY)),
                 picker: Picker::default(),
             };
+            for part in &parts {
+                model.picker.append(&part.part.mesh);
+            }
             if authoring {
-                for part in &parts {
-                    model.picker.append(&part.part.mesh);
-                }
                 model.picker.build()?;
             }
             let mut textures = std::collections::HashMap::new();

@@ -203,6 +203,10 @@ pub struct Input {
     /// Vertical scroll this frame (lines-ish; positive = up).
     pub scroll: f32,
     modifiers: ModifiersState,
+    /// Modifiers held at the moment any key went down this frame.
+    press_modifiers: ModifiersState,
+    /// Keys pressed while Command was held; macOS may never release them.
+    command_keys: HashSet<KeyCode>,
     /// Native pointer events arrive in physical pixels. The renderer keeps
     /// its camera/HUD viewport in logical pixels so Retina and browser input
     /// hit the same world-space locations.
@@ -235,6 +239,8 @@ impl Default for Input {
             mouse_delta: Vec2::ZERO,
             scroll: 0.0,
             modifiers: ModifiersState::empty(),
+            press_modifiers: ModifiersState::empty(),
+            command_keys: HashSet::new(),
             scale_factor: 1.0,
             prev_mouse: Vec2::ZERO,
             mouse_initialized: false,
@@ -291,6 +297,7 @@ impl Input {
         self.fixed_step = None;
         self.keys_pressed.clear();
         self.keys_released.clear();
+        self.press_modifiers = ModifiersState::empty();
         self.mouse_buttons_pressed.clear();
         self.mouse_buttons_released.clear();
         for pad in &mut self.pads {
@@ -298,6 +305,46 @@ impl Input {
         }
         self.mouse_delta = Vec2::ZERO;
         self.scroll = 0.0;
+    }
+
+    fn apply_key(&mut self, code: KeyCode, state: ElementState, repeat: bool) {
+        match state {
+            ElementState::Pressed => {
+                // A key already down is pressed again only if its release was
+                // swallowed, which macOS does while Command is held.
+                let command = self.modifiers.super_key();
+                if !self.keys_down.contains(&code) || (command && !repeat) {
+                    self.keys_pressed.insert(code);
+                    self.press_modifiers |= self.modifiers;
+                }
+                self.keys_down.insert(code);
+                if command {
+                    self.command_keys.insert(code);
+                }
+            }
+            ElementState::Released => {
+                self.keys_down.remove(&code);
+                self.command_keys.remove(&code);
+                self.keys_released.insert(code);
+            }
+        }
+    }
+
+    fn apply_modifiers(&mut self, modifiers: ModifiersState) {
+        if self.modifiers.super_key() && !modifiers.super_key() {
+            for code in std::mem::take(&mut self.command_keys) {
+                if self.keys_down.remove(&code) {
+                    self.keys_released.insert(code);
+                }
+            }
+        }
+        self.modifiers = modifiers;
+    }
+
+    /// Live modifiers plus those held when a key was pressed this frame, so a
+    /// chord tapped and released between two frames still reads as a chord.
+    fn frame_modifiers(&self) -> ModifiersState {
+        self.modifiers | self.press_modifiers
     }
 
     /// Marks the fixed-step phase for one rendered frame.
@@ -325,18 +372,7 @@ impl Input {
                 let PhysicalKey::Code(code) = event.physical_key else {
                     return;
                 };
-                match event.state {
-                    ElementState::Pressed => {
-                        if !self.keys_down.contains(&code) {
-                            self.keys_pressed.insert(code);
-                        }
-                        self.keys_down.insert(code);
-                    }
-                    ElementState::Released => {
-                        self.keys_down.remove(&code);
-                        self.keys_released.insert(code);
-                    }
-                }
+                self.apply_key(code, event.state, event.repeat);
             }
             WindowEvent::MouseInput { state, button, .. } => match state {
                 ElementState::Pressed => {
@@ -371,12 +407,13 @@ impl Input {
                 };
             }
             WindowEvent::ModifiersChanged(modifiers) => {
-                self.modifiers = modifiers.state();
+                self.apply_modifiers(modifiers.state());
             }
             // Release events are lost while unfocused; drop held state so keys
             // and buttons don't stay stuck after alt-tabbing away.
             WindowEvent::Focused(false) => {
                 self.begin_frame();
+                self.command_keys.clear();
                 self.keys_down.clear();
                 self.mouse_buttons_down.clear();
                 self.modifiers = ModifiersState::empty();
@@ -447,12 +484,13 @@ impl Input {
     }
 
     pub fn shift_down(&self) -> bool {
-        self.modifiers.shift_key()
+        self.frame_modifiers().shift_key()
     }
 
     /// Treat Command as Control on macOS so RTS control groups remain ergonomic.
     pub fn control_down(&self) -> bool {
-        self.modifiers.control_key() || self.modifiers.super_key()
+        let modifiers = self.frame_modifiers();
+        modifiers.control_key() || modifiers.super_key()
     }
 
     pub fn action_down(&self, map: &InputMap, action: &ActionId) -> bool {
@@ -480,7 +518,7 @@ impl Input {
     fn binding_pressed(&self, binding: ActionBinding) -> bool {
         match binding {
             ActionBinding::Key(binding) => {
-                self.key_pressed(binding.key) && self.modifiers.contains(binding.modifiers)
+                self.key_pressed(binding.key) && self.frame_modifiers().contains(binding.modifiers)
             }
             ActionBinding::Pad { slot, button } => self
                 .resolve_pad_slot(slot)
@@ -882,6 +920,34 @@ mod tests {
     use super::*;
     use winit::dpi::PhysicalPosition;
     use winit::event::DeviceId;
+
+    #[test]
+    fn chord_tapped_between_frames_keeps_its_modifiers_for_that_frame_only() {
+        let mut input = Input::default();
+        input.apply_modifiers(ModifiersState::CONTROL | ModifiersState::SHIFT);
+        input.apply_key(KeyCode::KeyZ, ElementState::Pressed, false);
+        input.apply_key(KeyCode::KeyZ, ElementState::Released, false);
+        input.apply_modifiers(ModifiersState::empty());
+        assert!(input.key_pressed(KeyCode::KeyZ) && input.control_down() && input.shift_down());
+        input.begin_frame();
+        assert!(!input.control_down() && !input.shift_down());
+    }
+
+    #[test]
+    fn command_shortcuts_repeat_and_release_without_key_up_events() {
+        let mut input = Input::default();
+        input.apply_modifiers(ModifiersState::SUPER);
+        input.apply_key(KeyCode::KeyZ, ElementState::Pressed, false);
+        input.begin_frame();
+        // Holding the key autorepeats without counting as another press.
+        input.apply_key(KeyCode::KeyZ, ElementState::Pressed, true);
+        assert!(!input.key_pressed(KeyCode::KeyZ));
+        input.apply_key(KeyCode::KeyZ, ElementState::Pressed, false);
+        assert!(input.key_pressed(KeyCode::KeyZ));
+        input.begin_frame();
+        input.apply_modifiers(ModifiersState::empty());
+        assert!(!input.key_down(KeyCode::KeyZ) && input.key_released(KeyCode::KeyZ));
+    }
 
     #[test]
     fn maps_keep_physical_bindings_out_of_game_logic() {

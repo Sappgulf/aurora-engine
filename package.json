@@ -7,6 +7,8 @@
     "preview:build": "./scripts/build-engine-preview.sh",
     "test:engine-preview": "playwright test --config scripts/engine-preview.config.mjs",
     "editor:build": "./scripts/build-editor.sh",
+    "editor:install": "./scripts/package-macos-editor.sh --install",
+    "editor:mcp": "node tools/aurora-editor/mcp.mjs",
     "editor": "node tools/aurora-editor/server.mjs",
     "test:editor": "playwright test --config scripts/editor.config.mjs"
   },
