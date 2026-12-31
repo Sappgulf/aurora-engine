@@ -25,6 +25,9 @@ pub enum Command {
     SetRayTracedShadows {
         enabled: bool,
     },
+    SetSpatialAntialiasing {
+        enabled: bool,
+    },
     RemoveModel {
         asset: Id,
     },
@@ -56,6 +59,11 @@ pub enum Command {
         components: Components,
     },
     Remove {
+        id: Id,
+    },
+    /// Duplicate an authored subtree in place, with independent node IDs but
+    /// shared model and linked-prefab references.
+    Duplicate {
         id: Id,
     },
     SavePrefab {
@@ -335,6 +343,9 @@ impl Snapshot {
             Command::SetStartup => self.project.startup = self.scene,
             Command::SetRenderScale { scale } => self.project.render_scale = scale,
             Command::SetRayTracedShadows { enabled } => self.project.ray_traced_shadows = enabled,
+            Command::SetSpatialAntialiasing { enabled } => {
+                self.project.spatial_antialiasing = enabled
+            }
             Command::RemoveModel { asset } => {
                 if self
                     .project
@@ -416,6 +427,54 @@ impl Snapshot {
                 if self.selected.is_some_and(|id| ids.contains(&id)) {
                     self.selected = None;
                 }
+            }
+            Command::Duplicate { id } => {
+                let source = self.entity_mut(id)?.clone();
+                if self.project.prefab(self.scene).is_some() && source.parent.is_none() {
+                    return Err(
+                        "A prefab has one root. Duplicate one of its children instead.".into(),
+                    );
+                }
+                let scene = self.scene_mut();
+                let ids = scene.subtree_ids(id);
+                if scene.entities.len() + ids.len() > MAX_ENTITIES {
+                    return Err("Duplicating this subtree exceeds 512 authored objects".into());
+                }
+                let sources: Vec<_> = scene
+                    .entities
+                    .iter()
+                    .filter(|entity| ids.contains(&entity.id))
+                    .cloned()
+                    .collect();
+                let base: String = source.name.chars().take(74).collect();
+                let mut name = format!("{base} Copy");
+                let mut number = 2;
+                while scene
+                    .entities
+                    .iter()
+                    .any(|item| item.parent == source.parent && item.name == name)
+                {
+                    let suffix = format!(" Copy {number}");
+                    name = format!(
+                        "{}{}",
+                        source
+                            .name
+                            .chars()
+                            .take(80 - suffix.chars().count())
+                            .collect::<String>(),
+                        suffix
+                    );
+                    number += 1;
+                }
+                let root_index = sources
+                    .iter()
+                    .position(|item| item.id == id)
+                    .expect("subtree includes root");
+                let mut copies = self.copy_tree(&sources, source.parent)?;
+                let copy = &mut copies[root_index];
+                copy.name = name;
+                self.selected = Some(copy.id);
+                self.scene_mut().entities.extend(copies);
             }
             Command::SavePrefab { id, name } => {
                 self.entity_mut(id)?;
@@ -515,6 +574,110 @@ mod tests {
         assert_eq!(editor.scene().entities.len(), 1);
         editor.redo();
         assert_eq!(editor.scene().entity(child).unwrap().parent, Some(parent));
+    }
+
+    #[test]
+    fn duplicate_clones_the_subtree_and_remaps_only_internal_parents() {
+        let mut e = Editor::new(Project::blank()).unwrap();
+        let outer = add(&mut e, None);
+        let root = add(&mut e, Some(outer));
+        let child = add(&mut e, Some(root));
+        e.apply(Command::SavePrefab {
+            id: child,
+            name: "Part".into(),
+        })
+        .unwrap();
+        let prefab = e.project().prefabs[0].id;
+        e.apply(Command::SpawnPrefab {
+            prefab,
+            parent: Some(child),
+            offset: [1., 2., 3.],
+        })
+        .unwrap();
+        let linked = e.selected().unwrap();
+        e.select(Some(root)).unwrap();
+        let before = e.current.clone();
+        e.apply(Command::Duplicate { id: root }).unwrap();
+        let copy = e.selected().unwrap();
+        let copy_data = e.scene().entity(copy).unwrap();
+        assert_eq!(copy_data.parent, Some(outer));
+        assert_eq!(copy_data.name, "Object Copy");
+        assert_eq!(
+            copy_data.transform,
+            e.scene().entity(root).unwrap().transform
+        );
+        let clone_child = e
+            .scene()
+            .entities
+            .iter()
+            .find(|x| x.parent == Some(copy))
+            .unwrap();
+        let clone_linked = e
+            .scene()
+            .entities
+            .iter()
+            .find(|x| x.parent == Some(clone_child.id))
+            .unwrap();
+        assert_ne!(clone_child.id, child);
+        assert_ne!(clone_linked.id, linked);
+        assert_eq!(clone_linked.prefab, Some(prefab));
+        assert_eq!(clone_linked.transform.position, [1., 2., 3.]);
+        assert_eq!(e.project().prefabs, before.project.prefabs);
+        assert_eq!(e.scene().entities.len(), 7);
+        let after = e.current.clone();
+        e.undo();
+        assert_eq!(e.current, before);
+        e.redo();
+        assert_eq!(e.current, after);
+        e.apply(Command::Duplicate { id: root }).unwrap();
+        assert_eq!(
+            e.scene().entity(e.selected().unwrap()).unwrap().name,
+            "Object Copy 2"
+        );
+        e.edit_prefab(prefab).unwrap();
+        let template = e.selected().unwrap();
+        let before = e.current.clone();
+        let revision = e.revision();
+        assert!(e.apply(Command::Duplicate { id: template }).is_err());
+        assert_eq!(e.current, before);
+        assert_eq!(e.revision(), revision);
+    }
+
+    #[test]
+    fn duplicate_over_capacity_does_not_consume_ids_or_history() {
+        let mut project = Project::blank();
+        let root = project.allocate().unwrap();
+        project.scenes[0]
+            .entities
+            .push(Entity::new(root, "Group".into()));
+        for _ in 0..256 {
+            let mut child = Entity::new(project.allocate().unwrap(), "Child".into());
+            child.parent = Some(root);
+            project.scenes[0].entities.push(child);
+        }
+        let mut e = Editor::new(project).unwrap();
+        assert!(e.apply(Command::Duplicate { id: root }).is_err());
+        assert_eq!(e.project().next_id, 259);
+        assert_eq!(e.scene().entities.len(), 257);
+        assert!(!e.can_undo());
+    }
+
+    #[test]
+    fn spatial_aa_is_optional_for_old_projects_and_reversible() {
+        let mut source = serde_json::to_value(Project::blank()).unwrap();
+        source
+            .as_object_mut()
+            .unwrap()
+            .remove("spatial_antialiasing");
+        let project = Project::parse(&source.to_string()).unwrap();
+        assert!(!project.spatial_antialiasing);
+        let mut e = Editor::new(project).unwrap();
+        e.apply(Command::SetSpatialAntialiasing { enabled: true })
+            .unwrap();
+        let packed = Project::parse(&serde_json::to_string(e.project()).unwrap()).unwrap();
+        assert!(packed.spatial_antialiasing);
+        e.undo();
+        assert!(!e.project().spatial_antialiasing);
     }
 
     #[test]

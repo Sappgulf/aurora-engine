@@ -1,4 +1,6 @@
 //! Parses portable model assets and keeps one GPU upload per project asset.
+use aurora_engine::physics3d::{cast_triangle, Aabb3, BoxCollider3D, CollisionIndex3D};
+use aurora_engine::physics_query::QueryFilter;
 use aurora_engine::{
     GltfScene, Material3D, Mesh3DHandle, Renderer, Texture, TextureHandle, TexturedGltfPart,
 };
@@ -62,11 +64,76 @@ pub struct Draw {
     pub texture: Option<TextureHandle>,
 }
 
+// Built once per shared authored asset, not per placed instance or frame.
+// Small bounded triangle groups avoid allocating a BVH leaf for every face.
+const PICK_GROUP: usize = 8;
+#[derive(Default)]
+pub struct Picker {
+    triangles: Vec<[Vec3; 3]>,
+    index: CollisionIndex3D,
+}
+
+impl Picker {
+    fn append(&mut self, mesh: &aurora_engine::Mesh3D) {
+        self.triangles
+            .extend(mesh.indices.chunks_exact(3).map(|triangle| {
+                [
+                    mesh.vertices[triangle[0] as usize].position,
+                    mesh.vertices[triangle[1] as usize].position,
+                    mesh.vertices[triangle[2] as usize].position,
+                ]
+            }));
+    }
+    fn build(&mut self) -> Result<(), String> {
+        let mut boxes = Vec::with_capacity(self.triangles.len().div_ceil(PICK_GROUP));
+        for (id, group) in self.triangles.chunks(PICK_GROUP).enumerate() {
+            let mut min = Vec3::splat(f32::INFINITY);
+            let mut max = Vec3::splat(f32::NEG_INFINITY);
+            for &vertex in group.iter().flatten() {
+                min = min.min(vertex);
+                max = max.max(vertex);
+            }
+            boxes.push(BoxCollider3D {
+                id: id as u64,
+                bounds: Aabb3::new(min, max),
+                layers: 1,
+                sensor: false,
+            });
+        }
+        self.index = CollisionIndex3D::build(boxes).map_err(|e| e.to_string())?;
+        Ok(())
+    }
+    pub fn hit(&self, origin: Vec3, displacement: Vec3) -> Option<f64> {
+        let mut closest = None;
+        for candidate in self
+            .index
+            .segment_candidates(origin, displacement, QueryFilter::default())
+            .result
+        {
+            if closest.is_some_and(|fraction| candidate.fraction > fraction) {
+                break;
+            }
+            let offset = candidate.id as usize * PICK_GROUP;
+            for &triangle in
+                &self.triangles[offset..(offset + PICK_GROUP).min(self.triangles.len())]
+            {
+                if let Some(hit) = cast_triangle(origin, displacement, triangle) {
+                    if closest.is_none_or(|fraction| hit.fraction < fraction) {
+                        closest = Some(hit.fraction);
+                    }
+                }
+            }
+        }
+        closest
+    }
+}
+
 pub struct Model {
     source: Arc<str>,
     pub draws: Vec<Draw>,
     textures: Vec<TextureHandle>,
     pub bounds: (Vec3, Vec3),
+    pub picker: Picker,
 }
 
 #[derive(Default)]
@@ -77,7 +144,12 @@ impl Models {
         self.0.get(&id)
     }
 
-    pub fn sync(&mut self, project: &Project, renderer: &mut Renderer) -> Result<(), String> {
+    pub fn sync(
+        &mut self,
+        project: &Project,
+        renderer: &mut Renderer,
+        authoring: bool,
+    ) -> Result<(), String> {
         self.0.retain(|id, model| {
             let retained = project
                 .assets
@@ -104,7 +176,14 @@ impl Models {
                 draws: Vec::new(),
                 textures: Vec::new(),
                 bounds: (Vec3::splat(f32::INFINITY), Vec3::splat(f32::NEG_INFINITY)),
+                picker: Picker::default(),
             };
+            if authoring {
+                for part in &parts {
+                    model.picker.append(&part.part.mesh);
+                }
+                model.picker.build()?;
+            }
             let mut textures = std::collections::HashMap::new();
             // Decode every unique image before publishing handles for this asset.
             for part in &parts {
@@ -113,15 +192,16 @@ impl Models {
                 };
                 let key = Arc::as_ptr(image);
                 if let std::collections::hash_map::Entry::Vacant(entry) = textures.entry(key) {
-                    let texture = match Texture::from_bytes(&renderer.gpu(), image, &asset.name) {
-                        Ok(texture) => texture,
-                        Err(error) => {
-                            for handle in model.textures {
-                                renderer.release_texture(handle);
+                    let texture =
+                        match Texture::from_bytes_mipmapped(&renderer.gpu(), image, &asset.name) {
+                            Ok(texture) => texture,
+                            Err(error) => {
+                                for handle in model.textures {
+                                    renderer.release_texture(handle);
+                                }
+                                return Err(format!("{}: {error}", asset.name));
                             }
-                            return Err(format!("{}: {error}", asset.name));
-                        }
-                    };
+                        };
                     let handle = renderer.add_texture(texture);
                     model.textures.push(handle);
                     entry.insert(handle);
@@ -146,5 +226,29 @@ impl Models {
             self.0.insert(asset.id, model);
         }
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn imported_picker_rejects_empty_bounds_and_selects_nearest_actual_face() {
+        let mut picker = Picker {
+            triangles: vec![
+                [Vec3::ZERO, Vec3::X, Vec3::Y],
+                [Vec3::Z * 2., Vec3::X + Vec3::Z * 2., Vec3::Y + Vec3::Z * 2.],
+            ],
+            ..Picker::default()
+        };
+        picker.build().unwrap();
+        assert_eq!(
+            picker.hit(Vec3::new(0.9, 0.9, 3.0), Vec3::NEG_Z * 4.0),
+            None
+        );
+        assert_eq!(
+            picker.hit(Vec3::new(0.2, 0.2, 3.0), Vec3::NEG_Z * 4.0),
+            Some(0.25)
+        );
     }
 }

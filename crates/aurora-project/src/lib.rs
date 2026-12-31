@@ -33,6 +33,10 @@ pub struct Project {
     pub assets: Vec<ModelAsset>,
     #[serde(default)]
     pub ray_traced_shadows: bool,
+    /// Optional spatial edge smoothing. Existing version-2 files retain their
+    /// original rendering when the field is absent.
+    #[serde(default)]
+    pub spatial_antialiasing: bool,
     #[serde(default = "full_resolution")]
     pub render_scale: f32,
 }
@@ -377,6 +381,7 @@ impl Project {
             prefabs: Vec::new(),
             assets: Vec::new(),
             ray_traced_shadows: false,
+            spatial_antialiasing: false,
             render_scale: 1.0,
         }
     }
@@ -432,7 +437,7 @@ impl Scene {
         world
     }
 
-    fn subtree_ids(&self, root: Id) -> BTreeSet<Id> {
+    pub fn subtree_ids(&self, root: Id) -> BTreeSet<Id> {
         let mut ids = BTreeSet::from([root]);
         loop {
             let before = ids.len();

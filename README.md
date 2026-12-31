@@ -196,12 +196,20 @@ sets the internal scene size independently of the window or canvas.
 100% can render native 3840×2160 on supported adapters, and 50% shades
 one quarter as many pixels. Both settings travel with the project. Conservative
 frustum culling skips camera-hidden mesh draws without dropping valid shadow
-casters, and diagnostics report culled meshes.
+casters, and diagnostics report culled meshes. Unchanged raster shadow maps
+are reused; unchanged transforms/materials avoid redundant GPU uniform writes.
+The optional single-frame spatial edge AA improves geometric edge stability;
+it does not provide temporal reconstruction or MSAA. Imported 3D textures use
+linear-light, alpha-aware mips with trilinear filtering and supported
+anisotropy; the existing sprite-atlas path is unchanged.
 
 For reusable static 2D queries, `physics_query::CollisionIndex2D` offers layer
 and sensor filters, sorted overlaps, nearest segment casts and swept-box casts
-with broadphase inspection counters. This is an immutable snapshot, not a full
-dynamic rigid-body simulator.
+with broadphase inspection counters. `physics3d::CollisionIndex3D` adds static
+3D box overlaps and continuous segment/swept-box queries with f64 intersection
+math; `physics3d::cast_triangle` provides precise segment/triangle barycentrics.
+These are immutable snapshots and geometry primitives, not full dynamic
+rigid-body simulators.
 
 Native application exports target the operating system and architecture that
 built the local player. macOS exports contain an ad-hoc signed `.app` for
@@ -216,7 +224,9 @@ prefabs, save/reopen, and launches both exported bundles.
 ## Engine verification and platform targets
 
 See the [new-project authoring guide](docs/ENGINE_AUTHORING.md) for a complete
-scene, asset, prefab, rendering and export workflow.
+scene, asset, prefab, rendering and export workflow. See the
+[engine comparison and verification roadmap](docs/ENGINE_COMPARATIVE_ROADMAP.md)
+for the specific practices Aurora is adapting from established engines.
 
 Use `./scripts/validate-engine.sh` to run the engine-first gate: formatting,
 all-feature native lint and tests, WebAssembly checks, a fresh editor build,

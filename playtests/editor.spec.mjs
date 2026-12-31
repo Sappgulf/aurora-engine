@@ -32,6 +32,18 @@ async function download(page, display, destination) {
   await (await pending).saveAs(destination);
 }
 
+// Chromium can inject a mouse-down while winit's pointer-move redraw is
+// still queued under CPU load. Wait for an authoritative new viewport frame
+// before pressing a handle, like a real pointer that has arrived at it.
+async function movePointer(page, x, y) {
+  const viewport = page.frameLocator("iframe").locator("canvas");
+  const readFrame = () => viewport.evaluate(() => JSON.parse(window.auroraDiagnostics()).frame);
+  const before = await readFrame();
+  await page.mouse.move(x, y, {steps:3});
+  await expect.poll(readFrame,{timeout:10000}).toBeGreaterThan(before);
+  await viewport.evaluate(() => new Promise(resolve => requestAnimationFrame(() => requestAnimationFrame(resolve))));
+}
+
 test("scene authoring, components, gizmos, prefabs, history, save and reopen", async ({ page }, testInfo) => {
   const errors = [];
   page.on("pageerror", (error) => errors.push(error.message));
@@ -55,7 +67,7 @@ test("scene authoring, components, gizmos, prefabs, history, save and reopen", a
   const box = await viewport.boundingBox();
   const state = await readState(page);
   const [x, y] = state.handles[0];
-  await page.mouse.move(box.x + x - 4, box.y + y);
+  await movePointer(page, box.x + x - 4, box.y + y);
   await page.mouse.down();
   await expect.poll(async () => (await readState(page)).dragging).toBe(true);
   await page.mouse.move(box.x + x + 53, box.y + y, { steps: 6 });
@@ -69,7 +81,7 @@ test("scene authoring, components, gizmos, prefabs, history, save and reopen", a
   await expect.poll(async () => (await readState(page)).gizmo).toBe("rotate");
   const [rx, ry] = (await readState(page)).handles[1];
   const rotation = (await readSelected(page)).transform.rotation;
-  await page.mouse.move(box.x + rx, box.y + ry);
+  await movePointer(page, box.x + rx, box.y + ry);
   await page.mouse.down();
   await expect.poll(async () => (await readState(page)).dragging).toBe(true);
   await page.mouse.move(box.x + rx + 26, box.y + ry + 20, { steps: 5 });
@@ -80,7 +92,7 @@ test("scene authoring, components, gizmos, prefabs, history, save and reopen", a
   await page.getByRole("button", { name: "Scale", exact: true }).click();
   await expect.poll(async () => (await readState(page)).gizmo).toBe("scale");
   const [sx, sy] = (await readState(page)).handles[0];
-  await page.mouse.move(box.x + sx - 4, box.y + sy);
+  await movePointer(page, box.x + sx - 4, box.y + sy);
   await page.mouse.down();
   await expect.poll(async () => (await readState(page)).dragging).toBe(true);
   await page.mouse.move(box.x + sx + 30, box.y + sy, { steps: 4 });
@@ -151,6 +163,156 @@ test("scene authoring, components, gizmos, prefabs, history, save and reopen", a
   expect(await page.evaluate(() => document.documentElement.scrollWidth)).toBe(390);
   await page.screenshot({ path: testInfo.outputPath("mobile.png") });
   expect(errors).toEqual([]);
+});
+
+test("hierarchy duplication, exact transform snapping, camera navigation and profiler capture", async ({ page }, testInfo) => {
+  const errors = [];
+  page.on("pageerror", error => errors.push(error.message));
+  await ready(page);
+  // A real group with descendants, followed by one-command copy/undo/redo.
+  const original = (await readProject(page)).scenes[0];
+  const group = original.entities.find(item => item.name === "Field equipment");
+  const children = new Set([group.id]);
+  for (let n = 0; n < original.entities.length; n++) {
+    for (const item of original.entities) if (children.has(item.parent)) children.add(item.id);
+  }
+  await page.locator(".tree").getByRole("button",{name:group.name,exact:true}).click();
+  await expect.poll(async ()=>(await readSelected(page))?.id).toBe(group.id);
+  await page.getByRole("button",{name:"Duplicate subtree",exact:true}).click();
+  await expect.poll(async ()=>(await readSelected(page))?.name).toBe(group.name + " Copy");
+  const copy = await readSelected(page);
+  const duplicated = (await readProject(page)).scenes[0];
+  expect(duplicated.entities.length).toBe(original.entities.length + children.size);
+  const descendants = duplicated.entities.filter(item => !original.entities.some(source=>source.id===item.id));
+  expect(descendants.every(item=>item.id===copy.id || descendants.some(parent=>parent.id===item.parent))).toBe(true);
+  await page.getByRole("button",{name:"Undo",exact:true}).click();
+  await expect.poll(async ()=>(await readProject(page)).scenes[0]).toEqual(original);
+  await page.getByRole("button",{name:"Redo",exact:true}).click();
+  await expect.poll(async ()=>(await readSelected(page))?.id).toBe(copy.id);
+  await page.getByRole("button",{name:"Undo",exact:true}).click();
+  await expect.poll(async ()=>(await readProject(page)).scenes[0]).toEqual(original);
+
+  // Start from a light-weight new scene for a separate measured capture.
+  page.once("dialog", dialog=>dialog.accept("Accuracy"));
+  await page.getByRole("button",{name:"Add scene",exact:true}).click();
+  await expect.poll(async ()=>(await readProject(page)).scenes.length).toBe(2);
+  await page.getByRole("button",{name:"Add object",exact:true}).click();
+  await page.getByRole("button",{name:"Cube",exact:true}).click();
+  await expect.poll(async ()=>(await readSelected(page))?.name).toBe("Cube");
+  await input(page,"Position X",.125);
+  await expect.poll(async ()=>(await readSelected(page)).transform.position[0]).toBe(.125);
+  await page.getByRole("button",{name:"Snap transforms",exact:true}).click();
+  await page.getByLabel("Snap increment",{exact:true}).selectOption("0.25");
+  await expect.poll(async ()=>(await readState(page)).snapping).toMatchObject({enabled:true,movement:.25});
+  const viewport = page.frameLocator("iframe").locator("canvas");
+  await page.bringToFront();
+  await viewport.focus();
+  await expect.poll(() => viewport.evaluate(canvas => {
+    const state = JSON.parse(window.auroraState());
+    const rect = canvas.getBoundingClientRect();
+    return [Math.round(rect.width * devicePixelRatio), Math.round(rect.height * devicePixelRatio)]
+      .every((value,i) => Math.abs(state.surface[i] - value) <= 1);
+  })).toBe(true);
+  const box = await viewport.boundingBox();
+  const [x,y] = (await readState(page)).handles[0];
+  await movePointer(page, box.x+x-3,box.y+y);
+  await page.mouse.down();
+  await expect.poll(async ()=>(await readState(page)).dragging).toBe(true);
+  await page.mouse.move(box.x+x+67,box.y+y,{steps:6});
+  await page.mouse.up();
+  await expect.poll(async ()=>(await readSelected(page)).transform.position[0]).toBeGreaterThan(.125);
+  const after = (await readSelected(page)).transform.position[0];
+  expect((after-.125)/.25).toBeCloseTo(Math.round((after-.125)/.25),5);
+  // The local coordinates remain unchanged if we merely navigate the camera.
+  const pose = (await readSelected(page)).transform;
+  const oldTarget = (await readState(page)).view_target;
+  await page.mouse.move(box.x+box.width*.7,box.y+box.height*.4);
+  await page.mouse.down({button:"middle"});
+  await page.mouse.move(box.x+box.width*.7+55,box.y+box.height*.4+45,{steps:6});
+  await page.mouse.up({button:"middle"});
+  await expect.poll(async ()=>(await readState(page)).view_target).not.toEqual(oldTarget);
+  expect((await readSelected(page)).transform).toEqual(pose);
+  await page.getByRole("button",{name:"Reset view",exact:true}).click();
+  await expect.poll(async ()=>(await readState(page)).view_target.map(x=>Number(x.toFixed(2)))).toEqual([0,1.48,0]);
+  await page.getByRole("button",{name:"Reset transform",exact:true}).click();
+  await expect.poll(async ()=>(await readSelected(page)).transform.position).toEqual([0,0,0]);
+  await page.getByRole("button",{name:"Undo",exact:true}).click();
+  await expect.poll(async ()=>(await readSelected(page)).transform).toEqual(pose);
+
+  await page.getByRole("button",{name:"Profiler",exact:true}).click();
+  const aa = page.getByRole("button",{name:/Spatial AA:/});
+  const initiallyActive = (await readProject(page)).spatial_antialiasing;
+  if (initiallyActive) {
+    await aa.click();
+    await expect.poll(async ()=>(await readState(page)).spatial_antialiasing_active).toBe(false);
+    await expect(aa).toHaveText("Spatial AA: Off");
+  }
+  await aa.click();
+  await expect(aa).toHaveText("Spatial AA: On");
+  await expect.poll(async ()=>(await readState(page)).spatial_antialiasing_active).toBe(true);
+  await expect.poll(async ()=>(await readProject(page)).spatial_antialiasing).toBe(true);
+  const revision = (await readState(page)).revision;
+  await page.getByRole("button",{name:"Capture 120 frames",exact:true}).click();
+  await expect.poll(async ()=>(await readState(page)).profiling).toBe(true);
+  await expect(page.getByRole("button",{name:"Capture 120 frames",exact:true})).toBeVisible({timeout:20000});
+  await expect.poll(async ()=>(await readState(page)).profiling).toBe(false);
+  await expect(page.getByRole("img",{name:/Frame time chart/})).toBeVisible();
+  await expect(page.getByText("Median frame", {exact:true})).toBeVisible();
+  await expect(page.locator(".profiler dl:first-child dd").first()).toHaveText(/\d+\.\d+ ms/);
+  expect((await readState(page)).revision).toBe(revision);
+  await page.screenshot({path:testInfo.outputPath("profiler-desktop.png")});
+  await page.setViewportSize({width:320,height:568});
+  await page.getByRole("button",{name:"Library",exact:true}).click();
+  expect(await page.evaluate(()=>document.documentElement.scrollWidth)).toBe(320);
+  await expect(page.getByRole("button",{name:/Spatial AA:/})).toBeVisible();
+  const aaBounds = await page.getByRole("button",{name:/Spatial AA:/}).boundingBox();
+  const captureBounds = await page.getByRole("button",{name:"Capture 120 frames",exact:true}).boundingBox();
+  expect(captureBounds.y).toBeGreaterThanOrEqual(aaBounds.y + aaBounds.height);
+  await page.screenshot({path:testInfo.outputPath("profiler-narrow.png")});
+  expect(errors).toEqual([]);
+});
+
+test("viewport selects imported triangle geometry rather than empty bounding space", async ({ page }) => {
+  await ready(page);
+  page.once("dialog", dialog=>dialog.accept("Triangle picking"));
+  await page.getByRole("button",{name:"Add scene",exact:true}).click();
+  await expect.poll(async ()=>(await readProject(page)).scenes.length).toBe(2);
+  const vertices = Buffer.alloc(36);
+  [-1,-1,0, 1,-1,0, -1,1,0].forEach((v,i)=>vertices.writeFloatLE(v,i*4));
+  const fixture = {asset:{version:"2.0"}, scene:0, scenes:[{nodes:[0]}], nodes:[{mesh:0}],
+    meshes:[{primitives:[{attributes:{POSITION:0}}]}], buffers:[{byteLength:36,uri:`data:application/octet-stream;base64,${vertices.toString("base64")}`}],
+    bufferViews:[{buffer:0,byteOffset:0,byteLength:36,target:34962}],
+    accessors:[{bufferView:0,componentType:5126,count:3,type:"VEC3",min:[-1,-1,0],max:[1,1,0]}]};
+  await page.getByLabel("Import glTF model and dependencies").setInputFiles({
+    name:"Triangle.gltf", mimeType:"model/gltf+json",buffer:Buffer.from(JSON.stringify(fixture)),
+  });
+  await expect.poll(async ()=>(await readSelected(page))?.name).toBe("Triangle");
+  const id = (await readSelected(page)).id;
+  await page.getByRole("button",{name:"Frame selection",exact:true}).click();
+  const viewport = page.frameLocator("iframe").locator("canvas");
+  await page.bringToFront();
+  await viewport.focus();
+  await expect.poll(async ()=>(await readState(page)).view_distance).toBeLessThan(6);
+  const box = await viewport.boundingBox();
+  const state = await readState(page);
+  const [yaw,pitch]=state.view_angles;
+  const radial=[Math.sin(yaw)*Math.cos(pitch),Math.sin(pitch),Math.cos(yaw)*Math.cos(pitch)];
+  const right=[Math.cos(yaw),0,-Math.sin(yaw)];
+  const up=[-Math.sin(yaw)*Math.sin(pitch),Math.cos(pitch),-Math.cos(yaw)*Math.sin(pitch)];
+  const fit=Math.min(1.8,Math.max(1,1.18*box.height/box.width));
+  const eye=state.view_target.map((target,i)=>target+radial[i]*state.view_distance*fit);
+  const dot=(a,b)=>a.reduce((sum,v,i)=>sum+v*b[i],0);
+  const screen=(point)=>{
+    const rel=point.map((value,i)=>value-eye[i]);
+    const depth=-dot(rel,radial), factor=box.height/(2*depth*Math.tan(20*Math.PI/180));
+    return [box.x+box.width/2+dot(rel,right)*factor, box.y+box.height/2-dot(rel,up)*factor];
+  };
+  // This point is inside the old AABB but outside the triangular face.
+  await page.mouse.click(...screen([.75,.75,0]));
+  await expect.poll(async ()=>(await readState(page)).selection).toBeNull();
+  // A hit on the visible triangle must select the exact authored object.
+  await page.mouse.click(...screen([-.65,-.65,0]));
+  await expect.poll(async ()=>(await readState(page)).selection).toBe(id);
 });
 
 test("find, isolate and inspect: spacious desktop workspace and narrow panel switcher", async ({page},testInfo) => {
@@ -361,6 +523,9 @@ test("glTF, linked instances, and ray shadows survive both exports and a 4K WebG
   await expect.poll(async () => (await readSelected(page))?.id).toBe(model.id);
   await page.getByRole("checkbox", { name: /Ray shadows/ }).check();
   await expect.poll(async () => (await readState(page)).ray_shadows_active).toBe(true);
+  await page.getByRole("button",{name:"Profiler",exact:true}).click();
+  if (!(await readProject(page)).spatial_antialiasing) await page.getByRole("button",{name:/Spatial AA:/}).click();
+  await expect.poll(async ()=>(await readState(page)).spatial_antialiasing_active).toBe(true);
   await page.getByRole("button", { name: "Set startup" }).click();
   const startup = (await readProject(page)).scenes[1];
   await expect.poll(async () => (await readProject(page)).startup).toBe(startup.id);
@@ -400,8 +565,10 @@ test("glTF, linked instances, and ray shadows survive both exports and a 4K WebG
       await expect.poll(async () => (await state())?.ray_shadows_active).toBe(true);
       await expect.poll(async () => (await diagnostics())?.mesh_draw_calls).toBe(3);
       await expect.poll(async () => (await diagnostics())?.shadow_draw_calls).toBe(0);
+      await expect.poll(async () => (await diagnostics())?.spatial_aa_active).toBe(true);
       const packed = JSON.parse(await readFile(join(web, "scene.json"), "utf8"));
       expect(packed.assets).toEqual(after.assets);
+      expect(packed.spatial_antialiasing).toBe(true);
       expect(packed.scenes[1].entities[0].transform.position[0]).toBe(1.25);
       expect(packed.scenes[1].entities.filter((item) => item.prefab).length).toBe(2);
       expect(packed.prefabs.find((item) => item.name === "Linked model").entities[0].transform.position[1]).toBe(0.75);
@@ -419,9 +586,10 @@ test("glTF, linked instances, and ray shadows survive both exports and a 4K WebG
             last = data.frame;
           }
           samples.sort((a, b) => a - b);
+          const stats = JSON.parse(window.auroraDiagnostics());
           return { mode, samples: samples.length, p50: samples[Math.ceil(samples.length * .50) - 1],
             p95: samples[Math.ceil(samples.length * .95) - 1], adapter: info.vendor,
-            architecture: info.architecture, description:info.description, ...JSON.parse(window.auroraState()) };
+            architecture: info.architecture, description:info.description, stats, ...JSON.parse(window.auroraState()) };
         }, label);
         expect(report.samples).toBeGreaterThan(8);
         if (fourK) expect(`${report.adapter} ${report.architecture} ${report.description}`).not.toMatch(/swiftshader|llvmpipe|software/i);
@@ -449,13 +617,16 @@ test("glTF, linked instances, and ray shadows survive both exports and a 4K WebG
       });
       await expect.poll(async () => (await state())?.ray_shadows_active).toBe(false);
       await expect.poll(async () => (await state())?.rendered).toEqual(resolution);
-      await expect.poll(async () => (await diagnostics())?.shadow_draw_calls).toBe(3);
+      await expect.poll(async () => (await diagnostics())?.shadow_cache_hit).toBe(true);
+      await expect.poll(async () => (await diagnostics())?.shadow_draw_calls).toBe(0);
+      await expect.poll(async () => (await diagnostics())?.object_uniform_uploads).toBe(0);
       await sample("full-scale raster shadows");
       await exported.evaluate((project) => window.auroraGame("load", JSON.stringify(JSON.stringify(project))), {
         ...packed, ray_traced_shadows: false, render_scale: 0.5,
       });
       await expect.poll(async () => (await state())?.rendered).toEqual(resolution.map((n) => n / 2));
-      await expect.poll(async () => (await diagnostics())?.shadow_draw_calls).toBe(3);
+      await expect.poll(async () => (await diagnostics())?.shadow_cache_hit).toBe(true);
+      await expect.poll(async () => (await diagnostics())?.object_uniform_uploads).toBe(0);
       await sample("half-scale raster shadows");
     } finally {
       await context.close();

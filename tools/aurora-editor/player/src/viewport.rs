@@ -155,16 +155,30 @@ impl Viewport {
         world: Mat4,
         shape: Shape,
     ) {
-        let half_y = if shape == Shape::Plane { 0.015 } else { 0.5 };
+        let (min, max) = shape_bounds(shape);
+        self.draw_bounds(renderer, vp, size, world, min, max);
+    }
+
+    /// Actual local bounds for imported geometry. This is a selection guide,
+    /// not a collision hull, and is only submitted in the authoring viewport.
+    pub fn draw_bounds(
+        &self,
+        renderer: &mut Renderer,
+        vp: Mat4,
+        size: Vec2,
+        world: Mat4,
+        min: Vec3,
+        max: Vec3,
+    ) {
         let points = [
-            Vec3::new(-0.5, -half_y, -0.5),
-            Vec3::new(0.5, -half_y, -0.5),
-            Vec3::new(0.5, -half_y, 0.5),
-            Vec3::new(-0.5, -half_y, 0.5),
-            Vec3::new(-0.5, half_y, -0.5),
-            Vec3::new(0.5, half_y, -0.5),
-            Vec3::new(0.5, half_y, 0.5),
-            Vec3::new(-0.5, half_y, 0.5),
+            Vec3::new(min.x, min.y, min.z),
+            Vec3::new(max.x, min.y, min.z),
+            Vec3::new(max.x, min.y, max.z),
+            Vec3::new(min.x, min.y, max.z),
+            Vec3::new(min.x, max.y, min.z),
+            Vec3::new(max.x, max.y, min.z),
+            Vec3::new(max.x, max.y, max.z),
+            Vec3::new(min.x, max.y, max.z),
         ]
         .map(|point| project(vp, size, world.transform_point3(point)));
         for (a, b) in [
@@ -307,32 +321,35 @@ pub fn pick(
     size: Vec2,
     evaluated: &[Evaluated<'_>],
     pointer: Vec2,
-    model_bounds: impl Fn(Id) -> Option<(Vec3, Vec3)>,
+    model_hit: impl Fn(Id, Vec3, Vec3) -> Option<f64>,
 ) -> Option<Id> {
     let inv = vp.inverse();
     let ndc = (pointer / size * 2.0 - Vec2::ONE) * Vec2::new(1.0, -1.0);
     let start = inv.project_point3(ndc.extend(0.0));
-    let delta = (inv.project_point3(ndc.extend(1.0)) - start).normalize_or_zero();
+    let delta = inv.project_point3(ndc.extend(1.0)) - start;
     evaluated
         .iter()
         .filter_map(|part| {
-            let bounds = part
+            let inverse = part.matrix.inverse();
+            let origin = inverse.transform_point3(start);
+            let direction = inverse.transform_vector3(delta);
+            let model = part
                 .item
                 .components
                 .model
-                .and_then(&model_bounds)
-                .or_else(|| {
-                    part.item
-                        .components
-                        .mesh
-                        .map(|mesh| shape_bounds(mesh.shape))
-                })?;
-            let inverse = part.matrix.inverse();
-            let center = (bounds.0 + bounds.1) * 0.5;
-            let origin = inverse.transform_point3(start) - center;
-            let direction = inverse.transform_vector3(delta);
-            let half = ((bounds.1 - bounds.0) * 0.5).max(Vec3::splat(0.012));
-            ray_box(origin, direction, half).map(|distance| (distance, part.owner))
+                .and_then(|id| model_hit(id, origin, direction));
+            let primitive = part.item.components.mesh.and_then(|mesh| {
+                let (min, max) = shape_bounds(mesh.shape);
+                let center = (min + max) * 0.5;
+                ray_box(origin - center, direction, (max - min) * 0.5)
+                    .filter(|t| *t <= 1.0)
+                    .map(f64::from)
+            });
+            model
+                .into_iter()
+                .chain(primitive)
+                .min_by(f64::total_cmp)
+                .map(|fraction| (fraction, part.owner))
         })
         .min_by(|a, b| a.0.total_cmp(&b.0))
         .map(|(_, id)| id)

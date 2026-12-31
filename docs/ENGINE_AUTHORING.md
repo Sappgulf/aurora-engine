@@ -46,7 +46,9 @@ folder.
 The editor's Hierarchy search filters scene objects; the Inspector identifies
 the selected object. Use the viewport focus/restore button for uninterrupted
 scene work. Narrow layouts provide dedicated Hierarchy/Inspector/Library
-panels rather than crowding the viewport. In Assets, a model's direct-use count
+panels rather than crowding the viewport. The scene editor supports undoable
+subtree duplication and precise transform snapping; imported models can be
+selected by their actual mesh triangles rather than their bounding box. In Assets, a model's direct-use count
 shows its scene and prefab owners; select an owner to jump to it. Reimport
 replaces its geometry/material while preserving the asset ID, and Undo restores
 the previous version. Remove is disabled while direct uses remain.
@@ -63,14 +65,21 @@ pipeline or full path tracer. If the supported scene limits are exceeded it
 falls back to raster shadow maps. The scene's render scale is independent of
 output viewport dimensions. Start at 100%, then compare lower scale at the
 same camera position. A 3840×2160 target at 50% scale shades 1920×1080, or
-one quarter as many scene pixels. High resolution support doesn't guarantee a
-particular frame rate.
+one quarter as many scene pixels. Spatial AA is a single-frame contrast-aware
+edge filter; enable or disable it independently from other post effects. 3D
+model textures use color-correct mips to reduce distant texture aliasing.
+High resolution support doesn't guarantee a particular frame rate.
 
 Use the runtime's diagnostics to compare mesh draw calls, culled meshes, shadow
 draw calls, render dimensions and GPU pass timings where the adapter supports
 them. Culling is conservative: camera-hidden objects may still cast shadows.
 Record device, render dimensions, scene complexity, frame-time percentiles and
-ray/raster mode together rather than comparing bare FPS numbers.
+ray/raster mode together rather than comparing bare FPS numbers. The on-demand Profiler captures up to
+120 fresh observed frames, dropping the initial warm-up. It shows median and
+p95 frame interval, over-budget frames, internal render resolution, CPU submit,
+mesh draws, culling, shadow-cache and upload counters. GPU pass timings are
+shown only when the adapter supports them. Capture ends or stops when hidden;
+the idle editing viewport does not render continuously.
 
 ## 4. Program reusable runtime behavior
 
@@ -81,6 +90,10 @@ collision queries, `physics_query::CollisionIndex2D` provides layered point,
 continuous box and overlap queries with query statistics; it does not replace
 the existing platformer character controller or simulate dynamic rigid bodies.
 The module's compile-checked documentation shows a swept-box example.
+`physics3d::CollisionIndex3D` extends that workflow to static 3D AABBs, and
+`physics3d::cast_triangle` supports exact double-sided triangle/segment
+picking. The index remains caller-managed and is rebuilt when its snapshot
+changes; it is not a rigid-body simulator.
 
 ## 5. Export and verify independently
 

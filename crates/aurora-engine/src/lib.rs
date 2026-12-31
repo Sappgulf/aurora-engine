@@ -38,6 +38,7 @@ pub mod music;
 pub mod particles;
 pub mod performance;
 pub mod physics2d;
+pub mod physics3d;
 pub mod physics_query;
 pub mod platform;
 pub mod post;

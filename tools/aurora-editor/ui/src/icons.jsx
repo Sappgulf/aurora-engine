@@ -29,6 +29,9 @@ const paths = {
   pencil: "m4 16-1 5 5-1L20 8l-4-4zM14 6l4 4",
   close: "m6 6 12 12m0-12L6 18",
   branch: "M6 4v11a3 3 0 0 0 3 3h10m-13-9h9",
+  duplicate: "M8 8h12v12H8zM4 16V4h12",
+  snap: "M5 4h4v8a3 3 0 0 0 6 0V4h4v8a7 7 0 0 1-14 0zm0 3h4m6 0h4",
+  home: "m3 11 9-7 9 7v9h-7v-6h-4v6H3z",
 };
 export function Icon({name,size=16,className=""}) {
   return <svg aria-hidden="true" className={`icon ${className}`} width={size} height={size}

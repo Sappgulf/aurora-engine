@@ -63,7 +63,7 @@ pub(crate) struct PostUniforms {
     pub light_count: f32,
     pub film_grain: f32,
     pub speed_streaks: f32,
-    pub _pad: [f32; 1],
+    pub spatial_aa: f32,
     pub lights: [[f32; 4]; MAX_POINT_LIGHTS],
     pub light_colors: [[f32; 4]; MAX_POINT_LIGHTS],
 }
@@ -92,7 +92,7 @@ impl PostUniforms {
             },
             film_grain: s.film_grain.clamp(0.0, 1.0),
             speed_streaks: s.speed_streaks.clamp(0.0, 1.0),
-            _pad: [0.0; 1],
+            spatial_aa: 0.0,
             lights: [[0.0; 4]; MAX_POINT_LIGHTS],
             light_colors: [[0.0; 4]; MAX_POINT_LIGHTS],
         };
@@ -357,3 +357,6 @@ mod tests {
         assert_eq!(uniforms.speed_streaks, 0.0);
     }
 }
+
+#[cfg(all(test, not(target_arch = "wasm32")))]
+mod gpu_test;

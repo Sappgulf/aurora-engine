@@ -348,7 +348,7 @@ def make_project():
       clone=json.loads(json.dumps(ent));clone['id']=map_id[ent['id']]
       clone['parent']=map_id[ent['parent']] if ent['parent'] else None
       template.append(clone)
-    return dict(version=2,name='Signal Station',startup=1,next_id=48,scenes=[dict(id=1,name='Signal Station',entities=entries)],prefabs=[dict(id=42,name='Relay',entities=template)],assets=assets,ray_traced_shadows=False,render_scale=1)
+    return dict(version=2,name='Signal Station',startup=1,next_id=48,scenes=[dict(id=1,name='Signal Station',entities=entries)],prefabs=[dict(id=42,name='Relay',entities=template)],assets=assets,ray_traced_shadows=False,spatial_antialiasing=True,render_scale=1)
 if __name__=='__main__':
     project=make_project()
     output=Path(__file__).with_name('signal-station.json')

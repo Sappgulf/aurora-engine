@@ -87,6 +87,11 @@ pub struct RenderStats {
     pub culled_meshes: usize,
     pub shadow_draw_calls: usize,
     pub ray_shadows_active: bool,
+    /// True when the raster depth map was reused, with no shadow draw pass.
+    pub shadow_cache_hit: bool,
+    /// Per-frame object constant uploads, not the number of drawn objects.
+    pub object_uniform_uploads: usize,
+    pub spatial_aa_active: bool,
     pub staged_vertices: usize,
     pub staged_indices: usize,
     pub sprite_upload_bytes: usize,
@@ -211,6 +216,7 @@ impl Default for SkySettings {
 }
 
 #[cfg(feature = "3d")]
+#[derive(Clone, Copy)]
 struct QueuedMesh3D {
     camera_visible: bool,
     light_visible: bool,
@@ -274,6 +280,65 @@ struct Object3DUniform {
     base_color: [f32; 4],
     emissive: [f32; 4],
     metallic_roughness: [f32; 4],
+}
+
+/// Exact keys rather than a probabilistic hash: no changed caster can
+/// accidentally collide with a cached shadow scene.
+#[cfg(feature = "3d")]
+#[derive(Clone, Copy, Debug, PartialEq)]
+struct ObjectBindingKey {
+    transform: Mat4,
+    material: Material3D,
+}
+
+#[cfg(feature = "3d")]
+impl From<&QueuedMesh3D> for ObjectBindingKey {
+    fn from(item: &QueuedMesh3D) -> Self {
+        Self {
+            transform: item.transform,
+            material: item.material,
+        }
+    }
+}
+
+#[cfg(feature = "3d")]
+#[derive(Default)]
+struct RasterShadowCache {
+    light: Option<Mat4>,
+    casters: Vec<(Mesh3DHandle, ObjectBindingKey)>,
+}
+
+#[cfg(feature = "3d")]
+impl RasterShadowCache {
+    fn matches(
+        &self,
+        light: Mat4,
+        casters: impl Iterator<Item = (Mesh3DHandle, ObjectBindingKey)>,
+    ) -> bool {
+        self.light == Some(light) && self.casters.iter().copied().eq(casters)
+    }
+    fn remember(
+        &mut self,
+        light: Mat4,
+        casters: impl Iterator<Item = (Mesh3DHandle, ObjectBindingKey)>,
+    ) {
+        self.light = Some(light);
+        self.casters.clear();
+        self.casters.extend(casters);
+    }
+    fn invalidate(&mut self) {
+        self.light = None;
+    }
+}
+
+#[cfg(feature = "3d")]
+fn shadow_casters(
+    items: &[QueuedMesh3D],
+) -> impl Iterator<Item = (Mesh3DHandle, ObjectBindingKey)> + '_ {
+    items
+        .iter()
+        .filter(|item| item.light_visible)
+        .map(|item| (item.mesh, item.into()))
 }
 
 #[cfg(feature = "3d")]
@@ -394,6 +459,7 @@ pub struct Renderer {
     pub post_fx: PostFxSettings,
     quality: RenderQuality,
     render_scale: f32,
+    spatial_antialiasing: bool,
     /// Optional directory consulted by [`Renderer::reload_shaders`] for WGSL
     /// overrides; `None` means "embedded shaders only".
     #[cfg_attr(target_arch = "wasm32", allow(dead_code))]
@@ -431,6 +497,8 @@ pub struct Renderer {
     mesh3d_object_buffers: Vec<wgpu::Buffer>,
     #[cfg(feature = "3d")]
     mesh3d_object_bind_groups: Vec<wgpu::BindGroup>,
+    #[cfg(feature = "3d")]
+    mesh3d_object_keys: Vec<Option<ObjectBindingKey>>,
     #[cfg(feature = "3d")]
     meshes3d: Vec<Option<GpuMesh>>,
     #[cfg(feature = "3d")]
@@ -475,6 +543,8 @@ pub struct Renderer {
     shadow: ShadowSettings,
     #[cfg(feature = "3d")]
     shadow_map_size: u32,
+    #[cfg(feature = "3d")]
+    raster_shadow_cache: RasterShadowCache,
     #[cfg(feature = "3d")]
     sky: SkySettings,
 }
@@ -1585,6 +1655,7 @@ impl Renderer {
             post_fx: PostFxSettings::default(),
             quality: RenderQuality::default(),
             render_scale: 1.0,
+            spatial_antialiasing: false,
             shader_dir: None,
             camera,
             scale_factor,
@@ -1611,6 +1682,8 @@ impl Renderer {
             mesh3d_object_buffers: Vec::new(),
             #[cfg(feature = "3d")]
             mesh3d_object_bind_groups: Vec::new(),
+            #[cfg(feature = "3d")]
+            mesh3d_object_keys: Vec::new(),
             #[cfg(feature = "3d")]
             meshes3d: Vec::new(),
             #[cfg(feature = "3d")]
@@ -1651,6 +1724,8 @@ impl Renderer {
             shadow: ShadowSettings::default(),
             #[cfg(feature = "3d")]
             shadow_map_size,
+            #[cfg(feature = "3d")]
+            raster_shadow_cache: RasterShadowCache::default(),
             #[cfg(feature = "3d")]
             sky: SkySettings::default(),
         })
@@ -1890,6 +1965,11 @@ impl Renderer {
 
     fn resize_scene_targets(&mut self) {
         let size = self.scene_size();
+        if self.post.scene_texture.width() == size.width
+            && self.post.scene_texture.height() == size.height
+        {
+            return;
+        }
         self.post.resize(&self.device, size.width, size.height);
         #[cfg(feature = "3d")]
         {
@@ -1897,6 +1977,17 @@ impl Renderer {
             self.depth_texture = texture;
             self.depth_view = view;
         }
+    }
+
+    /// Single-frame, edge-aware spatial AA. Independent of the post-effects
+    /// quality switch; does not require motion vectors, history, or MSAA.
+    /// It can soften fine details, especially at reduced render resolution.
+    pub fn set_spatial_antialiasing(&mut self, enabled: bool) {
+        self.spatial_antialiasing = enabled;
+    }
+
+    pub fn spatial_antialiasing(&self) -> bool {
+        self.spatial_antialiasing
     }
 
     pub fn render_scale(&self) -> f32 {
@@ -1976,6 +2067,7 @@ impl Renderer {
             self.shadow_texture = shadow_texture;
             self.shadow_view = shadow_view;
             self.shadow_map_size = map_size;
+            self.raster_shadow_cache.invalidate();
         }
     }
 
@@ -2129,7 +2221,10 @@ impl Renderer {
             match build_validated(&self.device, "mesh3d_shadow.wgsl", || {
                 build_shadow_pipeline(&self.device, &light_bgl, &object_bgl, &shadow_source)
             }) {
-                Ok(pipeline) => self.mesh3d_shadow_pipeline = pipeline,
+                Ok(pipeline) => {
+                    self.mesh3d_shadow_pipeline = pipeline;
+                    self.raster_shadow_cache.invalidate();
+                }
                 Err(error) => errors.push(error),
             }
 
@@ -2227,6 +2322,7 @@ impl Renderer {
             });
             self.mesh3d_object_buffers.push(buffer);
             self.mesh3d_object_bind_groups.push(bind_group);
+            self.mesh3d_object_keys.push(None);
         }
     }
 
@@ -2281,9 +2377,10 @@ impl Renderer {
         // Preserve ALL casters in the ray BVH above. Raster camera visibility
         // and raster light visibility are separate; neither implies the other.
         #[cfg(feature = "3d")]
+        let light_clip = shadows_active.then(|| self.light_view_projection());
+        #[cfg(feature = "3d")]
         {
             let camera_clip = self.mesh3d_scene.view_proj;
-            let light_clip = shadows_active.then(|| self.light_view_projection());
             mesh3d_queue.retain_mut(|item| {
                 let Some(mesh) = self.meshes3d.get(item.mesh.0).and_then(Option::as_ref) else {
                     return false;
@@ -2301,16 +2398,31 @@ impl Renderer {
             });
         }
         #[cfg(feature = "3d")]
+        let shadow_cache_hit = light_clip.is_some_and(|matrix| {
+            self.raster_shadow_cache
+                .matches(matrix, shadow_casters(&mesh3d_queue))
+        });
+        #[cfg(not(feature = "3d"))]
+        let shadow_cache_hit = false;
+        #[cfg(feature = "3d")]
+        let shadow_draw_needed = shadows_active && !shadow_cache_hit;
+
+        #[cfg(feature = "3d")]
+        if shadow_cache_hit {
+            // Hidden casters are already represented in the preserved map.
+            mesh3d_queue.retain(|item| item.camera_visible);
+        }
+        #[cfg(feature = "3d")]
+        let mut object_uniform_uploads = 0;
+        #[cfg(not(feature = "3d"))]
+        let object_uniform_uploads = 0;
+        #[cfg(feature = "3d")]
         if mesh_pass_active {
             let scene = &self.mesh3d_scene;
             let scene_uniform = Scene3DUniform {
                 view_proj: scene.view_proj.to_cols_array_2d(),
                 inv_view_proj: scene.view_proj.inverse().to_cols_array_2d(),
-                light_view_proj: if shadows_active {
-                    self.light_view_projection().to_cols_array_2d()
-                } else {
-                    Mat4::IDENTITY.to_cols_array_2d()
-                },
+                light_view_proj: light_clip.unwrap_or(Mat4::IDENTITY).to_cols_array_2d(),
                 camera_pos: [
                     scene.camera_pos.x,
                     scene.camera_pos.y,
@@ -2350,8 +2462,10 @@ impl Renderer {
                 bytemuck::bytes_of(&scene_uniform),
             );
 
-            if shadows_active {
-                let light_matrix = self.light_view_projection().to_cols_array_2d();
+            if shadow_draw_needed {
+                let light_matrix = light_clip
+                    .expect("raster lights use a projection")
+                    .to_cols_array_2d();
                 self.queue.write_buffer(
                     &self.mesh3d_light_buffer,
                     0,
@@ -2361,6 +2475,10 @@ impl Renderer {
 
             self.ensure_mesh3d_object_capacity(mesh3d_queue.len());
             for (i, item) in mesh3d_queue.iter().enumerate() {
+                let key = ObjectBindingKey::from(item);
+                if self.mesh3d_object_keys[i] == Some(key) {
+                    continue;
+                }
                 let inverse = item.transform.inverse();
                 let normal_model = if inverse.is_finite() {
                     inverse.transpose()
@@ -2389,6 +2507,8 @@ impl Renderer {
                     0,
                     bytemuck::bytes_of(&object_uniform),
                 );
+                self.mesh3d_object_keys[i] = Some(key);
+                object_uniform_uploads += 1;
             }
         }
 
@@ -2436,6 +2556,9 @@ impl Renderer {
             culled_meshes,
             shadow_draw_calls: 0,
             ray_shadows_active: ray_nodes > 0,
+            shadow_cache_hit,
+            object_uniform_uploads,
+            spatial_aa_active: self.spatial_antialiasing,
             staged_vertices: 0,
             staged_indices: 0,
             sprite_upload_bytes: 0,
@@ -2549,13 +2672,14 @@ impl Renderer {
         if !post_effects_enabled(post_settings.enabled, self.quality) {
             post_settings.enabled = false;
         }
-        let post_u = PostUniforms::from_settings(
+        let mut post_u = PostUniforms::from_settings(
             &post_settings,
             elapsed,
             self.scene_size().width,
             self.scene_size().height,
             &self.screen_lights[..],
         );
+        post_u.spatial_aa = if self.spatial_antialiasing { 1.0 } else { 0.0 };
         self.queue
             .write_buffer(&self.post.uniform_buffer, 0, bytemuck::bytes_of(&post_u));
 
@@ -2593,7 +2717,7 @@ impl Renderer {
             .as_ref()
             .filter(|timer| self.frames_rendered.is_multiple_of(12) && timer.available());
         #[cfg(feature = "3d")]
-        let first_gpu_pass = if shadows_active {
+        let first_gpu_pass = if shadow_draw_needed {
             0
         } else if mesh_pass_active {
             1
@@ -2605,7 +2729,7 @@ impl Renderer {
 
         // Pass 0 (3d feature only): shadow depth, then opaque mesh scene → offscreen
         #[cfg(feature = "3d")]
-        if shadows_active {
+        if shadow_draw_needed {
             let mut shadow_pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
                 label: Some("Mesh3D Shadow Pass"),
                 color_attachments: &[],
@@ -2814,6 +2938,13 @@ impl Renderer {
 
         #[cfg(feature = "3d")]
         {
+            // Only cache a map that was actually encoded for submission.
+            if shadow_draw_needed {
+                self.raster_shadow_cache.remember(
+                    light_clip.expect("shadow projection"),
+                    shadow_casters(&mesh3d_queue),
+                );
+            }
             mesh3d_queue.clear();
             self.mesh3d_queue = mesh3d_queue;
         }
@@ -3065,6 +3196,40 @@ mod tests {
     use crate::sprite::{Sprite, SpriteVertex};
     use glam::Vec2;
     use winit::dpi::PhysicalSize;
+
+    #[cfg(feature = "3d")]
+    #[test]
+    fn shadow_cache_tracks_every_light_visible_caster_and_invalidation() {
+        use super::*;
+        let make = |mesh: usize, pos: Vec3, light_visible: bool| QueuedMesh3D {
+            mesh: Mesh3DHandle(mesh),
+            transform: Mat4::from_translation(pos),
+            material: Material3D::default(),
+            base_color_texture: None,
+            camera_visible: true,
+            light_visible,
+        };
+        let items = vec![
+            make(0, Vec3::ZERO, true),
+            make(1, Vec3::X, true),
+            make(2, Vec3::ZERO, false),
+        ];
+        let light = Mat4::IDENTITY;
+        let mut cache = RasterShadowCache::default();
+        assert!(!cache.matches(light, shadow_casters(&items)));
+        cache.remember(light, shadow_casters(&items));
+        assert!(cache.matches(light, shadow_casters(&items)));
+        let mut camera_change = items.clone();
+        camera_change[0].camera_visible = false;
+        camera_change[2].transform = Mat4::from_translation(Vec3::Y);
+        assert!(cache.matches(light, shadow_casters(&camera_change)));
+        camera_change[1].transform = Mat4::from_translation(Vec3::Z);
+        assert!(!cache.matches(light, shadow_casters(&camera_change)));
+        assert!(!cache.matches(Mat4::from_rotation_y(0.1), shadow_casters(&items)));
+        assert!(!cache.matches(light, shadow_casters(&items[..1])));
+        cache.invalidate();
+        assert!(!cache.matches(light, shadow_casters(&items)));
+    }
 
     #[test]
     fn render_budget_normalizes_zero_limits_and_bounds_admissions() {

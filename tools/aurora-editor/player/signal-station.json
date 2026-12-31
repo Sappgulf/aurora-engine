@@ -469,5 +469,6 @@
     }
   ],
   "ray_traced_shadows": false,
+  "spatial_antialiasing": true,
   "render_scale": 1
 }

@@ -2,6 +2,7 @@ import React, { useEffect, useMemo, useRef, useState } from "react";
 import { createRoot } from "react-dom/client";
 import { importModel, loadDraft, saveDraft } from "./assets.js";
 import { Icon } from "./icons.jsx";
+import { Profiler } from "./profiler.jsx";
 import "./style.css";
 
 const maxFileBytes = 32 * 1024 * 1024;
@@ -17,6 +18,9 @@ const defaults = {
 };
 const componentNames = { mesh: "Mesh", light: "Directional light", camera: "Camera", spin: "Spin" };
 const classNames = (...names) => names.filter(Boolean).join(" ");
+const cleanTransform = () => ({ position:[0,0,0], rotation:[0,0,0], scale:[1,1,1] });
+const snapPresets = { move:[.1,.25,.5,1,2,5], rotate:[5,10,15,30,45,90], scale:[.05,.1,.25,.5,1] };
+const snapFields = {move:"movement", rotate:"rotation", scale:"scaling"};
 function assetFilename(name) {
   return name.trim().toLowerCase().replace(/[^a-z0-9]+/g, "-").replace(/^-|-$/g, "") || "aurora-scene";
 }
@@ -155,7 +159,7 @@ function ComponentFields({ type, value, change, disabled }) {
   return number("degrees_per_second", "Degrees per second", -720, 720, 1);
 }
 
-function Inspector({ entity, scene, edit, disabled, assets, prefabs, openPrefab }) {
+function Inspector({ entity, scene, edit, disabled, assets, prefabs, openPrefab, duplicable }) {
   if (!entity) return <aside className="inspector"><PaneTitle icon="tune">Inspector</PaneTitle><p className="empty">Select an object in the hierarchy or viewport.</p></aside>;
   const set = (op, data) => edit(op, { id: entity.id, ...data });
   const transform = entity.transform;
@@ -190,7 +194,7 @@ function Inspector({ entity, scene, edit, disabled, assets, prefabs, openPrefab 
         </select></label>
       </div>
       <details open className="inspector-section">
-        <summary>Transform</summary>
+        <summary>Transform <span className="transform-space">Local</span></summary>
         <div className="fields">
           {["position", "rotation", "scale"].map((property) => {
             const name = property[0].toUpperCase() + property.slice(1);
@@ -208,6 +212,8 @@ function Inspector({ entity, scene, edit, disabled, assets, prefabs, openPrefab 
               </label>)}
             </fieldset>;
           })}
+          <button className="text-button" type="button" onClick={() => set("set_transform", { transform:cleanTransform() })}
+            disabled={disabled || JSON.stringify(transform) === JSON.stringify(cleanTransform())}>Reset transform</button>
         </div>
       </details>
       {source && <div className="fields last-fields">
@@ -232,6 +238,9 @@ function Inspector({ entity, scene, edit, disabled, assets, prefabs, openPrefab 
           <option value="" disabled>Add component…</option>
           {addable.map((key) => <option key={key} value={key}>{componentNames[key]}</option>)}
         </select>
+        <button className="object-action" type="button" disabled={disabled || !duplicable}
+          title={duplicable ? "Copy this object and all its children in place (Ctrl/Command+D)" : "Prefab roots cannot be duplicated"}
+          onClick={() => set("duplicate", {})}><Icon name="duplicate" size={14}/> Duplicate subtree</button>
         <button className="text-button danger" type="button" disabled={disabled} onClick={() => set("remove", {})}>Delete object</button>
       </div>
     </div>
@@ -265,6 +274,10 @@ function EditorApp() {
   if (scene && !activePrefab) lastScene.current = scene.id;
   const selected = scene?.entities.find((item) => item.id === status?.selection);
   const editingDisabled = !project || status?.playing;
+  const duplicable = Boolean(selected && (!activePrefab || selected.parent != null));
+  const snapping = status?.snapping;
+  const snapTool = status?.gizmo ?? "move";
+  const snapField = snapFields[snapTool];
   const assetUses = useMemo(() => {
     const uses = new Map();
     function collect(scenes, kind) {
@@ -293,7 +306,10 @@ function EditorApp() {
     if (action === "select" || action === "reveal" || action === "prefab") setCompactPanel("inspector");
     child.auroraGame(action, JSON.stringify(args));
   }
-  function edit(op, data = {}) { send("edit", { op, ...data }); }
+  function edit(op, data = {}) {
+    if (op === "duplicate") setQuery("");
+    send("edit", { op, ...data });
+  }
   useEffect(() => {
 
     const interval = setInterval(() => {
@@ -335,7 +351,7 @@ function EditorApp() {
       setPendingView(previous => previous && (next.error || (next.scene === previous.scene
         && (previous.entity == null || next.selection === previous.entity))) ? null : previous);
       {
-        setStatus((previous) => previous && ["revision", "scene", "selection", "playing", "gizmo", "can_undo", "can_redo", "error", "ray_shadows_active", "surface", "rendered"].every((key) => JSON.stringify(previous[key]) === JSON.stringify(next[key])) ? previous : next);
+        setStatus((previous) => previous && ["revision", "scene", "selection", "playing", "gizmo", "can_undo", "can_redo", "error", "ray_shadows_active", "spatial_antialiasing_active", "snapping", "profiling", "surface", "rendered"].every((key) => JSON.stringify(previous[key]) === JSON.stringify(next[key])) ? previous : next);
       }
     }, 40);
     return () => clearInterval(interval);
@@ -348,6 +364,10 @@ function EditorApp() {
         event.preventDefault();
         send(event.shiftKey ? "redo" : "undo");
       }
+      if ((event.metaKey || event.ctrlKey) && event.key.toLowerCase() === "d" && !editingDisabled) {
+        event.preventDefault();
+        if (duplicable) edit("duplicate", {id:selected.id});
+      }
       if (event.key === "Escape") { setMenu(null); setWideView(false); }
       if (!editingDisabled && !event.metaKey && !event.ctrlKey) {
         const tool = { w: "move", e: "rotate", r: "scale" }[event.key.toLowerCase()];
@@ -357,7 +377,7 @@ function EditorApp() {
     };
     window.addEventListener("keydown", onKey);
     return () => window.removeEventListener("keydown", onKey);
-  }, [editingDisabled]);
+  }, [editingDisabled, duplicable, selected?.id]);
 
   async function openFile(event) {
     const file = event.target.files?.[0];
@@ -408,7 +428,7 @@ function EditorApp() {
     edit("add", { name: shape ? shapeNames[shape] : "Empty", parent, shape });
   }
 
-  return <div className={classNames("application",wideView && "wide-view")} data-panel={compactPanel}>
+  return <div className={classNames("application",wideView && "wide-view",shelf === "profile" && "profile-visible")} data-panel={compactPanel}>
     <header className="toolbar">
       <div className="brand"><Icon className="brand-mark" name="aurora" size={24}/><strong>Aurora</strong><span className="app-label">Editor</span></div>
       <div className="toolbar-menu">
@@ -490,6 +510,7 @@ function EditorApp() {
       <main className="stage" aria-label="Scene workspace">
         <div className="viewport-header"><div className="view-title"><Icon name="cube"/><strong>{activePrefab?.name ?? scene?.name ?? "Scene"}</strong><span className="view-mode">{status?.playing?"Play":"3D"}</span></div>
           <div className="view-actions"><button type="button" aria-label="Frame selection" title="Frame selection (F)" disabled={!selected || editingDisabled} onClick={()=>send("focus")}><Icon name="frame"/> <span>Frame</span></button>
+            <button type="button" aria-label="Reset view" title="Reset perspective view" disabled={editingDisabled} onClick={()=>send("reset_view")}><Icon name="home"/></button>
             <button type="button" aria-label={wideView?"Restore panels":"Expand viewport"} aria-pressed={wideView} title={wideView?"Restore panels (Esc)":"Expand viewport"} onClick={()=>setWideView(!wideView)}><Icon name={wideView?"restore":"expand"}/></button>
           </div></div>
         <div className="viewport">
@@ -497,24 +518,36 @@ function EditorApp() {
             // Keyboard events do not bubble out of the WebGPU iframe.
             currentTarget.contentWindow.addEventListener("keydown", event => {
               if (event.key === "Escape") setWideView(false);
+              if ((event.metaKey || event.ctrlKey) && event.key.toLowerCase() === "d") {event.preventDefault(); setQuery("");}
             }, {capture:true});
           }} />
           <div className="viewport-tools" role="group" aria-label="Gizmo">
             {["move","rotate","scale"].map((name,i)=><button type="button" key={name}
               aria-label={name[0].toUpperCase()+name.slice(1)} title={`${name[0].toUpperCase()+name.slice(1)} (${["W","E","R"][i]})`}
               aria-pressed={status?.gizmo===name} disabled={editingDisabled} onClick={()=>send("gizmo",name)}><Icon name={name} size={17}/></button>)}
+            <span className="tool-divider"/>
+            <button type="button" className="snap-toggle" aria-label="Snap transforms" title="Snap each drag's displacement in exact increments"
+              aria-pressed={Boolean(snapping?.enabled)} disabled={editingDisabled || !snapping}
+              onClick={() => send("snap", {...snapping, enabled: !snapping.enabled})}><Icon name="snap" size={17}/></button>
+            {snapping?.enabled && <select className="snap-step" aria-label="Snap increment" title={snapTool === "rotate" ? "Degrees per step" : snapTool === "move" ? "World units per step" : "Scale increment"}
+              disabled={editingDisabled} value={snapping[snapField]} onChange={event => send("snap", {...snapping, [snapField]:Number(event.target.value)})}>
+              {snapPresets[snapTool].map(size => <option key={size} value={size}>{size}{snapTool === "rotate" ? "°" : snapTool === "move" ? "m" : "×"}</option>)}
+            </select>}
           </div>
-          <div className="viewport-hint"><span className="view-mode-dot"/> {status?.playing?"Scene camera":"Perspective"} <span className="hint-separator">/</span> RMB orbit · Scroll zoom</div>
+          <div className="viewport-hint"><span className="view-mode-dot"/> {status?.playing?"Scene camera":"Perspective"} <span className="hint-separator">/</span> RMB orbit · MMB pan · Scroll zoom</div>
         </div>
         <section className="prefabs" aria-label="Project library">
           <div className="pane-title">
             <div className="library-head"><Icon name="grid" size={15}/><strong>Library</strong><div className="library-tabs" role="group" aria-label="Library view">
               <button type="button" aria-pressed={shelf === "prefabs"} onClick={() => setShelf("prefabs")}>Prefabs</button>
               <button type="button" aria-pressed={shelf === "assets"} onClick={() => setShelf("assets")}>Assets</button>
+              <button type="button" aria-pressed={shelf === "profile"} onClick={() => setShelf("profile")}>Profiler</button>
             </div></div>
             {shelf === "prefabs" ? <button type="button" className="outline-accent" disabled={!selected || editingDisabled || Boolean(activePrefab)}
               onClick={() => ask("Prefab name", selected.name, (name) => edit("save_prefab", { id: selected.id, name }))}>Save selection</button>
-              : <button type="button" className="outline-accent" disabled={editingDisabled} onClick={() => assetInput.current.click()}>Import glTF</button>}
+              : shelf === "assets" ? <button type="button" className="outline-accent" disabled={editingDisabled} onClick={() => assetInput.current.click()}>Import glTF</button>
+              : <button type="button" className="outline-accent" title="Project-wide setting written to exported scene" aria-pressed={Boolean(project?.spatial_antialiasing)} disabled={editingDisabled}
+                onClick={() => edit("set_spatial_antialiasing", {enabled: !project.spatial_antialiasing})}>Spatial AA: {project?.spatial_antialiasing ? "On" : "Off"}</button>}
           </div>
           {shelf === "prefabs" ? <div className="prefab-shelf">
             {project?.prefabs.length
@@ -530,7 +563,7 @@ function EditorApp() {
                   onClick={() => edit("remove_prefab", { prefab: prefab.id })}><Icon name="close" size={13}/></button>
               </div>)
               : <p className="empty">Save a selection to reuse it in any scene.</p>}
-          </div> : <div className="asset-shelf">
+          </div> : shelf === "assets" ? <div className="asset-shelf">
             {project?.assets.length ? project.assets.map((asset) => {
               const uses = assetUses.get(asset.id) ?? [];
               const expanded = usageAsset === asset.id;
@@ -556,12 +589,12 @@ function EditorApp() {
                   : <span>No references. Safe to delete.</span>}</div>}
               </article>;
             }) : <p className="empty">Select a GLB, or a glTF with its local buffers and textures.</p>}
-          </div>}
+          </div> : <Profiler childWindow={() => frame.current?.contentWindow} active={!wideView} status={status}/>}
         </section>
       </main>
 
       <Inspector entity={viewBlocked ? null : selected} scene={scene} edit={edit} disabled={editingDisabled}
-        assets={project?.assets} prefabs={project?.prefabs} openPrefab={(id) => send("prefab", id)} />
+        assets={project?.assets} prefabs={project?.prefabs} openPrefab={(id) => send("prefab", id)} duplicable={duplicable} />
     </div>
     <footer className="statusbar">
       <div className="session-state"><i aria-hidden="true"/><span>{scene ? storageStatus : "Starting Aurora…"}</span><span className="foot-count">{scene ? `${scene.entities.length} objects` : ""}</span></div>

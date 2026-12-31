@@ -6,6 +6,7 @@ mod viewport;
 use aurora_engine::{run, Camera3D, Color, FrameCtx, Game, Material3D, Renderer};
 use aurora_project::{Command, Editor, Evaluated, Id, Project, Transform};
 use glam::{Mat4, Vec2, Vec3};
+use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use viewport::{Gizmo, Handle, Viewport};
 use winit::{
@@ -22,6 +23,52 @@ struct Drag {
     preview: Transform,
     id: Id,
     parent_inverse: Mat4,
+}
+
+#[derive(Clone, Copy, Debug, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Snapping {
+    enabled: bool,
+    movement: f32,
+    rotation: f32,
+    scaling: f32,
+}
+
+impl Default for Snapping {
+    fn default() -> Self {
+        Self {
+            enabled: false,
+            movement: 0.5,
+            rotation: 15.0,
+            scaling: 0.1,
+        }
+    }
+}
+
+impl Snapping {
+    fn validate(self) -> Result<Self, String> {
+        if !(0.01..=100.0).contains(&self.movement)
+            || !(1.0..=180.0).contains(&self.rotation)
+            || !(0.01..=2.0).contains(&self.scaling)
+        {
+            return Err("Snap increments out of range".into());
+        }
+        Ok(self)
+    }
+
+    /// Quantize the displacement from the gesture's original transform.
+    /// Existing off-grid objects never jump when a handle is first clicked.
+    fn delta(self, tool: Gizmo, value: f32) -> f32 {
+        if !self.enabled {
+            return value;
+        }
+        let increment = match tool {
+            Gizmo::Move => self.movement,
+            Gizmo::Rotate => self.rotation,
+            Gizmo::Scale => self.scaling,
+        };
+        (value / increment).round() * increment
+    }
 }
 
 struct Player {
@@ -45,6 +92,9 @@ struct Player {
     surface: [u32; 2],
     rendered: [u32; 2],
     rays_active: bool,
+    snapping: Snapping,
+    profiling: bool,
+    antialiasing_active: bool,
     #[cfg(target_arch = "wasm32")]
     published_revision: Option<u64>,
 }
@@ -77,6 +127,9 @@ impl Player {
             surface: [0; 2],
             rendered: [0; 2],
             rays_active: false,
+            snapping: Snapping::default(),
+            profiling: false,
+            antialiasing_active: false,
             #[cfg(target_arch = "wasm32")]
             published_revision: None,
         }
@@ -136,6 +189,10 @@ impl Player {
                 self.playing = !self.playing;
                 return Ok(());
             }
+            "profile" if self.authoring => {
+                self.profiling = args.as_bool().ok_or("Profile state is missing")?;
+                return Ok(());
+            }
             _ if !self.authoring || self.playing => {
                 return Err("Stop play mode before editing".into())
             }
@@ -184,6 +241,19 @@ impl Player {
                     serde_json::from_value(args.clone()).map_err(|error| error.to_string())?;
                 Ok(())
             }
+            "snap" => {
+                self.snapping = serde_json::from_value::<Snapping>(args.clone())
+                    .map_err(|error| error.to_string())?
+                    .validate()?;
+                Ok(())
+            }
+            "reset_view" => {
+                self.yaw = 0.60;
+                self.pitch = 0.40;
+                self.distance = 12.6;
+                self.target = Vec3::new(0.0, 1.48, 0.0);
+                Ok(())
+            }
             "undo" => {
                 self.editor.undo();
                 Ok(())
@@ -208,6 +278,7 @@ impl Player {
             .and_then(|id| world.get(&id).map(|matrix| (id, matrix)))
         {
             self.target = matrix.transform_point3(Vec3::ZERO);
+            let subtree = self.editor.scene().subtree_ids(id);
             let mut min = Vec3::splat(f32::INFINITY);
             let mut max = Vec3::splat(f32::NEG_INFINITY);
             for part in self
@@ -215,7 +286,7 @@ impl Player {
                 .project()
                 .evaluate(self.editor.scene(), &world, 0.0)
                 .into_iter()
-                .filter(|part| part.owner == id)
+                .filter(|part| subtree.contains(&part.owner))
             {
                 let bounds = part
                     .item
@@ -258,7 +329,25 @@ impl Player {
         let input = ctx.input;
         let size = ctx.renderer.camera.viewport();
         let pointer = input.mouse_position;
-        if input.mouse_down(MouseButton::Right) && input.mouse_delta != Vec2::ZERO {
+        if (input.mouse_down(MouseButton::Middle)
+            || (input.mouse_down(MouseButton::Right) && input.shift_down()))
+            && input.mouse_delta != Vec2::ZERO
+        {
+            let right = Vec3::new(self.yaw.cos(), 0.0, -self.yaw.sin());
+            let up = Vec3::new(
+                -self.yaw.sin() * self.pitch.sin(),
+                self.pitch.cos(),
+                -self.yaw.cos() * self.pitch.sin(),
+            );
+            let fit = (1.18 * size.y / size.x.max(1.0)).clamp(1.0, 1.8);
+            let unit =
+                (2.0 * (20.0_f32.to_radians()).tan() * self.distance * fit) / size.y.max(1.0);
+            self.target += (up * input.mouse_delta.y - right * input.mouse_delta.x) * unit;
+            self.target = self
+                .target
+                .clamp(Vec3::splat(-10_000.0), Vec3::splat(10_000.0));
+            self.orbit_override = true;
+        } else if input.mouse_down(MouseButton::Right) && input.mouse_delta != Vec2::ZERO {
             self.yaw -= input.mouse_delta.x * 0.008;
             self.pitch = (self.pitch + input.mouse_delta.y * 0.008).clamp(-1.40, 1.40);
             self.orbit_override = true;
@@ -276,7 +365,7 @@ impl Player {
             (KeyCode::KeyE, Gizmo::Rotate),
             (KeyCode::KeyR, Gizmo::Scale),
         ] {
-            if input.key_pressed(key) {
+            if !input.control_down() && input.key_pressed(key) {
                 self.gizmo = tool;
                 self.drag = None;
             }
@@ -293,6 +382,12 @@ impl Player {
                 self.editor.redo();
             } else {
                 self.editor.undo();
+            }
+        }
+        if input.control_down() && input.key_pressed(KeyCode::KeyD) {
+            if let Some(id) = self.editor.selected() {
+                self.drag = None;
+                self.error = self.editor.apply(Command::Duplicate { id }).err();
             }
         }
 
@@ -318,9 +413,12 @@ impl Player {
                     parent_inverse,
                 });
             } else {
-                let picked = viewport::pick(vp, size, &evaluated, pointer, |id| {
-                    self.models.get(id).map(|model| model.bounds)
-                });
+                let picked =
+                    viewport::pick(vp, size, &evaluated, pointer, |id, origin, displacement| {
+                        self.models
+                            .get(id)
+                            .and_then(|model| model.picker.hit(origin, displacement))
+                    });
                 let _ = self.editor.select(picked);
             }
         }
@@ -332,17 +430,22 @@ impl Player {
             match self.gizmo {
                 Gizmo::Move => {
                     let delta = drag.parent_inverse.transform_vector3(
-                        drag.handle.world_axis * step / drag.handle.pixels_per_unit,
+                        drag.handle.world_axis
+                            * self
+                                .snapping
+                                .delta(Gizmo::Move, step / drag.handle.pixels_per_unit),
                     );
                     transform.position = (Vec3::from(transform.position) + delta).to_array();
                 }
                 Gizmo::Rotate => {
-                    transform.rotation[axis] =
-                        (transform.rotation[axis] + step * 0.9).rem_euclid(360.0)
+                    transform.rotation[axis] += self.snapping.delta(Gizmo::Rotate, step * 0.9)
                 }
                 Gizmo::Scale => {
-                    transform.scale[axis] =
-                        (transform.scale[axis] * (step * 0.013).exp()).clamp(0.01, 1000.0)
+                    let original = transform.scale[axis];
+                    let target = (original * (step * 0.013).exp()).clamp(0.01, 1000.0);
+                    transform.scale[axis] = (original
+                        + self.snapping.delta(Gizmo::Scale, target - original))
+                    .clamp(0.01, 1000.0)
                 }
             }
             if transform.validate().is_ok() {
@@ -405,7 +508,7 @@ impl Game for Player {
     }
 
     fn continuous_redraw(&self) -> bool {
-        self.playing || self.drag.is_some()
+        self.playing || self.drag.is_some() || self.profiling
     }
 
     fn on_event(&mut self, event: &WindowEvent) -> bool {
@@ -417,7 +520,10 @@ impl Game for Player {
 
     fn on_update(&mut self, ctx: &mut FrameCtx<'_>) {
         if self.model_revision != Some(self.editor.revision()) {
-            if let Err(error) = self.models.sync(self.editor.project(), ctx.renderer) {
+            if let Err(error) =
+                self.models
+                    .sync(self.editor.project(), ctx.renderer, self.authoring)
+            {
                 self.error = Some(error);
             }
             self.model_revision = Some(self.editor.revision());
@@ -441,6 +547,9 @@ impl Game for Player {
         self.rays_active = ctx.renderer.stats().ray_shadows_active;
         ctx.renderer
             .set_ray_traced_shadows(self.editor.project().ray_traced_shadows);
+        ctx.renderer
+            .set_spatial_antialiasing(self.editor.project().spatial_antialiasing);
+        self.antialiasing_active = ctx.renderer.spatial_antialiasing();
         let evaluated = self.editor.project().evaluate(scene, &world, self.time);
         let camera = self.camera(size, &evaluated);
         ctx.renderer.set_camera3d(&camera);
@@ -502,6 +611,16 @@ impl Game for Player {
                     self.viewport
                         .draw_outline(ctx.renderer, vp, size, matrix, mesh.shape);
                 }
+                if let Some(model) = item.components.model.and_then(|id| self.models.get(id)) {
+                    self.viewport.draw_bounds(
+                        ctx.renderer,
+                        vp,
+                        size,
+                        matrix,
+                        model.bounds.0,
+                        model.bounds.1,
+                    );
+                }
                 self.handles = self
                     .viewport
                     .draw_gizmo(ctx.renderer, vp, size, matrix, self.gizmo);
@@ -520,6 +639,9 @@ impl Game for Player {
                 "dragging": self.drag.is_some(), "time": self.time, "error": self.error,
                 "objects": self.editor.scene().entities.len(), "handles": self.handles,
                 "surface": self.surface, "rendered": self.rendered, "ray_shadows_active": self.rays_active,
+                "spatial_antialiasing_active": self.antialiasing_active,
+                "snapping": self.snapping, "profiling": self.profiling,
+                "view_target": self.target.to_array(), "view_angles": [self.yaw,self.pitch], "view_distance":self.distance,
             }),
         )
     }
@@ -604,5 +726,35 @@ fn main() -> std::process::ExitCode {
             eprintln!("Aurora scene: {error}");
             std::process::ExitCode::FAILURE
         }
+    }
+}
+
+#[cfg(test)]
+mod snap_tests {
+    use super::*;
+
+    #[test]
+    fn snaps_displacements_without_shifting_an_off_grid_origin() {
+        let snapped = Snapping {
+            enabled: true,
+            ..Snapping::default()
+        };
+        assert_eq!(snapped.delta(Gizmo::Move, 0.12), 0.0);
+        assert_eq!(snapped.delta(Gizmo::Move, -0.76), -1.0);
+        assert_eq!(snapped.delta(Gizmo::Rotate, 17.0), 15.0);
+        assert!((snapped.delta(Gizmo::Scale, 0.27) - 0.3).abs() < 1e-6);
+        assert_eq!(Snapping::default().delta(Gizmo::Move, 0.12), 0.12);
+        assert!(Snapping {
+            movement: f32::NAN,
+            ..snapped
+        }
+        .validate()
+        .is_err());
+        assert!(Snapping {
+            rotation: 0.,
+            ..snapped
+        }
+        .validate()
+        .is_err());
     }
 }
