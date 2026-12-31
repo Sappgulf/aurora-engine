@@ -1,5 +1,6 @@
 import React, { useEffect, useRef, useState } from "react";
 
+import { Toggle } from "./fields.jsx";
 import { LIMIT, cameraView, captureKey, comparisonWarning, summarize, timingReport } from "./timing.mjs";
 export { summarize };
 const TIMEOUT = 15000;
@@ -36,6 +37,11 @@ export function Profiler({ childWindow, active, status, download, adaptive, setA
       setRows([...current.current]);
       setMessage(reason);
       setRecording(false);
+    }
+    // Undo or a pending project edit may change detail while the toggle is locked.
+    if (current.current.length && current.current[0].adaptive_detail !== adaptive) {
+      finish("Adaptive detail changed. Capture stopped.");
+      return;
     }
     function tick() {
       if (finished) return;
@@ -76,7 +82,7 @@ export function Profiler({ childWindow, active, status, download, adaptive, setA
       document.removeEventListener("visibilitychange", hidden);
       child.auroraGame?.("profile", "false");
     };
-  }, [recording, active]);
+  }, [recording, active, adaptive]);
   useEffect(() => {
     if (!active && recording) {
       setRows([...current.current]);
@@ -124,8 +130,8 @@ export function Profiler({ childWindow, active, status, download, adaptive, setA
       }}>Restore baseline camera</button>}
       <small>{message}</small>
       <label className="detail-toggle">
-        <input type="checkbox" checked={Boolean(adaptive)} disabled={!setAdaptive || recording}
-          onChange={event=>setAdaptive(event.target.checked)}/>
+        <Toggle value={Boolean(adaptive)} disabled={!setAdaptive || recording}
+          error={status?.error} change={setAdaptive}/>
         Adaptive detail
       </label>
       <small>Project setting · Uses simpler spheres, rings and capsules when small on screen.</small>

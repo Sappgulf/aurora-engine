@@ -799,7 +799,9 @@ test("adaptive detail is reversible and profiler reports captured geometry", asy
   await toggle.check();
   await expect.poll(async () => (await readProject(page)).adaptive_detail).toBe(true);
   await page.getByRole("button",{name:"Capture 120 frames"}).click();
+  await expect(toggle).toBeDisabled();
   await expect(page.getByText("Capture complete.",{exact:true})).toBeVisible({timeout:16000});
+  await expect(toggle).toBeEnabled();
   await expect(page.locator(".detail-report")).toContainText("Adaptive");
   await page.getByRole("button",{name:"Set baseline"}).click();
   await page.getByRole("button",{name:"Restore baseline camera"}).click();
