@@ -1,10 +1,14 @@
 import { inspectScene } from "./audit.mjs";
-import React, { useEffect, useRef, useState } from "react";
+import { findObjects, indexObjects } from "./search.mjs";
+import React, { useEffect, useMemo, useRef, useState } from "react";
 import { Icon } from "./icons.jsx";
 
 function Dialog({ title, close, children }) {
   const element = useRef(null);
-  useEffect(() => { element.current.showModal(); }, []);
+  useEffect(() => {
+    element.current.showModal();
+    element.current.querySelector("[data-initial-focus]")?.focus();
+  }, []);
   return <dialog ref={element} className="dialog" aria-label={title} onClose={close}
     onClick={(event) => { if (event.target === element.current) element.current.close(); }}>
     <header><h2>{title}</h2><button type="button" className="icon-button" aria-label="Close" onClick={() => element.current.close()}><Icon name="close"/></button></header>
@@ -50,6 +54,7 @@ export function AgentsDialog({ state, close }) {
 
 const modifier = /Mac|iPhone|iPad/.test(navigator.platform) ? "⌘" : "Ctrl+";
 const shortcuts = [
+  [`${modifier}K`, "Find an object across scenes and prefabs"],
   ["W / E / R", "Move, rotate, or scale"], ["F", "Frame the selection"], ["Delete", "Delete the selection"],
   [`${modifier}D`, "Duplicate with children"], [`${modifier}Z / ⇧${modifier}Z`, "Undo or redo"], [`${modifier}S`, "Save the project"],
   ["Right-drag", "Orbit"], ["Middle-drag or ⇧ right-drag", "Pan"], ["Scroll", "Zoom"], ["Esc", "Cancel a drag, stop Play, or restore panels"], ["In Play: WASD, Space", "Move and jump"], ["In Play: F", "Use a switch or door"], ["In Play: P / M", "Pause, or mute"], ["In Play: drag or Q / E", "Look around"], ["In Play: R", "Restart"], ["?", "Show this list"],
@@ -91,11 +96,11 @@ export function AuditDialog({ project, uses, close, visit, assets, disabled }) {
 }
 
 const tour = [
-  ["hierarchy", "Find an object", "Filter the hierarchy by name. Select an object and press F in the viewport to frame it."],
+  ["hierarchy", "Find an object", "Use Find object in the project menu to search every scene and prefab. Press Enter to frame a match."],
   ["inspector", "Adjust the transform", "Link axes to keep proportions. Copy a transform, select another object, then choose which values to paste."],
   ["assets", "Check dependencies", "Open the direct use count for a model or sound to find the scene or prefab that uses it."],
-  ["playtest", "Test the level", "In a scene with a player, run bots. Check the heatmap and replay the best run before changing the level."],
-  ["profile", "Measure performance", "Capture 120 frames. Compare the median with the 95th percentile to spot slow frames."],
+  ["playtest", "Test the level", "Run bots and inspect the heatmap. Change the seed for another route or keep it to compare edits."],
+  ["profile", "Measure performance", "Capture 120 frames, set a baseline and measure again after one change. Compare the median and 95th percentile."],
   ["audit", "Review before export", "Confirm the startup scene and inspect win conditions. Save the project before exporting a playable build."],
 ];
 
@@ -106,5 +111,47 @@ export function TourDialog({ close, visit }) {
       <li key={id}><button type="button" onClick={() => visit(id)}>
         <strong>{title}</strong><span>{description}</span>
       </button></li>)}</ol>
+  </Dialog>;
+}
+
+export function FindDialog({ project, current, close, reveal, disabled }) {
+  const [query, setQuery] = useState("");
+  const [cursor, setCursor] = useState(0);
+  const [limit, setLimit] = useState(40);
+  const entries = useMemo(() => indexObjects(project), [project]);
+  const matches = useMemo(() => findObjects(entries, query, current), [entries, query, current]);
+  const visible = matches.slice(0, limit);
+  const active = Math.min(cursor, visible.length - 1);
+  const selected = useRef(null);
+  useEffect(() => { selected.current?.scrollIntoView({ block: "nearest" }); }, [active, query]);
+  function navigate(event) {
+    if (event.nativeEvent.isComposing || disabled || !visible.length) return;
+    if (event.key === "Enter") {
+      event.preventDefault();
+      reveal(visible[active]);
+    } else if (event.key === "ArrowDown" || event.key === "ArrowUp") {
+      event.preventDefault();
+      const next = Math.max(0, Math.min(matches.length - 1, active + (event.key === "ArrowDown" ? 1 : -1)));
+      if (next >= limit) setLimit(limit + 40);
+      setCursor(next);
+    }
+  }
+  return <Dialog title="Find object" close={close}>
+    <input role="combobox" data-initial-focus aria-label="Find object" aria-expanded="true"
+      aria-controls="object-matches" aria-autocomplete="list" aria-activedescendant={active >= 0 ? "match-" + visible[active].id : undefined}
+      placeholder="Name, scene, component or #ID" value={query} onKeyDown={navigate}
+      onChange={event => { setQuery(event.target.value); setCursor(0); setLimit(40); }}/>
+    <small aria-live="polite">{disabled ? "Stop Play to jump to an object." : matches.length
+      ? `${matches.length} ${matches.length === 1 ? "match" : "matches"} · ↑ ↓ to navigate · Enter to frame`
+      : "No matches. Try a component such as camera or light."}</small>
+    <ul id="object-matches" role="listbox" aria-label="Matching objects" className="find-list">
+      {visible.map((item, index) => <li key={item.id} id={"match-" + item.id} role="option"
+        ref={index === active ? selected : null} aria-selected={index === active} aria-disabled={disabled}
+        onClick={() => { if (!disabled) reveal(item); }}>
+        <strong>{item.name}</strong><small>#{item.id}</small>
+        <span>{item.kind} · {item.path}{item.tags && " · " + item.tags}</span>
+      </li>)}
+    </ul>
+    {matches.length > limit && <button type="button" className="find-more" onClick={() => setLimit(limit + 40)}>Show more matches</button>}
   </Dialog>;
 }

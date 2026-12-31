@@ -3,7 +3,7 @@ import { createRoot } from "react-dom/client";
 import { connectAgents } from "./agent.js";
 import { importModel, importSound, keepUnreadableDraft, loadDraft, saveDraft } from "./assets.js";
 import { assetReferences, inspectScene, checkImport } from "./audit.mjs";
-import { AgentsDialog, AuditDialog, ShortcutsDialog, TourDialog } from "./dialogs.jsx";
+import { AgentsDialog, AuditDialog, FindDialog, ShortcutsDialog, TourDialog } from "./dialogs.jsx";
 import { ColorField, Field, Toggle, VectorField } from "./fields.jsx";
 import { componentNames, defaults, gameplay, looks, shapeNames, studioLook } from "./catalog.js";
 import { BrushBar, ComponentFields, newLandscape } from "./components.jsx";
@@ -71,6 +71,13 @@ function SceneSettings({ scene, edit, disabled }) {
       <p className="empty">Select an object to edit it.</p>
     </div>
   </aside>;
+}
+
+function findShortcut(event) {
+  if (!(event.metaKey || event.ctrlKey) || event.key.toLowerCase() !== "k") return false;
+  event.preventDefault();
+  if (!event.repeat) window.auroraMenu?.("find");
+  return true;
 }
 
 function SceneTree({ objects, selected, choose, disabled, query = "" }) {
@@ -383,6 +390,7 @@ function EditorApp() {
 
   useEffect(() => {
     const onKey = (event) => {
+      if (findShortcut(event)) return;
       if ((event.metaKey || event.ctrlKey) && event.key.toLowerCase() === "s") {
         event.preventDefault();
         commands.current.save?.();
@@ -526,6 +534,7 @@ function EditorApp() {
     export_page: () => exportScene("page"),
     import: () => { if (!editingDisabled) assetInput.current.click(); },
     import_sound: () => { if (!editingDisabled) soundInput.current.click(); },
+    find: () => { if (project && !dialog) { setMenu(null); setDialog("find"); } },
     tour: () => { setMenu(null); setDialog("tour"); },
     audit: () => { if (project) { setMenu(null); setDialog("audit"); } },
     play: () => { if (project) send("play"); },
@@ -554,6 +563,7 @@ function EditorApp() {
           <button type="button" disabled={editingDisabled} onClick={() => ask("Project name", project.name, (name) => edit("name_project", { name }))}>Rename project</button>
           <button type="button" disabled={editingDisabled} onClick={() => { setMenu(null); fileInput.current.click(); }}>Open project…</button>
           <button type="button" disabled={!project} onClick={saveProject}>Save project</button>
+          <button type="button" disabled={!project} onClick={commands.current.find}>Find object…</button>
           <button type="button" disabled={!project} onClick={commands.current.tour}>Editor tour…</button>
           <button type="button" disabled={!project} onClick={commands.current.audit}>Project audit…</button>
           <button type="button" disabled={editingDisabled} onClick={() => { setMenu(null); commands.current.new(); }}>New project</button>
@@ -653,6 +663,7 @@ function EditorApp() {
           <iframe ref={frame} src="/player/?editor=1" title="Aurora 3D viewport" onLoad={({currentTarget}) => {
             // Keyboard events do not bubble out of the WebGPU iframe.
             currentTarget.contentWindow.addEventListener("keydown", event => {
+              if (findShortcut(event)) return;
               if (event.key === "Escape") {
                 setWideView(false);
                 if (JSON.parse(currentTarget.contentWindow.auroraState?.() || "null")?.playing) commands.current.play();
@@ -741,8 +752,10 @@ function EditorApp() {
                   : <span>No references. Safe to delete.</span>}</div>}
               </article>;
             })}
-          </div> : shelf === "playtest" ? <Playtest report={status?.bots} send={send} disabled={locked} hasPlayer={hasPlayer}
-            reveal={(id) => send("reveal", [scene.id, id])} /> : <Profiler childWindow={() => frame.current?.contentWindow} active={!wideView} status={status}/>}
+          </div> : shelf === "playtest" ? <Playtest download={download} report={status?.bots} send={send} disabled={locked} hasPlayer={hasPlayer}
+            reveal={(id) => send("reveal", [scene.id, id])} /> : null}
+          <Profiler childWindow={() => frame.current?.contentWindow} active={shelf === "profile" && !wideView}
+            status={status} download={download}/>
         </section>
       </main>
 
@@ -763,6 +776,13 @@ function EditorApp() {
       </div>}
       <span role="status" className={classNames(status?.error && "error")}>{status?.error || notice || (status?.playing ? "Playing" : "")}</span>
     </footer>
+    {dialog === "find" && project && <FindDialog project={project} current={scene?.id} disabled={editingDisabled}
+      close={() => setDialog(null)} reveal={item => {
+        setDialog(null);
+        setWideView(false);
+        send("reveal", [item.scene, item.id]);
+        requestAnimationFrame(() => frame.current?.contentDocument?.querySelector("canvas")?.focus());
+      }} />}
     {dialog === "tour" && <TourDialog close={() => setDialog(null)} visit={panel => {
       if (panel === "audit") { setDialog("audit"); return; }
       setDialog(null);

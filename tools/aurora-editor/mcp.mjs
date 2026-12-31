@@ -561,9 +561,14 @@ const tools = {
   },
   run_bots: {
     description: "Have bots explore the open scene to find out whether it can be finished, what is never reached, and where players die. Far more thorough than playing it yourself. Leaves a heatmap in the editor, shown in the returned picture. Uses the scene as it is now, so run it again after changes.",
-    input: object({ minutes: number("Simulated minutes to play, default 10. Use 30 or more for long levels.", .5, 60) }),
-    run: async ({ minutes = 10 }) => {
-      await command("bots", { minutes });
+    input: object({
+      minutes: number("Simulated minutes to play, default 10. Use 30 or more for long levels.", .5, 60),
+      seed: { type: "integer", minimum: 1, maximum: 65535, description: "Initial random seed, default 1. Change it to try another route. Outcomes can vary even with the same seed." },
+    }),
+    run: async ({ minutes = 10, seed = 1 }) => {
+      if (!Number.isInteger(seed) || seed < 1 || seed > 65535) throw new Error("Use a whole seed from 1 to 65535.");
+      if (!Number.isFinite(minutes) || minutes < .5 || minutes > 60) throw new Error("Use 0.5 to 60 simulated minutes.");
+      await command("bots", { minutes, seed });
       const deadline = Date.now() + 240_000;
       let report;
       do {

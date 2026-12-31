@@ -669,3 +669,35 @@ test("editor tour and audit reveal the playable sample's player without editing 
   await expect.poll(async () => (await readSelected(page))?.name).toBe("Explorer");
   expect(await readProject(page)).toEqual(before);
 });
+
+test("find an object from the viewport and configure a seeded playtest", async ({ page }) => {
+  await ready(page);
+  await page.locator(".project-button").click();
+  page.once("dialog", dialog => dialog.accept());
+  await page.getByRole("button", {name: "Open playable sample"}).click();
+  await expect(page.locator(".project-button")).toContainText("Lost Beacon");
+  const revision = (await readState(page)).revision;
+  const canvas = page.frameLocator("iframe").locator("canvas");
+  await canvas.press("Control+k");
+  const input = page.getByRole("combobox", { name: "Find object" });
+  await expect(input).toBeFocused();
+  await input.fill("no match exists");
+  await expect(page.getByText(/No matches\. Try/)).toBeVisible();
+  await input.fill("beacon goal");
+  await input.press("Enter");
+  await expect.poll(async () => (await readSelected(page))?.name).toBe("Finish");
+  await expect(canvas).toBeFocused();
+  await page.getByRole("button", { name: "Playtest", exact: true }).click();
+  const seed = page.getByRole("spinbutton", { name: "Seed", exact: true });
+  await seed.fill("0");
+  const run = page.getByRole("button", { name: "Run bots" });
+  await expect(run).toBeDisabled();
+  await seed.fill("3");
+  await page.getByRole("button", { name: "Next seed" }).click();
+  await expect(seed).toHaveValue("4");
+  await run.click();
+  await expect.poll(async () => (await readState(page)).bots?.seed).toBe(4);
+  await page.locator(".playtest").getByRole("button", {name: "Stop", exact: true}).click();
+  await expect.poll(async () => (await readState(page)).bots).toBeNull();
+  expect((await readState(page)).revision).toBe(revision);
+});

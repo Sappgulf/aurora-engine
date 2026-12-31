@@ -79,6 +79,11 @@ test("MCP server speaks the protocol and explains a missing editor", async (t) =
     // Clients may run read-only tools without asking, so none may write files.
     if (tool.annotations.readOnlyHint) assert.equal(tool.inputSchema.properties.path, undefined, tool.name);
   }
+  for (const seed of [0, 1.5, 65536]) {
+    const result = (await ask(100 + Math.floor(seed), "tools/call", { name: "run_bots", arguments: { seed } })).result;
+    assert.equal(result.isError, true);
+    assert.match(result.content[0].text, /seed/);
+  }
   const missing = (await ask(3, "tools/call", { name: "get_project", arguments: {} })).result;
   assert.equal(missing.isError, true);
   assert.match(missing.content[0].text, /open_editor/);

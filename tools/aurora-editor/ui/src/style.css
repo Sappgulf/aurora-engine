@@ -304,3 +304,27 @@ ul {padding:0;list-style:none}
 .tour-steps button {width:100%;white-space:normal;display:grid;justify-content:stretch;text-align:left;gap:2px;padding:8px;min-height:44px}
 .tour-steps span {color:var(--quiet);line-height:1.45}
 .toolbar-menu > .menu {max-height:calc(100dvh - 120px);overflow-y:auto}
+
+.dialog-body:has(.find-list) {grid-template-columns:minmax(0,1fr);gap:8px}
+.dialog-body [role=combobox],.find-more {min-height:44px}
+.find-list {max-height:min(46dvh,390px);overflow:auto;overscroll-behavior:contain}
+.find-list li {min-height:48px;padding:7px 10px;display:grid;grid-template-columns:minmax(0,1fr) auto;gap:3px 10px;cursor:pointer;border-radius:4px}
+.find-list li:hover {background:var(--line)}
+.find-list [aria-selected=true] {background:var(--selection);box-shadow:inset 3px 0 var(--accent)}
+.find-list [aria-disabled=true] {cursor:default;opacity:.6}
+.find-list strong {color:#eef1f6;font-weight:550;overflow-wrap:anywhere}
+.find-list span {grid-column:1/-1;font-size:11px;overflow-wrap:anywhere}
+.find-list small {font-variant-numeric:tabular-nums;color:var(--accent)}
+
+.profile-heading,.capture-actions {display:flex;flex-wrap:wrap;gap:4px}
+.capture-actions button {font-size:11px;min-height:26px;padding:3px 6px;border-color:var(--line);color:var(--accent)}
+.profile-delta {display:block;color:var(--accent);margin-top:2px}
+@media (pointer:coarse),(max-width:760px) {
+  .capture-actions button {min-height:44px}
+}
+.playtest-buttons label {display:flex;align-items:center;gap:6px}
+.playtest-buttons input {width:86px;font-variant-numeric:tabular-nums}
+.playtest-buttons input[aria-invalid=true] {border-color:#e5aba6}
+@media (pointer:coarse),(max-width:760px) {
+  .playtest-buttons :is(input,select,button) {min-height:44px}
+}

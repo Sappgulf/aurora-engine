@@ -161,6 +161,10 @@ npm run editor
 Open `http://127.0.0.1:43128/` in a WebGPU browser. Use **W**, **E**, or **R**
 in the viewport for move, rotate, or scale. Drag a highlighted axis or ring,
 right-drag to orbit, scroll to zoom, and press **F** to frame a selection.
+**Find object** (⌘K on Mac, Ctrl+K elsewhere) searches across scenes and
+prefabs. Combine words from names, parents and components, or enter a precise
+ID such as `#85`. Use the arrow keys and Enter to select and frame a match.
+
 The Inspector offers numeric transforms and editable Mesh, Directional light,
 Camera, and Spin components. Every object has a transform. The player uses the
 first authored camera and directional light in the active scene when present.
@@ -257,6 +261,19 @@ selects its instance. The audit checks structure, not whether a player can win.
 **Library → Playtest** sends bots through the scene. They report whether it can
 be finished, what was never reached, and where players die, with a heatmap in
 the viewport. A scene bots cannot finish may still be possible for a person.
+Seeds from 1 to 65535 control the initial random sequence. Results can
+vary even with the same seed. **Watch best run** plays recorded inputs.
+**Next seed** changes the starting sequence. The default is 1. **Save report** exports the results as JSON. For a longer
+Lost Beacon test, choose 40 minutes and seed 4.
+
+**Library → Profiler** measures observed frame intervals. Capture 120 frames,
+choose **Set baseline**, change a setting, and capture again. The dotted line
+shows the baseline. Negative median or 95th-percentile differences mean shorter
+frame times. Keep the camera and viewport size consistent. Changing the scene,
+project revision or render resolution during sampling ends the capture.
+**Save JSON** includes the observed frames and any baseline. Partial captures
+can be saved but cannot become a baseline. Captures stay in the editor window
+when switching panels and disappear when the window reloads.
 
 **Export → Single web page** makes one `.html` file that contains the whole
 game. Send it to someone or put it on any web host; it needs a WebGPU browser.

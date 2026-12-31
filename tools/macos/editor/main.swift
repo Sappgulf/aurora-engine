@@ -285,7 +285,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             $0.addItem(withTitle: "Paste", action: #selector(NSText.paste(_:)), keyEquivalent: "v")
             $0.addItem(withTitle: "Select All", action: #selector(NSText.selectAll(_:)), keyEquivalent: "a")
         }
-        menu("Scene") { command($0, "Play or Stop", "play", "p") }
+        menu("Scene") {
+            command($0, "Find Object…", "find", "k")
+            command($0, "Play or Stop", "play", "p")
+        }
         menu("Window") {
             $0.addItem(withTitle: "Minimize", action: #selector(NSWindow.performMiniaturize(_:)), keyEquivalent: "m")
             $0.addItem(withTitle: "Enter Full Screen", action: #selector(NSWindow.toggleFullScreen(_:)), keyEquivalent: "f").keyEquivalentModifierMask = [.command, .control]

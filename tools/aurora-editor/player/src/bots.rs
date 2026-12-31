@@ -13,7 +13,7 @@ const FRAME_MS: f64 = 9.0;
 const CELL: f32 = 1.5;
 const MAX_LEGS: usize = 40_000;
 
-/// Repeatable random numbers, so a report can be reproduced.
+/// Repeatable random numbers. The simulation can still diverge between runs.
 struct Dice(u64);
 
 impl Dice {
@@ -74,6 +74,7 @@ struct Target {
 pub struct Bots {
     revision: u64,
     scene: Id,
+    seed: u16,
     dice: Dice,
     /// Simulated seconds to spend.
     budget: f32,
@@ -106,7 +107,10 @@ fn cell(at: Vec3) -> [i32; 3] {
 }
 
 impl Bots {
-    pub fn new(player: &Player, minutes: f32) -> Result<Self, String> {
+    pub fn new(player: &Player, minutes: f32, seed: u16) -> Result<Self, String> {
+        if seed == 0 {
+            return Err("Bot seed must be between 1 and 65535".into());
+        }
         let editor = &player.editor;
         let scene = editor.scene();
         let world = scene.world_transforms(0.0, None);
@@ -161,7 +165,8 @@ impl Bots {
             cycle,
             revision: editor.revision(),
             scene: scene.id,
-            dice: Dice(0x9E37_79B9_7F4A_7C15),
+            seed,
+            dice: Dice(u64::from(seed).wrapping_mul(0x9E37_79B9_7F4A_7C15)),
             budget: minutes * 60.0,
             spent: 0.0,
             // Copies of big scenes take more memory, so keep fewer of them.
@@ -486,7 +491,7 @@ impl Bots {
         let round = |v: f32| (v * 10.0).round() / 10.0;
         json!({
             "running": self.running(), "progress": (self.spent / self.budget).min(1.0),
-            "minutes": round(self.spent / 60.0), "runs": self.runs,
+            "minutes": round(self.spent / 60.0), "runs": self.runs, "seed": self.seed,
             "has_goal": has_goal,
             "finished": self.finish.is_some(),
             "fastest_seconds": self.finish.map(|(_, seconds)| round(seconds)),
@@ -536,6 +541,7 @@ impl Bots {
 struct Request {
     /// Simulated minutes to explore. Starts a new test.
     minutes: Option<f32>,
+    seed: Option<u16>,
     watch: bool,
     visible: Option<bool>,
     clear: bool,
@@ -552,11 +558,12 @@ impl Player {
             if !(0.1..=60.0).contains(&minutes) {
                 return Err("Test between 0.1 and 60 simulated minutes".into());
             }
+            let bots = Bots::new(self, minutes, request.seed.unwrap_or(1))?;
             if self.playing {
                 self.reset_play();
                 self.playing = false;
             }
-            self.bots = Some(Bots::new(self, minutes)?);
+            self.bots = Some(bots);
         }
         if let Some(visible) = request.visible {
             self.bots.as_mut().ok_or("No playtest yet")?.visible = visible;
@@ -597,11 +604,33 @@ mod tests {
     fn test(entities: &[String], minutes: f32) -> (Player, Bots) {
         let project = scene(&entities.join(","));
         let player = Player::new(project, true);
-        let mut bots = Bots::new(&player, minutes).unwrap();
+        let mut bots = Bots::new(&player, minutes, 1).unwrap();
         while bots.running() {
             bots.work(&player.editor);
         }
         (player, bots)
+    }
+
+    #[test]
+    fn seeded_tests_repeat_and_invalid_requests_preserve_the_run() {
+        let mut player = Player::new(scene(&[ground(), hero([0.0, 1.0, 0.0])].join(",")), true);
+        let mut start = |args: Value| {
+            player.command_bots(&args).unwrap();
+            let bots = player.bots.as_mut().unwrap();
+            let seed = bots.report()["seed"].as_u64().unwrap();
+            (seed, bots.dice.roll(), bots.dice.roll())
+        };
+        let original = start(json!({"minutes":1}));
+        assert_eq!(original, start(json!({"minutes":1,"seed":1})));
+        let other = start(json!({"minutes":1,"seed":65535}));
+        assert_ne!(original.1, other.1);
+        assert_eq!(other, start(json!({"minutes":1,"seed":65535})));
+        for bad in [0, -1, 65536] {
+            assert!(player
+                .command_bots(&json!({"minutes":1,"seed":bad}))
+                .is_err());
+            assert_eq!(player.bots.as_ref().unwrap().seed, 65535);
+        }
     }
 
     #[test]
@@ -671,8 +700,7 @@ mod tests {
         let mut finished = 0;
         for seed in 1..=6 {
             let player = Player::new(Project::parse(&sample).unwrap(), true);
-            let mut bots = Bots::new(&player, 40.0).unwrap();
-            bots.dice = Dice(seed * 0x9E37_79B9_7F4A_7C15);
+            let mut bots = Bots::new(&player, 40.0, seed).unwrap();
             while bots.running() && bots.finish.is_none() {
                 bots.work(&player.editor);
             }

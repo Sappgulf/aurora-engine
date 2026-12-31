@@ -1,26 +1,37 @@
 import React, { useState } from "react";
 import { Icon } from "./icons.jsx";
 
-const seconds = (value) => value >= 60 ? `${Math.floor(value / 60)} min ${Math.round(value % 60)} s` : `${value.toFixed(1)} s`;
+const seconds = value => {
+  const whole = Math.round(value);
+  return value < 60 ? `${value.toFixed(1)} s` : `${Math.floor(whole / 60)} min ${whole % 60} s`;
+};
 
 /** Bots explore the scene and report what players would run into. */
-export function Playtest({ report, send, disabled, hasPlayer, reveal }) {
+export function Playtest({ report, send, disabled, hasPlayer, reveal, download }) {
   const [minutes, setMinutes] = useState(10);
+  const [seed, setSeed] = useState(String(report?.seed ?? 1));
+  const validSeed = Number.isInteger(Number(seed)) && Number(seed) > 0 && Number(seed) <= 65535;
   if (!hasPlayer) return <p className="empty">Add a Player to the scene. Bots can then try to finish it and show you where players get lost, stuck, or hurt.</p>;
   const tell = report && !report.running;
   return <div className="playtest">
     <div className="playtest-run">
-      <p>Bots explore the scene, try to finish it, and draw where they went.</p>
+      <div className="playtest-buttons">
+        <label>Seed <input type="number" min="1" max="65535" step="1" value={seed} disabled={disabled || report?.running}
+          aria-invalid={!validSeed} onChange={event => setSeed(event.target.value)} /></label>
+        <button type="button" disabled={disabled || report?.running} onClick={() => setSeed(String(validSeed ? Number(seed) % 65535 + 1 : 1))}>Next seed</button>
+      </div>
+      {validSeed ? <p>Change the seed to try another route. Results can vary even with the same seed.</p> : <p role="alert">Use a whole number from 1 to 65535.</p>}
       <div className="playtest-buttons">
         <select aria-label="How long bots play" value={minutes} disabled={disabled || report?.running} onChange={(event) => setMinutes(Number(event.target.value))}>
           <option value={3}>Quick: 3 minutes of play</option><option value={10}>Normal: 10 minutes of play</option><option value={40}>Thorough: 40 minutes of play</option></select>
         {report?.running
           ? <button type="button" onClick={() => send("bots", { clear: true })}><Icon name="stop" size={13}/> Stop</button>
-          : <button type="button" className="outline-accent" disabled={disabled} onClick={() => send("bots", { minutes })}><Icon name="play" size={13}/> Run bots</button>}
+          : <button type="button" className="outline-accent" disabled={disabled || !validSeed} onClick={() => send("bots", { minutes, seed: Number(seed) })}><Icon name="play" size={13}/> Run bots</button>}
       </div>
       {report?.running && <progress aria-label="Playtest progress" value={report.progress} max={1} />}
     </div>
     {report && <div className="playtest-report" aria-live="polite">
+      <p>Seed {report.seed} · {report.minutes} simulated min · {report.runs} attempts</p>
       <dl>
         <div><dt>Can it be finished?</dt><dd className={report.finished ? "good" : tell && report.has_goal ? "bad" : ""}>{
           report.finished ? `Yes, in ${seconds(report.fastest_seconds)}` : !report.has_goal ? "No goal in this scene" : tell ? "Not found" : "Trying…"}</dd></div>
@@ -30,10 +41,12 @@ export function Playtest({ report, send, disabled, hasPlayer, reveal }) {
       </dl>
       {tell && report.never_collected.length > 0 && <p>Never reached: {report.never_collected.slice(0, 6).map((item) =>
         <button key={item.id} type="button" className="text-button" onClick={() => reveal(item.id)}>{item.name}</button>)}</p>}
-      {tell && report.has_goal && !report.finished && <p>No bot reached the goal. It may be impossible, or need more time.</p>}
+      {tell && report.has_goal && !report.finished && <p>No bot reached the goal. Try another seed or a longer run.</p>}
       {report.danger.length > 0 && <p>Most dangerous: {report.danger.slice(0, 3).map(({ position, deaths }) => <button key={position.join()} type="button" className="text-button"
         onClick={() => send("view", { target: position, distance: 14 })}>{deaths} {deaths === 1 ? "death" : "deaths"} near {position.map(Math.round).join(", ")}</button>)}</p>}
       <div className="playtest-buttons">
+        {tell && <button type="button" className="outline-accent" onClick={() => download(
+          new Blob([JSON.stringify(report, null, 2)], {type:"application/json"}), `aurora-playtest-${report.seed}.json`)}>Save report</button>}
         <button type="button" className="outline-accent" disabled={disabled || !tell || !report.can_watch} onClick={() => send("bots", { watch: true })}>Watch best run</button>
         <button type="button" className="outline-accent" aria-pressed={report.visible} onClick={() => send("bots", { visible: !report.visible })}>Heatmap: {report.visible ? "On" : "Off"}</button>
       </div>
