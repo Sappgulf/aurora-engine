@@ -2,6 +2,8 @@ use super::*;
 use std::collections::VecDeque;
 
 const HISTORY_LIMIT: usize = 80;
+// Snapshot transforms are cheap; large reimports must not pin 80 old model payloads.
+const HISTORY_ASSET_BUDGET: usize = 96 * 1024 * 1024;
 
 #[derive(Clone, Debug, Deserialize)]
 #[serde(tag = "op", rename_all = "snake_case", deny_unknown_fields)]
@@ -17,6 +19,21 @@ pub enum Command {
     },
     RemoveScene,
     SetStartup,
+    SetRenderScale {
+        scale: f32,
+    },
+    SetRayTracedShadows {
+        enabled: bool,
+    },
+    RemoveModel {
+        asset: Id,
+    },
+    AddModel {
+        asset: Id,
+    },
+    DetachPrefab {
+        id: Id,
+    },
     Add {
         name: String,
         parent: Option<Id>,
@@ -93,7 +110,8 @@ impl Editor {
     pub fn scene(&self) -> &Scene {
         self.project()
             .scene(self.current.scene)
-            .expect("valid scene")
+            .or_else(|| self.project().prefab(self.current.scene))
+            .expect("valid scene or prefab")
     }
     pub fn selected(&self) -> Option<Id> {
         self.current.selected
@@ -122,6 +140,52 @@ impl Editor {
         Ok(())
     }
 
+    pub fn edit_prefab(&mut self, id: Id) -> Result<(), String> {
+        self.project().prefab(id).ok_or("Prefab not found")?;
+        self.current.scene = id;
+        self.current.selected = self
+            .scene()
+            .entities
+            .iter()
+            .find(|item| item.parent.is_none())
+            .map(|item| item.id);
+        Ok(())
+    }
+
+    pub fn import_model(&mut self, name: String, data: Arc<str>) -> Result<(), String> {
+        let mut candidate = self.current.clone();
+        let id = candidate.project.allocate()?;
+        candidate.project.assets.push(ModelAsset { id, name, data });
+        candidate.edit(Command::AddModel { asset: id })?;
+        self.apply_snapshot(candidate)
+    }
+
+    /// Update model content without creating entities, altering references, or moving selection.
+    /// The player validates the portable glTF before passing the bytes into this transaction.
+    pub fn reimport_model(&mut self, id: Id, data: Arc<str>) -> Result<(), String> {
+        let mut candidate = self.current.clone();
+        let asset = candidate
+            .project
+            .assets
+            .iter_mut()
+            .find(|a| a.id == id)
+            .ok_or("Model not found")?;
+        asset.data = data;
+        self.apply_snapshot(candidate)
+    }
+
+    /// Open an exact asset usage atomically, including a node inside a prefab source.
+    pub fn reveal(&mut self, scene: Id, entity: Id) -> Result<(), String> {
+        self.project()
+            .scene(scene)
+            .or_else(|| self.project().prefab(scene))
+            .and_then(|s| s.entity(entity))
+            .ok_or("Object no longer exists in this scene or prefab")?;
+        self.current.scene = scene;
+        self.current.selected = Some(entity);
+        Ok(())
+    }
+
     pub fn select(&mut self, id: Option<Id>) -> Result<(), String> {
         if id.is_some_and(|id| self.scene().entity(id).is_none()) {
             return Err("Object not found".to_owned());
@@ -133,6 +197,10 @@ impl Editor {
     pub fn apply(&mut self, command: Command) -> Result<(), String> {
         let mut candidate = self.current.clone();
         candidate.edit(command)?;
+        self.apply_snapshot(candidate)
+    }
+
+    fn apply_snapshot(&mut self, candidate: Snapshot) -> Result<(), String> {
         candidate.project.validate()?;
         if candidate != self.current {
             let previous = std::mem::replace(&mut self.current, candidate);
@@ -168,6 +236,30 @@ impl Editor {
             self.undo.pop_front();
         }
         self.undo.push_back(snapshot);
+        self.trim_asset_history(HISTORY_ASSET_BUDGET);
+    }
+
+    fn trim_asset_history(&mut self, budget: usize) {
+        // Count shared buffers once, newest first. A transform-only edit shares
+        // its Arc with the live document and costs no extra asset memory.
+        let mut seen = std::collections::HashSet::new();
+        let mut bytes = 0;
+        for asset in &self.current.project.assets {
+            seen.insert(asset.data.as_ptr());
+        }
+        let mut keep = 0;
+        for snapshot in self.undo.iter().rev() {
+            for asset in &snapshot.project.assets {
+                if seen.insert(asset.data.as_ptr()) {
+                    bytes += asset.data.len();
+                }
+            }
+            if bytes > budget {
+                break;
+            }
+            keep += 1;
+        }
+        self.undo.drain(..self.undo.len() - keep);
     }
 }
 
@@ -176,8 +268,9 @@ impl Snapshot {
         self.project
             .scenes
             .iter_mut()
+            .chain(&mut self.project.prefabs)
             .find(|scene| scene.id == self.scene)
-            .expect("valid scene")
+            .expect("valid scene or prefab")
     }
 
     fn entity_mut(&mut self, id: Id) -> Result<&mut Entity, String> {
@@ -226,6 +319,9 @@ impl Snapshot {
             }
             Command::RenameScene { name } => self.scene_mut().name = name,
             Command::RemoveScene => {
+                if self.project.scene(self.scene).is_none() {
+                    return Err("Return to a scene before deleting it".into());
+                }
                 if self.project.scenes.len() == 1 {
                     return Err("Keep at least one scene".into());
                 }
@@ -237,6 +333,59 @@ impl Snapshot {
                 self.selected = None;
             }
             Command::SetStartup => self.project.startup = self.scene,
+            Command::SetRenderScale { scale } => self.project.render_scale = scale,
+            Command::SetRayTracedShadows { enabled } => self.project.ray_traced_shadows = enabled,
+            Command::RemoveModel { asset } => {
+                if self
+                    .project
+                    .scenes
+                    .iter()
+                    .chain(&self.project.prefabs)
+                    .flat_map(|scene| &scene.entities)
+                    .any(|item| item.components.model == Some(asset))
+                {
+                    return Err("Remove this model from scenes and prefab sources before deleting the asset".into());
+                }
+                let count = self.project.assets.len();
+                self.project.assets.retain(|item| item.id != asset);
+                if self.project.assets.len() == count {
+                    return Err("Model not found".into());
+                }
+            }
+            Command::AddModel { asset } => {
+                let name = self
+                    .project
+                    .assets
+                    .iter()
+                    .find(|item| item.id == asset)
+                    .ok_or("Model not found")?
+                    .name
+                    .clone();
+                let id = self.project.allocate()?;
+                let mut item = Entity::new(id, name);
+                if let Some(prefab) = self.project.prefab(self.scene) {
+                    item.parent = prefab
+                        .entities
+                        .iter()
+                        .find(|entity| entity.parent.is_none())
+                        .map(|entity| entity.id);
+                }
+                item.components.model = Some(asset);
+                self.scene_mut().entities.push(item);
+                self.selected = Some(id);
+            }
+            Command::DetachPrefab { id } => {
+                let prefab = self.entity_mut(id)?.prefab.ok_or("Object is not linked")?;
+                let source = self
+                    .project
+                    .prefab(prefab)
+                    .ok_or("Prefab not found")?
+                    .entities
+                    .clone();
+                let content = self.copy_tree(&source, Some(id))?;
+                self.entity_mut(id)?.prefab = None;
+                self.scene_mut().entities.extend(content);
+            }
             Command::Add {
                 name,
                 parent,
@@ -278,6 +427,9 @@ impl Snapshot {
                     .filter(|item| ids.contains(&item.id))
                     .cloned()
                     .collect();
+                if sources.iter().any(|item| item.prefab.is_some()) {
+                    return Err("Make linked objects unique before saving a nested prefab".into());
+                }
                 let entities = self.copy_tree(&sources, None)?;
                 let id = self.project.allocate()?;
                 self.project.prefabs.push(Prefab { id, name, entities });
@@ -287,30 +439,44 @@ impl Snapshot {
                 parent,
                 offset,
             } => {
-                let prefab = self
+                if self.project.scene(self.scene).is_none() {
+                    return Err("Return to a scene before placing a linked prefab".into());
+                }
+                let name = self
                     .project
-                    .prefabs
-                    .iter()
-                    .find(|item| item.id == prefab)
+                    .prefab(prefab)
                     .ok_or("Prefab not found")?
+                    .name
                     .clone();
-                let root = prefab
-                    .entities
-                    .iter()
-                    .position(|item| item.parent.is_none())
-                    .expect("validated prefab");
-                let mut entities = self.copy_tree(&prefab.entities, parent)?;
-                let transform = &mut entities[root].transform;
-                transform.position =
-                    (Vec3::from(transform.position) + Vec3::from(offset)).to_array();
-                self.selected = Some(entities[root].id);
-                self.scene_mut().entities.extend(entities);
+                let id = self.project.allocate()?;
+                let mut item = Entity::new(id, name);
+                item.parent = parent;
+                item.prefab = Some(prefab);
+                item.transform.position = offset;
+                self.scene_mut().entities.push(item);
+                self.selected = Some(id);
             }
             Command::RemovePrefab { prefab } => {
+                if self
+                    .project
+                    .scenes
+                    .iter()
+                    .flat_map(|scene| &scene.entities)
+                    .any(|entity| entity.prefab == Some(prefab))
+                {
+                    return Err(
+                        "Make all instances unique or delete them before removing this prefab"
+                            .into(),
+                    );
+                }
                 let previous = self.project.prefabs.len();
                 self.project.prefabs.retain(|item| item.id != prefab);
                 if self.project.prefabs.len() == previous {
                     return Err("Prefab not found".into());
+                }
+                if self.scene == prefab {
+                    self.scene = self.project.startup;
+                    self.selected = None;
                 }
             }
         }
@@ -352,7 +518,7 @@ mod tests {
     }
 
     #[test]
-    fn prefab_instances_remap_subtrees_and_survive_roundtrip_and_history() {
+    fn linked_prefab_instances_follow_source_and_detach_independently() {
         let mut editor = Editor::new(Project::blank()).unwrap();
         let root = add(&mut editor, None);
         let child = add(&mut editor, Some(root));
@@ -375,15 +541,105 @@ mod tests {
         assert_eq!(editor.scene().entity(instance).unwrap().parent, Some(child));
         let saved = serde_json::to_string(editor.project()).unwrap();
         assert_eq!(Project::parse(&saved).unwrap(), *editor.project());
+        assert_eq!(
+            editor.scene().entity(instance).unwrap().prefab,
+            Some(prefab)
+        );
         editor.undo();
         assert_eq!(editor.scene().entities.len(), 2);
         editor.redo();
-        assert_eq!(editor.scene().entities.len(), 4);
-        assert!(editor
-            .scene()
-            .entities
+        let template_root = editor.project().prefab(prefab).unwrap().entities[0].id;
+        editor.edit_prefab(prefab).unwrap();
+        editor
+            .apply(Command::Rename {
+                id: template_root,
+                name: "Updated".into(),
+            })
+            .unwrap();
+        editor.switch_scene(1).unwrap();
+        let world = editor.scene().world_transforms(0.0, None);
+        let visible = editor.project().evaluate(editor.scene(), &world, 0.0);
+        assert!(visible
             .iter()
-            .any(|item| item.parent == Some(instance)));
+            .any(|part| part.owner == instance && part.item.name == "Updated"));
+        assert!(editor.apply(Command::RemovePrefab { prefab }).is_err());
+        editor
+            .apply(Command::DetachPrefab { id: instance })
+            .unwrap();
+        assert_eq!(editor.scene().entities.len(), 5);
+        assert_eq!(editor.scene().entity(instance).unwrap().prefab, None);
+        editor.apply(Command::RemovePrefab { prefab }).unwrap();
+    }
+
+    #[test]
+    fn reimport_preserves_references_and_selection_and_is_reversible() {
+        let mut e = Editor::new(Project::blank()).unwrap();
+        e.import_model("Bench".into(), "YQ==".into()).unwrap();
+        let first = e.selected().unwrap();
+        let id = e.project().assets[0].id;
+        e.apply(Command::SavePrefab {
+            id: first,
+            name: "Bench source".into(),
+        })
+        .unwrap();
+        let prefab = e.project().prefabs[0].id;
+        let root = e.project().prefabs[0].entities[0].id;
+        e.apply(Command::AddScene {
+            name: "Second".into(),
+        })
+        .unwrap();
+        e.apply(Command::SpawnPrefab {
+            prefab,
+            parent: None,
+            offset: [0.; 3],
+        })
+        .unwrap();
+        let before = e.current.clone();
+        let revision = e.revision();
+        assert!(e.reimport_model(0, "Yg==".into()).is_err());
+        assert!(e.reimport_model(id, "".into()).is_err());
+        assert!(e.reveal(prefab, first).is_err());
+        assert_eq!(e.current, before);
+        assert_eq!(e.revision(), revision);
+        e.reimport_model(id, "Yg==".into()).unwrap();
+        assert_eq!(e.project().assets.len(), 1);
+        assert_eq!(e.project().assets[0].id, id);
+        assert_eq!(&*e.project().assets[0].data, "Yg==");
+        assert_eq!(e.project().scenes, before.project.scenes);
+        assert_eq!(e.project().prefabs, before.project.prefabs);
+        assert_eq!(e.selected(), before.selected);
+        assert_eq!(e.revision(), revision + 1);
+        e.reimport_model(id, "Yg==".into()).unwrap();
+        assert_eq!(e.revision(), revision + 1);
+        e.undo();
+        assert_eq!(e.current, before);
+        e.redo();
+        assert_eq!(&*e.project().assets[0].data, "Yg==");
+        assert!(e.apply(Command::RemoveModel { asset: id }).is_err());
+        e.reveal(prefab, root).unwrap();
+        assert_eq!((e.scene().id, e.selected()), (prefab, Some(root)));
+    }
+
+    #[test]
+    fn undo_asset_budget_counts_only_distinct_retired_buffers() {
+        let mut e = Editor::new(Project::blank()).unwrap();
+        e.import_model("Model".into(), "aaaa".into()).unwrap();
+        let id = e.project().assets[0].id;
+        e.reimport_model(id, "bbbb".into()).unwrap();
+        e.reimport_model(id, "cccc".into()).unwrap();
+        e.apply(Command::NameProject {
+            name: "Keep".into(),
+        })
+        .unwrap();
+        e.trim_asset_history(4);
+        e.undo();
+        assert_eq!(&*e.project().assets[0].data, "cccc");
+        e.undo();
+        assert_eq!(&*e.project().assets[0].data, "bbbb");
+        assert!(!e.can_undo());
+        e.redo();
+        e.redo();
+        assert_eq!(e.project().name, "Keep");
     }
 
     #[test]

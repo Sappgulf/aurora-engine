@@ -40,6 +40,8 @@ var shadow_sampler_cmp: sampler_comparison;
 var environment_map: texture_2d<f32>;
 @group(0) @binding(2)
 var environment_sampler: sampler;
+@group(0) @binding(3)
+var ray_data: texture_2d<f32>;
 @group(3) @binding(0)
 var base_color_map: texture_2d<f32>;
 @group(3) @binding(1)
@@ -125,6 +127,56 @@ fn shadow_factor(world_pos: vec3<f32>, n_dot_l: f32) -> f32 {
     return light / 9.0;
 }
 
+fn ray_texel(index: u32) -> vec4<f32> {
+    return textureLoad(ray_data, vec2<i32>(i32(index % 1024u), i32(index / 1024u)), 0);
+}
+
+fn ray_hits_triangle(origin: vec3<f32>, direction: vec3<f32>, first: u32) -> bool {
+    let a = ray_texel(first).xyz;
+    let edge_a = ray_texel(first + 1u).xyz - a;
+    let edge_b = ray_texel(first + 2u).xyz - a;
+    let cross_direction = cross(direction, edge_b);
+    let det = dot(edge_a, cross_direction);
+    if abs(det) < 0.0000001 { return false; }
+    let offset = origin - a;
+    let u = dot(offset, cross_direction) / det;
+    if u < 0.0 || u > 1.0 { return false; }
+    let cross_offset = cross(offset, edge_a);
+    let v = dot(direction, cross_offset) / det;
+    return v >= 0.0 && u + v <= 1.0 && dot(edge_b, cross_offset) / det > 0.0005;
+}
+
+fn ray_visibility(origin: vec3<f32>, direction: vec3<f32>, count: u32) -> f32 {
+    // A parallel ray on a slab face is inside. Perturbing zero tilts the ray
+    // and can incorrectly skip entire subtrees, notably for vertical sun.
+    let parallel = direction == vec3<f32>(0.);
+    let divisor = select(direction, vec3<f32>(1.), parallel);
+    var index = 0u;
+    while index < count {
+        let min_bounds = ray_texel(index * 3u);
+        let max_bounds = ray_texel(index * 3u + 1u);
+        let a = (min_bounds.xyz - origin) / divisor;
+        let b = (max_bounds.xyz - origin) / divisor;
+        let entry = select(min(a,b),vec3<f32>(-3.402823e38),parallel);
+        let exit = select(max(a,b),vec3<f32>(3.402823e38),parallel);
+        let parallel_miss = any(select(vec3<bool>(false), origin < min_bounds.xyz, parallel))
+                         || any(select(vec3<bool>(false), origin > max_bounds.xyz, parallel));
+        let miss = parallel_miss || min(exit.x,min(exit.y,exit.z)) < max(0.0,max(entry.x,max(entry.y,entry.z)));
+        if miss {
+            index = u32(min_bounds.w);
+        } else if max_bounds.w == 0.0 {
+            index += 1u;
+        } else {
+            let start = u32(ray_texel(index * 3u + 2u).x);
+            for (var i = 0u; i < u32(max_bounds.w); i += 1u) {
+                if ray_hits_triangle(origin, direction, start + i * 3u) { return 0.0; }
+            }
+            index = u32(min_bounds.w);
+        }
+    }
+    return 1.0;
+}
+
 @fragment
 fn fs_main(in: VertexOutput) -> @location(0) vec4<f32> {
     let n = normalize(in.world_normal);
@@ -155,7 +207,14 @@ fn fs_main(in: VertexOutput) -> @location(0) vec4<f32> {
     let diffuse = k_d * base_color / PI;
 
     let radiance = scene.light_color.rgb * scene.light_color.a;
-    let shadow = shadow_factor(in.world_pos, n_dot_l);
+    var shadow = 1.0;
+    if n_dot_l > 0.0 {
+        if scene.shadow_params.w > 0.0 {
+            shadow = ray_visibility(in.world_pos + n * 0.0025, l, u32(scene.shadow_params.w));
+        } else {
+            shadow = shadow_factor(in.world_pos, n_dot_l);
+        }
+    }
     var color = (diffuse + specular) * radiance * n_dot_l * shadow;
 
     // Hemispheric ambient from the sky gradient so unlit faces read as dim,

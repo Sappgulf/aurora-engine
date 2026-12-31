@@ -165,11 +165,43 @@ The Inspector offers numeric transforms and editable Mesh, Directional light,
 Camera, and Spin components. Every object has a transform. The player uses the
 first authored camera and directional light in the active scene when present.
 
-**Save selection** copies an object and its children into the project's prefab
-library. Instantiating a prefab creates an independent copy with new object
-IDs. **Set startup** chooses the first scene in exports. **Play** runs the open
-scene without editing its project data. The editor saves working changes in
-browser storage and offers **Save project** for a portable project file.
+**Import glTF** accepts static triangle GLB or glTF. For glTF with sidecars,
+select the model and its local buffers and PNG/JPEG images together. Imported
+geometry, node transforms, base-color maps, and material factors travel in the
+project file. Animations, skinning, advanced material maps, and compressed mesh
+extensions are outside the current import subset.
+
+**Save selection** makes a prefab source from a subtree. **Instantiate**
+creates a live reference. **Edit source** opens its hierarchy, and changes
+appear in every instance with each instance's placement preserved. **Make
+unique** detaches one instance. Prefab sources cannot contain linked instances.
+Earlier project files open with their independent copies intact. Reimport an
+asset in place to preserve its ID and update dependent scenes and prefabs; the
+editor provides undo and reference-aware deletion. In the Assets panel, use
+the direct use count to navigate to a scene or prefab that references the asset.
+
+The Graphite workspace has a searchable hierarchy, compact selection inspector,
+viewport focus mode, and dedicated narrow-screen panels. Project → Preview
+Signal Station shows an authored industrial sample in an isolated tab without
+reading or writing the saved editor workspace.
+
+**Set startup** chooses the first scene in exports. **Play** runs the open
+scene without editing authored data. Projects autosave to IndexedDB, and
+**Save project** gives you a portable copy.
+
+**Ray shadows** traces directional-light visibility against triangles using a
+portable GPU BVH traversal. It falls back to shadow maps beyond 16,384
+triangles. It does not require hardware ray-tracing extensions. **Render scale**
+sets the internal scene size independently of the window or canvas.
+100% can render native 3840×2160 on supported adapters, and 50% shades
+one quarter as many pixels. Both settings travel with the project. Conservative
+frustum culling skips camera-hidden mesh draws without dropping valid shadow
+casters, and diagnostics report culled meshes.
+
+For reusable static 2D queries, `physics_query::CollisionIndex2D` offers layer
+and sensor filters, sorted overlaps, nearest segment casts and swept-box casts
+with broadphase inspection counters. This is an immutable snapshot, not a full
+dynamic rigid-body simulator.
 
 Native application exports target the operating system and architecture that
 built the local player. macOS exports contain an ad-hoc signed `.app` for
@@ -180,6 +212,28 @@ The exports run without the editor server.
 `cargo test -p aurora-project -p aurora-scene` checks the shared data model and
 player math. After building, `npm run test:editor` exercises editing, history,
 prefabs, save/reopen, and launches both exported bundles.
+
+## Engine verification and platform targets
+
+See the [new-project authoring guide](docs/ENGINE_AUTHORING.md) for a complete
+scene, asset, prefab, rendering and export workflow.
+
+Use `./scripts/validate-engine.sh` to run the engine-first gate: formatting,
+all-feature native lint and tests, WebAssembly checks, a fresh editor build,
+and browser-driven authoring/export tests. Install Playwright Chromium and
+Trunk before running the gate; on macOS the browser test uses Google Chrome.
+Set `AURORA_HARDWARE=1` on a host with supported hardware WebGPU to exercise
+hardware rendering rather than the default software-rendered browser tests.
+
+The GitHub Actions workflow checks Rust formatting, all-feature native lint
+and tests separately on macOS, Windows, and Linux, then checks the WASM target
+and builds the editor UI. These compile/test jobs are not substitutes for
+GPU driver, display, controller, or packaged-game QA on real target machines.
+
+Aurora's priority is fast iteration, reproducible projects, and consistent
+runtime behavior. Full hardware ray tracing, advanced animation/rigging,
+large-world streaming, and general 3D rigid-body production workflows remain
+separate engine milestones, not capabilities implied by the current editor.
 
 ## Other demos
 
@@ -360,9 +414,9 @@ command. For headless tactical scale, run
 
 ## Local release gate
 
-Aurora deliberately uses a reproducible local release gate instead of hosted
-GitHub Actions. Run the native, feature-gated, deterministic, and WASM checks
-with:
+Aurora keeps a reproducible game-regression gate alongside the hosted
+engine CI and `scripts/validate-engine.sh`. Run the native, feature-gated,
+deterministic, and WASM checks for the existing gameplay fixtures with:
 
 ```bash
 ./scripts/validate-local.sh

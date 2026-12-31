@@ -1,10 +1,9 @@
 use aurora_engine::{
     Color, Material3D, Mesh3D, Mesh3DHandle, MeshVertex, Renderer, Sprite, Texture, TextureHandle,
 };
-use aurora_project::{Id, Scene, Shape};
+use aurora_project::{Evaluated, Id, Shape};
 use glam::{Mat4, Vec2, Vec3};
 use serde::{Deserialize, Serialize};
-use std::collections::BTreeMap;
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -27,9 +26,9 @@ pub struct Handle {
 
 const AXES: [Vec3; 3] = [Vec3::X, Vec3::Y, Vec3::Z];
 const COLORS: [Color; 3] = [
-    Color::rgb(1.0, 0.63, 0.14),
-    Color::rgb(0.19, 0.88, 0.39),
-    Color::rgb(0.56, 0.51, 0.94),
+    Color::rgb(0.90, 0.42, 0.39),
+    Color::rgb(0.39, 0.78, 0.56),
+    Color::rgb(0.43, 0.63, 0.91),
 ];
 
 #[derive(Default)]
@@ -87,7 +86,7 @@ impl Viewport {
                     base_color: Color::rgba(0.0, 0.0, 0.0, 0.42),
                     roughness: 1.0,
                     metallic: 0.0,
-                    emissive: Color::rgb(0.013, 0.041, 0.064),
+                    emissive: Color::rgb(0.038, 0.039, 0.043),
                 },
             );
         }
@@ -183,7 +182,7 @@ impl Viewport {
             (3, 7),
         ] {
             if let (Some(a), Some(b)) = (points[a], points[b]) {
-                self.line(renderer, a, b, Color::rgba(1.0, 0.69, 0.28, 0.56), 1.15);
+                self.line(renderer, a, b, Color::rgba(0.70, 0.80, 0.91, 0.64), 1.05);
             }
         }
     }
@@ -306,31 +305,46 @@ pub fn hit_handle(vp: Mat4, size: Vec2, world: Mat4, tool: Gizmo, pointer: Vec2)
 pub fn pick(
     vp: Mat4,
     size: Vec2,
-    scene: &Scene,
-    world: &BTreeMap<Id, Mat4>,
+    evaluated: &[Evaluated<'_>],
     pointer: Vec2,
+    model_bounds: impl Fn(Id) -> Option<(Vec3, Vec3)>,
 ) -> Option<Id> {
     let inv = vp.inverse();
     let ndc = (pointer / size * 2.0 - Vec2::ONE) * Vec2::new(1.0, -1.0);
     let start = inv.project_point3(ndc.extend(0.0));
     let delta = (inv.project_point3(ndc.extend(1.0)) - start).normalize_or_zero();
-    scene
-        .entities
+    evaluated
         .iter()
-        .filter_map(|entity| {
-            let mesh = entity.components.mesh?;
-            let inverse = world[&entity.id].inverse();
-            let origin = inverse.transform_point3(start);
+        .filter_map(|part| {
+            let bounds = part
+                .item
+                .components
+                .model
+                .and_then(&model_bounds)
+                .or_else(|| {
+                    part.item
+                        .components
+                        .mesh
+                        .map(|mesh| shape_bounds(mesh.shape))
+                })?;
+            let inverse = part.matrix.inverse();
+            let center = (bounds.0 + bounds.1) * 0.5;
+            let origin = inverse.transform_point3(start) - center;
             let direction = inverse.transform_vector3(delta);
-            let half = if mesh.shape == Shape::Plane {
-                Vec3::new(0.5, 0.012, 0.5)
-            } else {
-                Vec3::splat(0.5)
-            };
-            ray_box(origin, direction, half).map(|distance| (distance, entity.id))
+            let half = ((bounds.1 - bounds.0) * 0.5).max(Vec3::splat(0.012));
+            ray_box(origin, direction, half).map(|distance| (distance, part.owner))
         })
         .min_by(|a, b| a.0.total_cmp(&b.0))
         .map(|(_, id)| id)
+}
+
+pub fn shape_bounds(shape: Shape) -> (Vec3, Vec3) {
+    let half = if shape == Shape::Plane {
+        Vec3::new(0.5, 0.012, 0.5)
+    } else {
+        Vec3::splat(0.5)
+    };
+    (-half, half)
 }
 
 fn ray_box(origin: Vec3, direction: Vec3, half: Vec3) -> Option<f32> {

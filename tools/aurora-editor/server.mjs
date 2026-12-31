@@ -1,3 +1,4 @@
+import { archiveDirectory, flatNativePlayer } from "./packaging.mjs";
 import { spawn } from "node:child_process";
 import { createReadStream } from "node:fs";
 import { access, chmod, copyFile, cp, mkdir, mkdtemp, rm, stat, writeFile } from "node:fs/promises";
@@ -14,7 +15,7 @@ const authority = `127.0.0.1:${port}`;
 const origin = `http://${authority}`;
 const platform = process.platform;
 const player = join(dist, "native", platform === "win32" ? "aurora-scene.exe" : "aurora-scene");
-const maxBytes = 2 * 1024 * 1024;
+const maxBytes = 32 * 1024 * 1024;
 const mimes = {
   ".html": "text/html; charset=utf-8", ".js": "text/javascript; charset=utf-8",
   ".css": "text/css; charset=utf-8", ".json": "application/json", ".wasm": "application/wasm",
@@ -81,13 +82,10 @@ async function bundle(mode, data, directory) {
     await writeFile(join(contents, "Resources", "scene.json"), data);
     await execute("codesign", ["--force", "--sign", "-", join(output, "Aurora Scene.app")]);
   } else {
-    const executable = join(output, platform === "win32" ? "aurora-scene.exe" : "aurora-scene");
-    await copyFile(player, executable);
-    await chmod(executable, 0o755);
-    await writeFile(join(output, "scene.json"), data);
+    await flatNativePlayer(output, player, data);
   }
   const archive = join(directory, "scene.zip");
-  await execute("zip", ["-q", "-r", archive, "."], { cwd: output });
+  await archiveDirectory(output, archive);
   return archive;
 }
 
@@ -98,7 +96,7 @@ async function exportProject(request, response, mode) {
   }
   const length = Number(request.headers["content-length"]);
   if (!Number.isSafeInteger(length) || length <= 0 || length > maxBytes) {
-    fail(response, 413, "Project must be between 1 byte and 2 MiB.");
+    fail(response, 413, "Project must be between 1 byte and 32 MiB.");
     return;
   }
   if (exporting) { fail(response, 409, "An export is already running."); return; }

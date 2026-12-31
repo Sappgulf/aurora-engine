@@ -83,7 +83,10 @@ pub struct RenderStats {
     pub sprite_upload_cpu_ms: f32,
     pub gpu_passes: Option<GpuPassTimings>,
     pub mesh_draw_calls: usize,
+    /// Objects conservatively skipped in the camera pass (they can still cast shadows).
+    pub culled_meshes: usize,
     pub shadow_draw_calls: usize,
+    pub ray_shadows_active: bool,
     pub staged_vertices: usize,
     pub staged_indices: usize,
     pub sprite_upload_bytes: usize,
@@ -209,6 +212,8 @@ impl Default for SkySettings {
 
 #[cfg(feature = "3d")]
 struct QueuedMesh3D {
+    camera_visible: bool,
+    light_visible: bool,
     mesh: Mesh3DHandle,
     base_color_texture: Option<TextureHandle>,
     transform: Mat4,
@@ -356,7 +361,7 @@ pub struct Renderer {
     texture_bind_group_layout: wgpu::BindGroupLayout,
     sprite_sampler: wgpu::Sampler,
     batch: SpriteBatch,
-    textures: Vec<Texture>,
+    textures: Vec<Option<Texture>>,
     draw_queue: Vec<QueuedSprite>,
     light_queue: Vec<PointLight>,
     budget: RenderBudget,
@@ -427,7 +432,11 @@ pub struct Renderer {
     #[cfg(feature = "3d")]
     mesh3d_object_bind_groups: Vec<wgpu::BindGroup>,
     #[cfg(feature = "3d")]
-    meshes3d: Vec<GpuMesh>,
+    meshes3d: Vec<Option<GpuMesh>>,
+    #[cfg(feature = "3d")]
+    ray_shadows: crate::ray_shadows::RayShadows,
+    #[cfg(feature = "3d")]
+    prefer_ray_shadows: bool,
     #[cfg(feature = "3d")]
     mesh3d_queue: Vec<QueuedMesh3D>,
     #[cfg(feature = "3d")]
@@ -476,6 +485,19 @@ fn normalized_scale_factor(scale_factor: f64) -> f64 {
     } else {
         1.0
     }
+}
+
+fn normalized_render_scale(scale: f32) -> f32 {
+    if scale.is_finite() {
+        scale.clamp(0.5, 1.0)
+    } else {
+        1.0
+    }
+}
+
+fn scaled_scene_size(width: u32, height: u32, scale: f32) -> winit::dpi::PhysicalSize<u32> {
+    let dimension = |n: u32| (f64::from(n) * f64::from(scale)).round().max(1.0) as u32;
+    winit::dpi::PhysicalSize::new(dimension(width), dimension(height))
 }
 
 fn logical_viewport(size: winit::dpi::PhysicalSize<u32>, scale_factor: f64) -> (f32, f32) {
@@ -1131,6 +1153,8 @@ impl Renderer {
         let post = PostPipeline::new(&device, width, height, surface_format);
 
         #[cfg(feature = "3d")]
+        let ray_shadows = crate::ray_shadows::RayShadows::new(&device);
+        #[cfg(feature = "3d")]
         let (
             depth_texture,
             depth_view,
@@ -1183,6 +1207,16 @@ impl Renderer {
                             ty: wgpu::BindingType::Sampler(wgpu::SamplerBindingType::Filtering),
                             count: None,
                         },
+                        wgpu::BindGroupLayoutEntry {
+                            binding: 3,
+                            visibility: wgpu::ShaderStages::FRAGMENT,
+                            ty: wgpu::BindingType::Texture {
+                                sample_type: wgpu::TextureSampleType::Float { filterable: false },
+                                view_dimension: wgpu::TextureViewDimension::D2,
+                                multisampled: false,
+                            },
+                            count: None,
+                        },
                     ],
                 });
             let mesh3d_scene_buffer = device.create_buffer(&wgpu::BufferDescriptor {
@@ -1215,6 +1249,10 @@ impl Renderer {
                     wgpu::BindGroupEntry {
                         binding: 2,
                         resource: wgpu::BindingResource::Sampler(&probe_sampler),
+                    },
+                    wgpu::BindGroupEntry {
+                        binding: 3,
+                        resource: wgpu::BindingResource::TextureView(&ray_shadows.view),
                     },
                 ],
             });
@@ -1576,6 +1614,10 @@ impl Renderer {
             #[cfg(feature = "3d")]
             meshes3d: Vec::new(),
             #[cfg(feature = "3d")]
+            ray_shadows,
+            #[cfg(feature = "3d")]
+            prefer_ray_shadows: false,
+            #[cfg(feature = "3d")]
             mesh3d_queue: Vec::new(),
             #[cfg(feature = "3d")]
             mesh3d_scene: Scene3DState::default(),
@@ -1665,16 +1707,26 @@ impl Renderer {
     /// Upload a texture and return a stable, typed handle.
     pub fn add_texture(&mut self, texture: Texture) -> TextureHandle {
         let idx = self.textures.len();
-        self.textures.push(texture);
+        self.textures.push(Some(texture));
         TextureHandle(idx)
     }
 
     pub fn texture(&self, handle: TextureHandle) -> Option<&Texture> {
-        self.textures.get(handle.0)
+        self.textures.get(handle.0).and_then(Option::as_ref)
+    }
+
+    /// Releases a texture without reusing its handle.
+    pub fn release_texture(&mut self, handle: TextureHandle) {
+        if let Some(slot) = self.textures.get_mut(handle.0) {
+            *slot = None;
+        }
+        if self.debug_texture == Some(handle) {
+            self.debug_texture = None;
+        }
     }
 
     pub fn texture_count(&self) -> usize {
-        self.textures.len()
+        self.textures.iter().flatten().count()
     }
 
     /// Sets per-frame queue admission limits. Lowering a limit immediately
@@ -1823,15 +1875,28 @@ impl Renderer {
         self.quality
     }
 
-    /// Sets the presentation render scale intent. The current renderer keeps
-    /// the swapchain size stable; a later presentation path may use this
-    /// normalized value for an internal render target.
+    /// Changes the internal scene resolution while keeping the swapchain and logical viewport fixed.
     pub fn set_render_scale(&mut self, scale: f32) {
-        self.render_scale = if scale.is_finite() {
-            scale.clamp(0.5, 1.0)
-        } else {
-            1.0
-        };
+        let scale = normalized_render_scale(scale);
+        if self.render_scale != scale {
+            self.render_scale = scale;
+            self.resize_scene_targets();
+        }
+    }
+
+    pub fn scene_size(&self) -> winit::dpi::PhysicalSize<u32> {
+        scaled_scene_size(self.config.width, self.config.height, self.render_scale)
+    }
+
+    fn resize_scene_targets(&mut self) {
+        let size = self.scene_size();
+        self.post.resize(&self.device, size.width, size.height);
+        #[cfg(feature = "3d")]
+        {
+            let (texture, view) = create_depth_target(&self.device, size.width, size.height);
+            self.depth_texture = texture;
+            self.depth_view = view;
+        }
     }
 
     pub fn render_scale(&self) -> f32 {
@@ -1848,8 +1913,26 @@ impl Renderer {
     pub fn upload_mesh3d(&mut self, mesh: &Mesh3D) -> Mesh3DHandle {
         let gpu_mesh = GpuMesh::upload(&self.gpu(), mesh);
         let idx = self.meshes3d.len();
-        self.meshes3d.push(gpu_mesh);
-        Mesh3DHandle(idx)
+        self.meshes3d.push(Some(gpu_mesh));
+        let handle = Mesh3DHandle(idx);
+        self.ray_shadows.insert(handle, mesh);
+        handle
+    }
+
+    /// Releases an uploaded mesh without reusing its handle.
+    #[cfg(feature = "3d")]
+    pub fn release_mesh3d(&mut self, handle: Mesh3DHandle) {
+        if let Some(slot) = self.meshes3d.get_mut(handle.0) {
+            *slot = None;
+        }
+        self.ray_shadows.remove(handle);
+    }
+
+    /// Opt into portable triangle ray visibility for directional shadows.
+    /// A shadow map is used when the scene does not fit the ray budget.
+    #[cfg(feature = "3d")]
+    pub fn set_ray_traced_shadows(&mut self, enabled: bool) {
+        self.prefer_ray_shadows = enabled;
     }
 
     /// Sets the camera used by the mesh pipeline for the next `render` call.
@@ -2113,8 +2196,10 @@ impl Renderer {
         material: Material3D,
         base_color_texture: Option<TextureHandle>,
     ) {
-        if mesh.0 < self.meshes3d.len() && transform.is_finite() {
+        if self.meshes3d.get(mesh.0).is_some_and(Option::is_some) && transform.is_finite() {
             self.mesh3d_queue.push(QueuedMesh3D {
+                camera_visible: true,
+                light_visible: true,
                 mesh,
                 base_color_texture,
                 transform,
@@ -2153,15 +2238,7 @@ impl Renderer {
             self.surface.configure(&self.device, &self.config);
             let (width, height) = logical_viewport(new_size, self.scale_factor);
             self.camera.set_viewport(width, height);
-            self.post
-                .resize(&self.device, new_size.width, new_size.height);
-            #[cfg(feature = "3d")]
-            {
-                let (depth_texture, depth_view) =
-                    create_depth_target(&self.device, new_size.width, new_size.height);
-                self.depth_texture = depth_texture;
-                self.depth_view = depth_view;
-            }
+            self.resize_scene_targets();
         }
     }
 
@@ -2181,11 +2258,48 @@ impl Renderer {
         #[cfg(feature = "3d")]
         let mut mesh3d_queue = std::mem::take(&mut self.mesh3d_queue);
         #[cfg(feature = "3d")]
-        let shadows_active = self.shadow.enabled && !mesh3d_queue.is_empty();
+        let ray_nodes = if self.prefer_ray_shadows && self.shadow.enabled {
+            self.ray_shadows.update(
+                &self.queue,
+                mesh3d_queue.iter().map(|item| (item.mesh, item.transform)),
+            )
+        } else {
+            0
+        };
+        #[cfg(not(feature = "3d"))]
+        let ray_nodes = 0;
+        #[cfg(feature = "3d")]
+        let shadows_active = self.shadow.enabled && ray_nodes == 0 && !mesh3d_queue.is_empty();
         #[cfg(feature = "3d")]
         let mesh_pass_active = self.mesh3d_scene.camera_configured || !mesh3d_queue.is_empty();
         #[cfg(not(feature = "3d"))]
         let mesh_pass_active = false;
+        #[cfg(feature = "3d")]
+        let mut culled_meshes = 0;
+        #[cfg(not(feature = "3d"))]
+        let culled_meshes = 0;
+        // Preserve ALL casters in the ray BVH above. Raster camera visibility
+        // and raster light visibility are separate; neither implies the other.
+        #[cfg(feature = "3d")]
+        {
+            let camera_clip = self.mesh3d_scene.view_proj;
+            let light_clip = shadows_active.then(|| self.light_view_projection());
+            mesh3d_queue.retain_mut(|item| {
+                let Some(mesh) = self.meshes3d.get(item.mesh.0).and_then(Option::as_ref) else {
+                    return false;
+                };
+                if let Some(bounds) = mesh.bounds {
+                    item.camera_visible = bounds.potentially_visible(camera_clip * item.transform);
+                    item.light_visible =
+                        light_clip.is_some_and(|m| bounds.potentially_visible(m * item.transform));
+                } else {
+                    item.camera_visible = true;
+                    item.light_visible = light_clip.is_some();
+                }
+                culled_meshes += usize::from(!item.camera_visible);
+                item.camera_visible || item.light_visible
+            });
+        }
         #[cfg(feature = "3d")]
         if mesh_pass_active {
             let scene = &self.mesh3d_scene;
@@ -2226,7 +2340,7 @@ impl Renderer {
                     if shadows_active { 1.0 } else { 0.0 },
                     self.shadow.depth_bias,
                     1.0 / self.shadow.map_size.max(1) as f32,
-                    0.0,
+                    ray_nodes as f32,
                 ],
                 environment: [self.environment_intensity, self.exposure, 0.0, 0.0],
             };
@@ -2319,7 +2433,9 @@ impl Renderer {
             sprite_upload_cpu_ms: 0.0,
             gpu_passes: self.gpu_timer.as_ref().and_then(GpuTimer::latest),
             mesh_draw_calls: 0,
+            culled_meshes,
             shadow_draw_calls: 0,
+            ray_shadows_active: ray_nodes > 0,
             staged_vertices: 0,
             staged_indices: 0,
             sprite_upload_bytes: 0,
@@ -2343,7 +2459,7 @@ impl Renderer {
                 let index_start = self.stage_indices.len() as u32;
                 let mut local_sprites = 0u32;
                 while i < queue.len() && queue[i].texture == tex {
-                    if tex.0 < self.textures.len() {
+                    if self.texture(tex).is_some() {
                         // Half-diagonal radius: a rotated sprite stays alive
                         // while any corner could still touch the viewport.
                         let sprite = &queue[i].sprite;
@@ -2436,8 +2552,8 @@ impl Renderer {
         let post_u = PostUniforms::from_settings(
             &post_settings,
             elapsed,
-            self.config.width,
-            self.config.height,
+            self.scene_size().width,
+            self.scene_size().height,
             &self.screen_lights[..],
         );
         self.queue
@@ -2507,7 +2623,10 @@ impl Renderer {
             shadow_pass.set_pipeline(&self.mesh3d_shadow_pipeline);
             shadow_pass.set_bind_group(0, &self.mesh3d_light_bind_group, &[]);
             for (i, item) in mesh3d_queue.iter().enumerate() {
-                let Some(mesh) = self.meshes3d.get(item.mesh.0) else {
+                if !item.light_visible {
+                    continue;
+                }
+                let Some(mesh) = self.meshes3d.get(item.mesh.0).and_then(Option::as_ref) else {
                     continue;
                 };
                 shadow_pass.set_bind_group(1, &self.mesh3d_object_bind_groups[i], &[]);
@@ -2554,7 +2673,10 @@ impl Renderer {
                 pass.set_bind_group(0, &self.mesh3d_scene_bind_group, &[]);
                 pass.set_bind_group(2, &self.shadow_bind_group, &[]);
                 for (i, item) in mesh3d_queue.iter().enumerate() {
-                    let Some(mesh) = self.meshes3d.get(item.mesh.0) else {
+                    if !item.camera_visible {
+                        continue;
+                    }
+                    let Some(mesh) = self.meshes3d.get(item.mesh.0).and_then(Option::as_ref) else {
                         continue;
                     };
                     pass.set_bind_group(1, &self.mesh3d_object_bind_groups[i], &[]);
@@ -2613,7 +2735,7 @@ impl Renderer {
                 );
 
                 for range in self.stage_ranges.iter() {
-                    let Some(texture) = self.textures.get(range.texture.0) else {
+                    let Some(texture) = self.texture(range.texture) else {
                         continue;
                     };
                     pass.set_bind_group(1, &texture.bind_group, &[]);
@@ -3169,6 +3291,22 @@ mod tests {
         assert_eq!(vertices[3].uv, [0.25, 0.10]);
     }
 
+    #[test]
+    fn scaling_only_changes_internal_extent_including_odd_and_minimized_sizes() {
+        use super::{normalized_render_scale, scaled_scene_size};
+        assert_eq!(
+            scaled_scene_size(3840, 2160, 0.5),
+            PhysicalSize::new(1920, 1080)
+        );
+        assert_eq!(
+            scaled_scene_size(801, 601, 0.75),
+            PhysicalSize::new(601, 451)
+        );
+        assert_eq!(scaled_scene_size(0, 1, 0.5), PhysicalSize::new(1, 1));
+        assert_eq!(normalized_render_scale(-1.), 0.5);
+        assert_eq!(normalized_render_scale(4.), 1.);
+        assert_eq!(normalized_render_scale(f32::NAN), 1.);
+    }
     #[test]
     fn logical_viewport_tracks_scale_factor_without_nan_or_zero_dimensions() {
         assert_eq!(

@@ -23,10 +23,10 @@ graduates when a fresh Aurora project can use it through the public API or edito
 
 | Area | Next engine milestone | Acceptance check |
 | --- | --- | --- |
-| Project and editor | The standalone editor now supports project creation, hierarchy, built-in components, prefab copies, gizmos, undo, and native/web player exports. Next are linked prefab updates, asset import, and extensible component definitions. | Create and export a new scene. Reload the project with stable object IDs and undo an edit after a Play session. |
-| Rendering | A consistent linear PBR material model, common glTF maps, environment lighting, stable sun shadows, and reusable visibility and instancing. | Open the same imported scene on desktop and WebGPU. Compare material and shadow reference captures and per-pass timings on both. |
-| Physics | Preserve the kinematic character controller and add a shared query API, broadphase, collision layers and triggers. Evaluate a feature-gated rigid-body backend once the query contract is stable. | Run the same shape casts and contact fixtures headless and in the editor. Compare replay hashes across render rates and show candidate counts as the world grows. |
-| Content and export | Incremental import with stable asset IDs, dependency tracking and reload, followed by playable native and web exports from the same project. | Change one source material, confirm only dependent assets rebuild, and run both exports from a clean checkout. Record transfer size and first-frame time. |
+| Project and editor | The standalone editor now supports project creation, hierarchy, built-in components, linked prefabs, gizmos, undo, and native/web player exports. Static glTF import and stable-ID reimport are available. Next are extensible components and richer material and animation import. | Create and export a new scene. Reload the project with stable object IDs and undo an edit after a Play session. |
+| Rendering | Static glTF PBR subset, environment lighting, raster or portable triangle ray shadows, render scale and conservative visibility are available. Next are broader PBR maps, instancing and animation. | Open the same imported scene on desktop and WebGPU. Compare material and shadow reference captures and per-pass timings on both. |
+| Physics | Kinematic controller retained; reusable indexed static box queries, layers and sensor filtering are available. Next are mutable broadphase, 3D queries and evaluation of a feature-gated rigid-body backend. | Run the same shape casts and contact fixtures headless and in the editor. Compare replay hashes across render rates and show candidate counts as the world grows. |
+| Content and export | Stable-ID model reimport and native/web export are available. Next are finer dependency processing, automated file watching, and full target distribution packaging. | Change one source material, confirm only dependent assets rebuild, and run both exports from a clean checkout. Record transfer size and first-frame time. |
 | Profiling and extensibility | A desktop and browser frame inspector, repeatable stress scenes, and public plugin hooks tied to stable runtime contracts. | Diagnose a deliberately heavy scene from the inspector, then add a custom component and renderer extension in a separate project. |
 
 Start with the project and scene contract. The editor, asset importer, runtime,
@@ -180,7 +180,7 @@ single-light PBR, depth-tested against `feature = "3d"`).
       directory, validation-safe with per-pipeline rollback)
 - [ ] Feature-gated modules (`3d` and `ecs` gated today; audio/2d split open)
 - [x] Size budgets for Last Light and Platformer WASM plus source PNG payloads
-- [ ] CI: `cargo check` native + `wasm32`, clippy, fmt
+- [x] CI workflow configured: Windows/macOS/Linux native tests and lint, wasm32 check/lint, editor UI build; hosted execution still requires GitHub runner verification.
 - [ ] Published crates.io version `0.2`
 
 ---

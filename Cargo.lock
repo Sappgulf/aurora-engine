@@ -229,7 +229,9 @@ version = "0.3.0"
 dependencies = [
  "aurora-engine",
  "aurora-project",
+ "base64",
  "glam",
+ "image",
  "js-sys",
  "serde",
  "serde_json",

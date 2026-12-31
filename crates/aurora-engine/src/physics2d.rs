@@ -1211,7 +1211,7 @@ pub struct SegmentHit {
     pub normal: Vec2,
 }
 
-fn segment_box(rect: Aabb, origin: Vec2, delta: Vec2) -> Option<(f32, Vec2)> {
+pub(crate) fn segment_box(rect: Aabb, origin: Vec2, delta: Vec2) -> Option<(f32, Vec2)> {
     let mut enter = 0.0_f32;
     let mut exit = 1.0_f32;
     let mut normal = solid_normal(&rect, origin);

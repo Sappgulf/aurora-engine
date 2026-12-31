@@ -38,9 +38,12 @@ pub mod music;
 pub mod particles;
 pub mod performance;
 pub mod physics2d;
+pub mod physics_query;
 pub mod platform;
 pub mod post;
 pub mod profile;
+#[cfg(feature = "3d")]
+mod ray_shadows;
 pub mod renderer;
 pub mod rts;
 pub mod save;
@@ -51,6 +54,8 @@ pub mod tilemap;
 pub mod time;
 pub mod trace;
 pub mod ui;
+#[cfg(feature = "3d")]
+pub mod visibility;
 #[cfg(target_arch = "wasm32")]
 pub mod web_agent;
 

@@ -1,0 +1,66 @@
+name: Aurora Engine CI
+
+on:
+  push:
+    branches: [main, master]
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: aurora-engine-${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  native:
+    name: Native / ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, macos-latest, windows-latest]
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 40
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+      - name: Linux sound and controller build dependencies
+        if: runner.os == 'Linux'
+        run: sudo apt-get update && sudo apt-get install -y libasound2-dev libudev-dev pkg-config
+      - name: Rust toolchain
+        run: rustup toolchain install stable --profile minimal --component clippy --component rustfmt
+      - name: Formatting
+        run: cargo +stable fmt --all -- --check
+      - name: Native API and application lint
+        run: cargo +stable clippy --workspace --all-targets --all-features --locked -- -D warnings
+      - name: Native regression tests
+        run: cargo +stable test --workspace --all-features --locked
+      - name: Node 22
+        uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020
+        with:
+          node-version: 22
+      - name: Host-native export archive contract
+        run: node --test tools/aurora-editor/packaging.test.mjs
+
+  web:
+    name: WebAssembly and editor UI
+    runs-on: ubuntu-latest
+    timeout-minutes: 35
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+      - name: Rust toolchain and browser target
+        run: |
+          rustup toolchain install stable --profile minimal --component clippy
+          rustup target add wasm32-unknown-unknown --toolchain stable
+      - name: Browser API check
+        run: cargo +stable check --workspace --target wasm32-unknown-unknown --locked
+      - name: Browser API lint
+        run: cargo +stable clippy --workspace --target wasm32-unknown-unknown --all-targets --locked -- -D warnings
+      - name: Node 22
+        uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020
+        with:
+          node-version: 22
+      - name: Node dependencies
+        run: npm ci
+      - name: Editor production bundle
+        run: npx --no-install vite build tools/aurora-editor/ui --outDir "$RUNNER_TEMP/aurora-editor-ui"

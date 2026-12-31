@@ -1,0 +1,101 @@
+# Aurora: author and ship a fresh project
+
+Aurora is an engine toolkit plus a local scene editor, not a fully featured
+visual game-programming environment. This guide uses engine workflows rather
+than any gameplay demo.
+
+## 1. Start the editor
+
+Install Rust, the `wasm32-unknown-unknown` target, Trunk and Node.js 22 or newer.
+Then from the repository root:
+
+```sh
+npm ci
+rustup target add wasm32-unknown-unknown
+npm run editor:build
+npm run editor
+```
+
+Open `http://127.0.0.1:43128/` with a supported WebGPU browser. The server is
+loopback-only. Keep the exported archives separate from the editor's own build
+folder.
+
+## 2. Author a scene
+
+1. Create a project, then create or rename a scene. Set it as the startup scene
+   if it should be the first thing the exported player opens.
+2. Add a camera, light and objects. Set transforms through the inspector or
+   use W/E/R for move/rotate/scale, F to frame a selection, right-drag for
+   orbit and scroll for zoom.
+3. Import a static GLB or select a `.gltf` together with its local buffer and
+   image sidecars. Check its appearance and coordinate scale. File format
+   support is a subset: static triangles, node transforms, base color and
+   supported material factors. Skinning, skeletal animation, advanced PBR map
+   import and compressed mesh extensions remain separate goals.
+4. Save a subtree as a prefab source. Instantiate it in another scene. Edit
+   the source to update the linked instances; use Make unique if one instance
+   needs separate authored geometry. Prefab source nesting is not supported.
+5. Undo and redo changes as needed, then save a portable `.aurora.json` project
+   file. The preview also autosaves locally; keeping a portable copy protects
+   against browser storage cleanup. For an isolated sample without touching your saved
+   workspace, choose Project → Preview Signal Station. The showcase tab never
+   reads or writes the main editor autosave.
+6. Play the current scene to inspect runtime behavior. It does not write that
+   session's changes back into the authored project.
+
+The editor's Hierarchy search filters scene objects; the Inspector identifies
+the selected object. Use the viewport focus/restore button for uninterrupted
+scene work. Narrow layouts provide dedicated Hierarchy/Inspector/Library
+panels rather than crowding the viewport. In Assets, a model's direct-use count
+shows its scene and prefab owners; select an owner to jump to it. Reimport
+replaces its geometry/material while preserving the asset ID, and Undo restores
+the previous version. Remove is disabled while direct uses remain.
+
+The refreshed Signal Station is a real authored model showcase (parabolic
+reflector, machined mount, pad, crate and cabinet), not a generated background
+image. Its deterministic source generator is
+`tools/aurora-editor/player/signal-station.generate.py`.
+
+## 3. Set a rendering budget
+
+Ray shadows are an optional GPU triangle visibility pass, not a hardware RTX
+pipeline or full path tracer. If the supported scene limits are exceeded it
+falls back to raster shadow maps. The scene's render scale is independent of
+output viewport dimensions. Start at 100%, then compare lower scale at the
+same camera position. A 3840×2160 target at 50% scale shades 1920×1080, or
+one quarter as many scene pixels. High resolution support doesn't guarantee a
+particular frame rate.
+
+Use the runtime's diagnostics to compare mesh draw calls, culled meshes, shadow
+draw calls, render dimensions and GPU pass timings where the adapter supports
+them. Culling is conservative: camera-hidden objects may still cast shadows.
+Record device, render dimensions, scene complexity, frame-time percentiles and
+ray/raster mode together rather than comparing bare FPS numbers.
+
+## 4. Program reusable runtime behavior
+
+Rust games link `aurora-engine` and implement its `Game` trait. See the existing
+small triangle or mesh demos as reference for the public API. Use the shared
+fixed-step timing and input APIs for deterministic gameplay. For static 2D
+collision queries, `physics_query::CollisionIndex2D` provides layered point,
+continuous box and overlap queries with query statistics; it does not replace
+the existing platformer character controller or simulate dynamic rigid bodies.
+The module's compile-checked documentation shows a swept-box example.
+
+## 5. Export and verify independently
+
+- **Native** builds for the operating system/architecture of the built local
+  player. macOS uses an ad-hoc signed `.app` for local testing; Windows uses a
+  standalone `.exe` and project file; Linux uses a native executable and project
+  file. Distribution signing/notarization and Windows SmartScreen reputation
+  are separate work.
+- **Web** contains the WebGPU player and project scene. Unzip into a clean
+  directory and serve it on localhost HTTP or a hosted HTTPS origin. It does
+  not depend on the running editor service.
+
+Test exports from a new directory and verify the startup scene, not only the
+currently visible scene. Use `scripts/validate-engine.sh` for the local
+engine-first release gate. The CI workflow adds native compile/tests on
+Windows, macOS and Linux plus browser-target and editor UI compilation.
+Actual gameplay, native window and GPU behavior on each target still requires
+real hardware/driver testing.

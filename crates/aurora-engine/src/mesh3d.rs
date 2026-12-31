@@ -80,7 +80,7 @@ impl Mesh3D {
                 uv: Vec2::new(0.0, 1.0),
             },
         ];
-        Self::new(vertices, vec![0, 1, 2, 0, 2, 3]).expect("unit plane indices are valid")
+        Self::new(vertices, vec![0, 2, 1, 0, 3, 2]).expect("unit plane indices are valid")
     }
 
     /// A unit cube (half-extent 0.5) with per-face normals and UVs.
@@ -267,6 +267,7 @@ pub struct GpuMesh {
     pub(crate) vertex_buffer: wgpu::Buffer,
     pub(crate) index_buffer: wgpu::Buffer,
     pub(crate) index_count: u32,
+    pub(crate) bounds: Option<crate::visibility::MeshBounds>,
 }
 
 impl GpuMesh {
@@ -297,6 +298,9 @@ impl GpuMesh {
         Self {
             vertex_buffer,
             index_buffer,
+            bounds: crate::visibility::MeshBounds::from_positions(
+                mesh.vertices.iter().map(|v| v.position),
+            ),
             index_count: u32::try_from(mesh.indices.len())
                 .unwrap_or_else(|_| panic!("mesh index count exceeds u32: {}", mesh.indices.len())),
         }
@@ -339,6 +343,18 @@ impl Material3D {
 mod tests {
     use super::*;
 
+    #[test]
+    fn procedural_winding_agrees_with_vertex_normals() {
+        for mesh in [Mesh3D::unit_plane(), Mesh3D::cube()] {
+            for face in mesh.indices.chunks_exact(3) {
+                let a = mesh.vertices[face[0] as usize];
+                let b = mesh.vertices[face[1] as usize];
+                let c = mesh.vertices[face[2] as usize];
+                let n = (b.position - a.position).cross(c.position - a.position);
+                assert!(n.dot(a.normal) > 0.);
+            }
+        }
+    }
     #[test]
     fn mesh_rejects_invalid_triangle_indices() {
         let vertex = MeshVertex {

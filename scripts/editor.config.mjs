@@ -3,7 +3,7 @@ import { fileURLToPath } from "node:url";
 
 const root = fileURLToPath(new URL("..", import.meta.url));
 const hardware = process.env.AURORA_HARDWARE === "1";
-const baseURL = "http://127.0.0.1:43128";
+const baseURL = `http://127.0.0.1:${Number(process.env.AURORA_EDITOR_PORT || 43128)}`;
 export default defineConfig({
   testDir: "../playtests",
   testMatch: "editor.spec.mjs",

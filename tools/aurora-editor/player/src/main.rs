@@ -1,9 +1,10 @@
 //! Runs authored Aurora scenes on native and WebGPU. The editor uses this
 //! same player with an authoring session and input overlays enabled.
+mod models;
 mod viewport;
 
 use aurora_engine::{run, Camera3D, Color, FrameCtx, Game, Material3D, Renderer};
-use aurora_project::{Command, Editor, Id, Project, Transform};
+use aurora_project::{Command, Editor, Evaluated, Id, Project, Transform};
 use glam::{Mat4, Vec2, Vec3};
 use serde_json::{json, Value};
 use viewport::{Gizmo, Handle, Viewport};
@@ -38,6 +39,12 @@ struct Player {
     handles: [Option<[f32; 2]>; 3],
     drag: Option<Drag>,
     error: Option<String>,
+    models: models::Models,
+    model_revision: Option<u64>,
+    frame_import: bool,
+    surface: [u32; 2],
+    rendered: [u32; 2],
+    rays_active: bool,
     #[cfg(target_arch = "wasm32")]
     published_revision: Option<u64>,
 }
@@ -64,12 +71,18 @@ impl Player {
             handles: [None; 3],
             drag: None,
             error: None,
+            models: models::Models::default(),
+            model_revision: None,
+            frame_import: false,
+            surface: [0; 2],
+            rendered: [0; 2],
+            rays_active: false,
             #[cfg(target_arch = "wasm32")]
             published_revision: None,
         }
     }
 
-    fn camera(&self, size: Vec2, world: &std::collections::BTreeMap<Id, Mat4>) -> Camera3D {
+    fn camera(&self, size: Vec2, evaluated: &[Evaluated<'_>]) -> Camera3D {
         let mut camera = Camera3D::new(size.x, size.y);
         camera.vertical_fov_radians = 40.0_f32.to_radians();
         camera.target = self.target;
@@ -82,14 +95,12 @@ impl Player {
             ) * self.distance
                 * fit;
         if self.playing && !self.orbit_override {
-            if let Some((entity, component)) = self
-                .editor
-                .scene()
-                .entities
-                .iter()
-                .find_map(|item| item.components.camera.map(|component| (item, component)))
-            {
-                let matrix = world[&entity.id];
+            if let Some((matrix, component)) = evaluated.iter().find_map(|part| {
+                part.item
+                    .components
+                    .camera
+                    .map(|component| (part.matrix, component))
+            }) {
                 camera.position = matrix.transform_point3(Vec3::ZERO);
                 camera.target = camera.position + matrix.transform_vector3(Vec3::NEG_Z).normalize();
                 camera.up = matrix.transform_vector3(Vec3::Y).normalize();
@@ -110,7 +121,9 @@ impl Player {
                     "sample" => Project::parse(EXAMPLE)?,
                     _ => Project::blank(),
                 };
+                models::validate_project(&project)?;
                 self.editor.open(project)?;
+                self.model_revision = None;
                 self.reset_play();
                 if self.authoring {
                     let first = self.editor.scene().entities.first().map(|entity| entity.id);
@@ -130,6 +143,31 @@ impl Player {
         }
         self.drag = None;
         match action {
+            "import" => {
+                let name = args["name"].as_str().ok_or("Model name is missing")?;
+                let data = args["data"].as_str().ok_or("Model data is missing")?;
+                models::validate(data)?;
+                self.editor.import_model(name.to_owned(), data.into())?;
+                self.frame_import = true;
+                Ok(())
+            }
+            "reimport" => {
+                let id: Id =
+                    serde_json::from_value(args["asset"].clone()).map_err(|e| e.to_string())?;
+                let data = args["data"].as_str().ok_or("Model data is missing")?;
+                models::validate(data)?;
+                self.editor.reimport_model(id, data.into())
+            }
+            "reveal" => {
+                let (scene, entity): (Id, Id) =
+                    serde_json::from_value(args.clone()).map_err(|e| e.to_string())?;
+                self.editor.reveal(scene, entity)?;
+                self.focus();
+                Ok(())
+            }
+            "prefab" => self.editor.edit_prefab(
+                serde_json::from_value::<Id>(args.clone()).map_err(|error| error.to_string())?,
+            ),
             "edit" => self.editor.apply(
                 serde_json::from_value::<Command>(args.clone())
                     .map_err(|error| error.to_string())?,
@@ -164,8 +202,49 @@ impl Player {
 
     fn focus(&mut self) {
         let world = self.editor.scene().world_transforms(0.0, None);
-        if let Some(matrix) = self.editor.selected().and_then(|id| world.get(&id)) {
+        if let Some((id, matrix)) = self
+            .editor
+            .selected()
+            .and_then(|id| world.get(&id).map(|matrix| (id, matrix)))
+        {
             self.target = matrix.transform_point3(Vec3::ZERO);
+            let mut min = Vec3::splat(f32::INFINITY);
+            let mut max = Vec3::splat(f32::NEG_INFINITY);
+            for part in self
+                .editor
+                .project()
+                .evaluate(self.editor.scene(), &world, 0.0)
+                .into_iter()
+                .filter(|part| part.owner == id)
+            {
+                let bounds = part
+                    .item
+                    .components
+                    .model
+                    .and_then(|id| self.models.get(id))
+                    .map(|model| model.bounds)
+                    .or_else(|| {
+                        part.item
+                            .components
+                            .mesh
+                            .map(|mesh| viewport::shape_bounds(mesh.shape))
+                    });
+                if let Some((lo, hi)) = bounds {
+                    for x in [lo.x, hi.x] {
+                        for y in [lo.y, hi.y] {
+                            for z in [lo.z, hi.z] {
+                                let point = part.matrix.transform_point3(Vec3::new(x, y, z));
+                                min = min.min(point);
+                                max = max.max(point);
+                            }
+                        }
+                    }
+                }
+            }
+            if min.is_finite() && max.is_finite() {
+                self.target = (min + max) * 0.5;
+                self.distance = (max - min).length().mul_add(1.65, 0.8).clamp(1.0, 75.0);
+            }
         }
     }
 
@@ -220,7 +299,8 @@ impl Player {
         if input.mouse_pressed(MouseButton::Left) {
             let scene = self.editor.scene();
             let world = scene.world_transforms(0.0, None);
-            let vp = self.camera(size, &world).view_projection();
+            let evaluated = self.editor.project().evaluate(scene, &world, 0.0);
+            let vp = self.camera(size, &evaluated).view_projection();
             let selected = self.editor.selected().and_then(|id| scene.entity(id));
             let handle = selected.and_then(|item| {
                 viewport::hit_handle(vp, size, world[&item.id], self.gizmo, pointer)
@@ -238,7 +318,9 @@ impl Player {
                     parent_inverse,
                 });
             } else {
-                let picked = viewport::pick(vp, size, scene, &world, pointer);
+                let picked = viewport::pick(vp, size, &evaluated, pointer, |id| {
+                    self.models.get(id).map(|model| model.bounds)
+                });
                 let _ = self.editor.select(picked);
             }
         }
@@ -303,7 +385,7 @@ impl Game for Player {
 
     fn on_start(&mut self, renderer: &mut Renderer) {
         self.viewport = Viewport::new(renderer);
-        renderer.set_clear_color(Color::rgb(0.014, 0.038, 0.069));
+        renderer.set_clear_color(Color::rgb(0.105, 0.114, 0.128));
         let mut sky = renderer.sky_settings();
         sky.enabled = false;
         renderer.set_sky_settings(sky);
@@ -312,7 +394,7 @@ impl Game for Player {
         renderer.set_shadow_settings(shadow);
         renderer.set_studio_lighting(2.0, 1.1);
         renderer.post_fx.chromatic = 0.0;
-        renderer.post_fx.vignette = 0.33;
+        renderer.post_fx.vignette = 0.18;
         renderer.post_fx.bloom_intensity = 0.40;
     }
 
@@ -334,6 +416,15 @@ impl Game for Player {
     }
 
     fn on_update(&mut self, ctx: &mut FrameCtx<'_>) {
+        if self.model_revision != Some(self.editor.revision()) {
+            if let Err(error) = self.models.sync(self.editor.project(), ctx.renderer) {
+                self.error = Some(error);
+            }
+            self.model_revision = Some(self.editor.revision());
+        }
+        if std::mem::take(&mut self.frame_import) {
+            self.focus();
+        }
         self.update_input(ctx);
         let scene = self.editor.scene();
         let world = scene.world_transforms(
@@ -341,15 +432,24 @@ impl Game for Player {
             self.drag.as_ref().map(|drag| (drag.id, drag.preview)),
         );
         let size = ctx.renderer.camera.viewport();
-        let camera = self.camera(size, &world);
+        let physical = ctx.renderer.size();
+        self.surface = [physical.width, physical.height];
+        ctx.renderer
+            .set_render_scale(self.editor.project().render_scale);
+        let rendered = ctx.renderer.scene_size();
+        self.rendered = [rendered.width, rendered.height];
+        self.rays_active = ctx.renderer.stats().ray_shadows_active;
+        ctx.renderer
+            .set_ray_traced_shadows(self.editor.project().ray_traced_shadows);
+        let evaluated = self.editor.project().evaluate(scene, &world, self.time);
+        let camera = self.camera(size, &evaluated);
         ctx.renderer.set_camera3d(&camera);
-        let light = scene
-            .entities
+        let light = evaluated
             .iter()
-            .find_map(|item| item.components.light.map(|light| (item, light)));
-        if let Some((item, light)) = light {
+            .find_map(|part| part.item.components.light.map(|light| (part.matrix, light)));
+        if let Some((matrix, light)) = light {
             ctx.renderer.set_directional_light(
-                world[&item.id].transform_vector3(Vec3::NEG_Z),
+                matrix.transform_vector3(Vec3::NEG_Z),
                 viewport::linear(light.color),
                 light.intensity,
             );
@@ -361,8 +461,23 @@ impl Game for Player {
         if self.authoring && !self.playing {
             self.viewport.draw_grid(ctx.renderer);
         }
-        for item in &scene.entities {
-            if let Some(mesh) = item.components.mesh {
+        for part in &evaluated {
+            if let Some(model) = part
+                .item
+                .components
+                .model
+                .and_then(|id| self.models.get(id))
+            {
+                for draw in &model.draws {
+                    ctx.renderer.queue_textured_mesh3d(
+                        draw.mesh,
+                        part.matrix,
+                        draw.material,
+                        draw.texture,
+                    );
+                }
+            }
+            if let Some(mesh) = part.item.components.mesh {
                 let color = viewport::linear(mesh.color);
                 let material = Material3D {
                     base_color: color,
@@ -375,7 +490,7 @@ impl Game for Player {
                     ),
                 };
                 self.viewport
-                    .draw_mesh(ctx.renderer, mesh.shape, world[&item.id], material);
+                    .draw_mesh(ctx.renderer, mesh.shape, part.matrix, material);
             }
         }
         self.handles = [None; 3];
@@ -404,6 +519,7 @@ impl Game for Player {
                 "can_undo": self.editor.can_undo(), "can_redo": self.editor.can_redo(),
                 "dragging": self.drag.is_some(), "time": self.time, "error": self.error,
                 "objects": self.editor.scene().entities.len(), "handles": self.handles,
+                "surface": self.surface, "rendered": self.rendered, "ray_shadows_active": self.rays_active,
             }),
         )
     }
@@ -469,7 +585,10 @@ fn main() -> std::process::ExitCode {
     } else {
         first.map(PathBuf::from)
     };
-    match load(path, verify) {
+    match load(path, verify).and_then(|project| {
+        models::validate_project(&project)?;
+        Ok(project)
+    }) {
         Ok(project) if verify => {
             println!(
                 "{}",

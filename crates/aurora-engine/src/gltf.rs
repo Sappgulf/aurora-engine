@@ -28,6 +28,8 @@ pub struct GltfMeshPart {
 pub struct TexturedGltfPart {
     pub part: GltfMeshPart,
     pub base_color_png: Option<Arc<[u8]>>,
+    /// Embedded UV0 base-color image in PNG or JPEG format.
+    pub base_color_image: Option<Arc<[u8]>>,
 }
 
 /// A parsed glTF scene reduced to flat, transform-baked mesh parts.
@@ -74,8 +76,8 @@ impl GltfScene {
         })
     }
 
-    /// Loads opaque UV0 base-color PNGs from GLB buffer views or inline
-    /// PNG data URIs. Texture images are shared by all primitives using them.
+    /// Loads UV0 base-color PNG or JPEG from GLB buffer views or inline
+    /// data URIs. Texture images are shared by all primitives using them.
     pub fn textured_parts(bytes: &[u8]) -> Result<Vec<TexturedGltfPart>, GltfError> {
         Self::parse(bytes, true)
     }
@@ -109,6 +111,8 @@ impl GltfScene {
             .ok_or(GltfError::MissingData("scene"))?;
 
         let mut parts = Vec::new();
+        let mut vertices = 0;
+        let mut triangles = 0;
         let mut images = HashMap::new();
         let mut stack: Vec<(gltf::Node<'_>, Mat4)> =
             scene.nodes().map(|node| (node, Mat4::IDENTITY)).collect();
@@ -120,8 +124,18 @@ impl GltfScene {
             let transform = parent * node_transform(&node);
             if let Some(mesh) = node.mesh() {
                 for primitive in mesh.primitives() {
+                    if parts.len() >= 128 {
+                        return Err(GltfError::Unsupported("more than 128 primitives"));
+                    }
                     let part = bake_primitive(&primitive, transform, resolve)?;
-                    let base_color_png = if textured {
+                    vertices += part.mesh.vertices.len();
+                    triangles += part.mesh.indices.len() / 3;
+                    if vertices > 300_000 || triangles > 300_000 {
+                        return Err(GltfError::Unsupported(
+                            "more than 300,000 vertices or triangles",
+                        ));
+                    }
+                    let base_color_image = if textured {
                         let info = primitive
                             .material()
                             .pbr_metallic_roughness()
@@ -143,27 +157,26 @@ impl GltfScene {
                                     let data = match image.source() {
                                         gltf::image::Source::View {
                                             view,
-                                            mime_type: "image/png",
+                                            mime_type: "image/png" | "image/jpeg",
                                         } => {
                                             let end = view
                                                 .offset()
                                                 .checked_add(view.length())
-                                                .ok_or(GltfError::MissingData("embedded PNG"))?;
+                                                .ok_or(GltfError::MissingData("embedded image"))?;
                                             let bytes = resolve(view.buffer())
                                                 .and_then(|buffer| buffer.get(view.offset()..end))
-                                                .ok_or(GltfError::MissingData("embedded PNG"))?;
+                                                .ok_or(GltfError::MissingData("embedded image"))?;
                                             Arc::<[u8]>::from(bytes)
                                         }
                                         gltf::image::Source::Uri { uri, .. }
-                                            if uri.starts_with("data:image/png;base64,") =>
+                                            if uri.starts_with("data:image/png;base64,")
+                                                || uri.starts_with("data:image/jpeg;base64,") =>
                                         {
                                             Arc::from(decode_data_uri(uri)?)
                                         }
-                                        _ => {
-                                            return Err(GltfError::Unsupported(
-                                                "base-color image source (use embedded PNG)",
-                                            ))
-                                        }
+                                        _ => return Err(GltfError::Unsupported(
+                                            "base-color image source (use embedded PNG or JPEG)",
+                                        )),
                                     };
                                     entry.insert(data)
                                 }
@@ -175,9 +188,14 @@ impl GltfScene {
                     } else {
                         None
                     };
+                    let base_color_png = base_color_image
+                        .as_ref()
+                        .filter(|bytes| bytes.starts_with(b"\x89PNG\r\n\x1a\n"))
+                        .cloned();
                     parts.push(TexturedGltfPart {
                         part,
                         base_color_png,
+                        base_color_image,
                     });
                 }
             }
@@ -222,6 +240,14 @@ fn bake_primitive<'a, 's, F>(
 where
     F: Clone + Fn(gltf::Buffer<'a>) -> Option<&'s [u8]>,
 {
+    if primitive.mode() != gltf::mesh::Mode::Triangles {
+        return Err(GltfError::Unsupported("non-triangle primitives"));
+    }
+    if !transform.is_finite() || !transform.inverse().is_finite() {
+        return Err(GltfError::Unsupported(
+            "singular or non-finite node transform",
+        ));
+    }
     let reader = primitive.reader(get_buffer_data);
     let mut positions: Vec<Vec3> = reader
         .read_positions()
@@ -229,7 +255,12 @@ where
         .map(Vec3::from)
         .collect();
 
-    let indices: Vec<u32> = match reader.read_indices() {
+    if positions.len() > 300_000 || positions.iter().any(|value| !value.is_finite()) {
+        return Err(GltfError::Unsupported(
+            "oversized or non-finite vertex buffer",
+        ));
+    }
+    let mut indices: Vec<u32> = match reader.read_indices() {
         Some(iter) => iter.into_u32().collect(),
         None => (0..positions.len() as u32).collect(),
     };
@@ -254,9 +285,18 @@ where
         return Err(GltfError::MissingData("consistent vertex attributes"));
     }
 
+    if normals.iter().any(|value| !value.is_finite()) || uvs.iter().any(|value| !value.is_finite())
+    {
+        return Err(GltfError::Unsupported("non-finite vertex attributes"));
+    }
     let normal_matrix = Mat3::from_mat4(transform).inverse().transpose();
     for position in &mut positions {
         *position = transform.transform_point3(*position);
+        if !position.is_finite() || position.abs().max_element() > 100_000.0 {
+            return Err(GltfError::Unsupported(
+                "model dimensions beyond Aurora's coordinate range",
+            ));
+        }
     }
     let vertices: Vec<MeshVertex> = positions
         .iter()
@@ -269,6 +309,11 @@ where
         })
         .collect();
 
+    if transform.determinant() < 0.0 {
+        for triangle in indices.chunks_exact_mut(3) {
+            triangle.swap(1, 2);
+        }
+    }
     let mesh = Mesh3D::new(vertices, indices).map_err(GltfError::InvalidGeometry)?;
 
     let material = primitive.material();
@@ -503,6 +548,65 @@ mod tests {
         let scene = GltfScene::from_bytes(&bytes).expect("GLB without normals parses");
         for vertex in &scene.meshes[0].mesh.vertices {
             assert_eq!(vertex.normal, Vec3::Z);
+        }
+    }
+
+    #[test]
+    fn mirrored_node_keeps_baked_faces_aligned_with_normals() {
+        let s = triangle_json(r#", "scale": [-2,3,1]"#, true, None);
+        let glb = glb_from_chunks(&s, &triangle_bin(true));
+        let scene = GltfScene::from_bytes(&glb).unwrap();
+        let mesh = &scene.meshes[0].mesh;
+        let [a, b, c] = [0, 1, 2].map(|i| mesh.vertices[mesh.indices[i] as usize]);
+        assert!(
+            (b.position - a.position)
+                .cross(c.position - a.position)
+                .dot(a.normal)
+                > 0.
+        );
+    }
+
+    #[test]
+    fn two_primitives_share_one_decodable_embedded_jpeg_or_png() {
+        use serde_json::json;
+        for (format, mime) in [
+            (image::ImageFormat::Jpeg, "jpeg"),
+            (image::ImageFormat::Png, "png"),
+        ] {
+            let mut image = std::io::Cursor::new(Vec::new());
+            image::DynamicImage::new_rgb8(2, 3)
+                .write_to(&mut image, format)
+                .unwrap();
+            let src = triangle_json("", true, None);
+            let mut doc: serde_json::Value = serde_json::from_str(&src).unwrap();
+            let mut bin = triangle_bin(true);
+            let offset = bin.len();
+            bin.extend_from_slice(bytemuck::cast_slice(&[0f32, 0., 1., 0., 0., 1.]));
+            doc["bufferViews"]
+                .as_array_mut()
+                .unwrap()
+                .push(json!({"buffer":0,"byteLength":24,"byteOffset":offset}));
+            doc["buffers"][0]["byteLength"] = json!(bin.len());
+            doc["accessors"]
+                .as_array_mut()
+                .unwrap()
+                .push(json!({"bufferView":3,"componentType":5126,"count":3,"type":"VEC2"}));
+            doc["images"] = json!([{"uri":format!("data:image/{mime};base64,{}", base64_encode(image.get_ref()))}]);
+            doc["textures"] = json!([{"source":0}]);
+            doc["materials"][0]["pbrMetallicRoughness"]["baseColorTexture"] = json!({"index":0});
+            let p = &mut doc["meshes"][0]["primitives"].as_array_mut().unwrap();
+            p[0]["attributes"]["TEXCOORD_0"] = json!(3);
+            p.push(p[0].clone());
+            let parts =
+                GltfScene::textured_parts(&glb_from_chunks(&doc.to_string(), &bin)).unwrap();
+            let a = parts[0].base_color_image.as_ref().unwrap();
+            assert!(Arc::ptr_eq(a, parts[1].base_color_image.as_ref().unwrap()));
+            assert_eq!(a.as_ref(), image.get_ref());
+            assert_eq!(
+                parts[0].base_color_png.is_some(),
+                format == image::ImageFormat::Png
+            );
+            assert_eq!(image::load_from_memory(a).unwrap().height(), 3);
         }
     }
 

@@ -1,19 +1,20 @@
 import { expect, test } from "@playwright/test";
 import { execFile, spawn } from "node:child_process";
 import { createServer } from "node:http";
-import { mkdir, readFile } from "node:fs/promises";
+import { mkdir, readFile, writeFile } from "node:fs/promises";
 import { createConnection, createServer as createTcpServer } from "node:net";
 import { join } from "node:path";
 import { promisify } from "node:util";
+import { PNG } from "pngjs";
 
 const exec = promisify(execFile);
-const origin = "http://127.0.0.1:43128";
+const origin = `http://127.0.0.1:${Number(process.env.AURORA_EDITOR_PORT || 43128)}`;
 const readState = (page) => page.frameLocator("iframe").locator("canvas").evaluate(() => JSON.parse(window.auroraState()));
 const readProject = (page) => page.frameLocator("iframe").locator("canvas").evaluate(() => JSON.parse(window.auroraDocument));
 const readSelected = (page) => page.frameLocator("iframe").locator("canvas").evaluate(() => {
   const state = JSON.parse(window.auroraState());
   const project = JSON.parse(window.auroraDocument);
-  return project.scenes.find((scene) => scene.id === state.scene)?.entities.find((entity) => entity.id === state.selection);
+  return [...project.scenes, ...project.prefabs].find((scene) => scene.id === state.scene)?.entities.find((entity) => entity.id === state.selection);
 });
 async function ready(page) {
   await page.goto("/");
@@ -40,6 +41,17 @@ test("scene authoring, components, gizmos, prefabs, history, save and reopen", a
   expect(original.name).toBe("Relay");
 
   const viewport = page.frameLocator("iframe").locator("canvas");
+  await page.bringToFront();
+  await viewport.focus();
+  await expect(viewport).toBeFocused();
+  // Surface resize and editor layout settle independently on a Retina window.
+  // Obtain gizmo coordinates only after the renderer matches this canvas.
+  await expect.poll(() => viewport.evaluate(canvas => {
+    const state = JSON.parse(window.auroraState());
+    const rect = canvas.getBoundingClientRect();
+    return [Math.round(rect.width * devicePixelRatio), Math.round(rect.height * devicePixelRatio)]
+      .every((value,i) => Math.abs(state.surface[i] - value) <= 1);
+  })).toBe(true);
   const box = await viewport.boundingBox();
   const state = await readState(page);
   const [x, y] = state.handles[0];
@@ -89,13 +101,22 @@ test("scene authoring, components, gizmos, prefabs, history, save and reopen", a
   await page.getByRole("button", { name: "Add scene" }).click();
   await expect.poll(async () => (await readProject(page)).scenes.length).toBe(2);
   await page.getByRole("button", { name: "Instantiate Field relay" }).click();
-  await expect.poll(async () => (await readSelected(page))?.name).toBe("Edited Relay");
+  await expect.poll(async () => (await readSelected(page))?.name).toBe("Field relay");
   const instance = await readSelected(page);
   expect(instance.id).not.toBe(original.id);
-  expect(instance.components.spin.degrees_per_second).toBe(92);
   const project = await readProject(page);
   const newScene = project.scenes.find((item) => item.name === "Second scene");
-  expect(newScene.entities.some((entity) => entity.parent === instance.id)).toBe(true);
+  expect(newScene.entities).toHaveLength(1);
+  const template = project.prefabs.find((item) => item.id === instance.prefab);
+  expect(template.entities.find((item) => item.parent === null).components.spin.degrees_per_second).toBe(92);
+  await page.getByRole("button", { name: "Edit source", exact: true }).click();
+  await expect.poll(async () => (await readState(page)).scene).toBe(template.id);
+  await input(page, "Degrees per second", 124);
+  await expect.poll(async () => (await readSelected(page))?.components.spin?.degrees_per_second).toBe(124);
+  await page.getByRole("button", { name: "Back to scene" }).click();
+  await expect.poll(async () => (await readState(page)).scene).toBe(newScene.id);
+  await page.locator(".tree").getByRole("button", { name: "Field relay", exact: true }).click();
+  await expect.poll(async () => (await readSelected(page))?.id).toBe(instance.id);
   await page.getByRole("button", { name: "Set startup" }).click();
   await expect.poll(async () => (await readProject(page)).startup).toBe(newScene.id);
 
@@ -130,6 +151,82 @@ test("scene authoring, components, gizmos, prefabs, history, save and reopen", a
   expect(await page.evaluate(() => document.documentElement.scrollWidth)).toBe(390);
   await page.screenshot({ path: testInfo.outputPath("mobile.png") });
   expect(errors).toEqual([]);
+});
+
+test("find, isolate and inspect: spacious desktop workspace and narrow panel switcher", async ({page},testInfo) => {
+  await ready(page);
+  const filter = page.getByRole("searchbox",{name:"Filter hierarchy"});
+  await filter.fill("Relay");
+  await expect(page.locator(".tree").getByRole("button",{name:"Relay",exact:true})).toBeVisible();
+  await filter.fill("nothing matches this");
+  await expect(page.getByText("No objects match", {exact:false})).toBeVisible();
+  await filter.fill("");
+  const box = await page.locator(".viewport").boundingBox();
+  await page.getByRole("button",{name:"Expand viewport"}).click();
+  await expect(page.locator(".inspector")).toBeHidden();
+  expect((await page.locator(".viewport").boundingBox()).width).toBeGreaterThan(box.width + 300);
+  await expect(page.getByRole("button",{name:"Restore panels"})).toBeVisible();
+  await page.frameLocator("iframe").locator("canvas").press("Escape");
+  await expect(page.locator(".outliner")).toBeVisible();
+  await page.screenshot({path:testInfo.outputPath("graphite-desktop.png")});
+  await page.setViewportSize({width:390,height:844});
+  await expect(page.getByRole("navigation",{name:"Editor panels"})).toBeVisible();
+  const panels = page.getByRole("navigation",{name:"Editor panels"});
+  await panels.getByRole("button",{name:"Inspector"}).click();
+  await expect(page.getByLabel("Position Y",{exact:true})).toBeVisible();
+  await expect(page.locator(".outliner")).toBeHidden();
+  await page.screenshot({path:testInfo.outputPath("graphite-inspector-390.png")});
+  await panels.getByRole("button",{name:"Library"}).click();
+  await page.getByRole("button",{name:"Assets",exact:true}).click();
+  await expect(page.getByRole("button",{name:"Import glTF"})).toBeVisible();
+  for (const w of [390,320]) {
+    await page.setViewportSize({width:w,height:844});
+    expect(await page.evaluate(()=>document.documentElement.scrollWidth)).toBe(w);
+  }
+  await panels.getByRole("button",{name:"Hierarchy"}).click();
+  await expect(filter).toBeVisible();
+});
+
+test("phone touch targets and panels work one-handed without an overflow rail", async ({browser},testInfo) => {
+  const context=await browser.newContext({viewport:{width:390,height:844},deviceScaleFactor:1,isMobile:true,hasTouch:true,baseURL:origin});
+  try {
+    const page=await context.newPage();
+    await ready(page);
+    const panels=page.getByRole("navigation",{name:"Editor panels"});
+    await panels.getByRole("button",{name:"Inspector"}).tap();
+    await expect(page.getByLabel("Position X",{exact:true})).toBeVisible();
+    await expect(page.locator(".outliner")).toBeHidden();
+    await page.screenshot({path:testInfo.outputPath("touch-inspector.png")});
+    await panels.getByRole("button",{name:"Library"}).tap();
+    await page.getByRole("button",{name:"Assets",exact:true}).tap();
+    const importControl=page.getByRole("button",{name:"Import glTF",exact:true});
+    expect((await importControl.boundingBox()).height).toBeGreaterThanOrEqual(44);
+    expect((await page.getByRole("button",{name:"Move",exact:true}).boundingBox()).width).toBeGreaterThanOrEqual(44);
+    await page.setViewportSize({width:320,height:640});
+    expect(await page.evaluate(()=>document.documentElement.scrollWidth)).toBe(320);
+  } finally { await context.close() }
+});
+
+test("sample preview never replaces a saved workspace", async ({page,context}) => {
+  await ready(page);
+  async function rename(tab, current, next) {
+    await tab.locator(".toolbar").getByRole("button",{name:current,exact:true}).click();
+    tab.once("dialog", dialog=>dialog.accept(next));
+    await tab.getByRole("button",{name:"Rename project",exact:true}).click();
+    await expect.poll(async ()=>(await readProject(tab)).name).toBe(next);
+  }
+  await rename(page,"Signal Station","Keep this workspace");
+  await expect(page.getByText("Saved locally",{exact:true})).toBeVisible();
+  await page.locator(".toolbar").getByRole("button",{name:"Keep this workspace",exact:true}).click();
+  const opening=context.waitForEvent("page");
+  await page.getByRole("button",{name:/Preview Signal Station/}).click();
+  const showcase=await opening;
+  await expect(showcase.getByRole("button",{name:"Play",exact:true})).toBeEnabled();
+  await expect(showcase.getByText("Showcase · not autosaved",{exact:true})).toBeVisible();
+  await rename(showcase,"Signal Station","Disposable preview");
+  await showcase.close();
+  await page.reload();
+  await expect.poll(async ()=>(await readProject(page)).name).toBe("Keep this workspace");
 });
 
 async function listen(server) {
@@ -171,7 +268,7 @@ async function launchAndCheck(executable, expected) {
   }
 }
 
-test("native and WebGPU exports run the edited startup scene", async ({ page }, testInfo) => {
+test("glTF, linked instances, and ray shadows survive both exports and a 4K WebGPU run", async ({ page, browser }, testInfo) => {
   await ready(page);
   const forbidden = await page.request.post(`${origin}/api/export/web`, {
     headers: { Origin: "http://example.invalid", "Content-Type": "application/json" }, data: "{}",
@@ -184,10 +281,86 @@ test("native and WebGPU exports run the edited startup scene", async ({ page }, 
   page.once("dialog", (dialog) => dialog.accept("Exported scene"));
   await page.getByRole("button", { name: "Add scene" }).click();
   await expect.poll(async () => (await readProject(page)).scenes.length).toBe(2);
-  await page.getByRole("button", { name: "Add object" }).click();
-  await page.getByRole("button", { name: "Sphere", exact: true }).click();
-  await expect.poll(async () => (await readSelected(page))?.components.mesh?.shape).toBe("sphere");
+  const initialAssetCount = (await readProject(page)).assets?.length ?? 0;
+  const file = await readFile("demos/mesh/assets/studio-crate.glb");
+  const jsonLength = file.readUInt32LE(12);
+  const gltf = JSON.parse(file.subarray(20, 20 + jsonLength).toString("utf8"));
+  gltf.buffers[0].uri = "mesh-data.bin";
+  const buffer = file.subarray(28 + jsonLength);
+  const assetInput = page.getByLabel("Import glTF model and dependencies");
+  await assetInput.setInputFiles({
+    name:"Workshop.gltf",mimeType:"model/gltf+json",buffer:Buffer.from(JSON.stringify(gltf)),
+  });
+  await expect(page.getByRole("status")).toContainText("mesh-data.bin");
+  const ambiguous = {...gltf, buffers:[{...gltf.buffers[0],uri:"lane-a/mesh.bin"},{...gltf.buffers[0],uri:"lane-b/mesh.bin"}]};
+  await assetInput.setInputFiles([
+    {name:"Ambiguous.gltf",mimeType:"model/gltf+json",buffer:Buffer.from(JSON.stringify(ambiguous))},
+    {name:"mesh.bin",mimeType:"application/octet-stream",buffer},
+  ]);
+  await expect(page.getByRole("status")).toContainText("Multiple dependencies use the filename mesh.bin");
+  expect((await readProject(page)).assets ?? []).toHaveLength(initialAssetCount);
+  await assetInput.setInputFiles([
+    { name: "Workshop.gltf", mimeType: "model/gltf+json", buffer: Buffer.from(JSON.stringify(gltf)) },
+    { name: "mesh-data.bin", mimeType: "application/octet-stream", buffer },
+  ]);
+  await expect.poll(async () => (await readSelected(page))?.name).toBe("Workshop");
+  const model = await readSelected(page);
+  expect(model.components.model).toBeTruthy();
+  const changedAsset = doc => doc.assets.find(asset => asset.id === model.components.model);
   await input(page, "Position X", 1.25);
+  page.once("dialog", (dialog) => dialog.accept("Linked model"));
+  await page.getByRole("button", { name: "Save selection" }).click();
+  await page.getByRole("button", { name: "Instantiate Linked model" }).click();
+  await expect.poll(async () => (await readSelected(page))?.prefab).toBeTruthy();
+  await page.getByRole("button", { name: "Instantiate Linked model" }).click();
+  await expect.poll(async () => (await readProject(page)).scenes[1].entities.length).toBe(3);
+  await page.getByRole("button", { name: "Edit source", exact: true }).click();
+  await expect.poll(async () => (await readSelected(page))?.name).toBe("Workshop");
+  await expect(page.getByRole("button", {name:"Back to scene"})).toBeVisible();
+  await input(page, "Position Y", 0.75);
+  await expect.poll(async () => (await readSelected(page)).transform.position[1]).toBe(0.75);
+  await page.getByRole("button", { name: "Back to scene" }).click();
+  await expect.poll(async () => (await readState(page)).scene).toBe((await readProject(page)).scenes[1].id);
+  // Reveal dependencies in a different authoring scope and atomically refresh
+  // the same model from a *different* source. No existing entities are removed.
+  await page.getByRole("button", { name:"Assets",exact:true }).click();
+  const usesButton = page.getByRole("button", { name:"Show uses of Workshop" });
+  await expect(usesButton).toHaveText("2 direct uses");
+  await expect(page.getByRole("button", { name:"Delete model Workshop" })).toBeDisabled();
+  await usesButton.click();
+  await page.getByRole("button", {name:"Prefab · Linked model / Workshop"}).click();
+  await expect(page.getByRole("button", { name:"Back to scene" })).toBeVisible();
+  await expect(page.getByLabel("Position Y", {exact:true})).toHaveValue("0.75");
+  const before = await readProject(page);
+  async function replaceWith(files) {
+    const chooser = page.waitForEvent("filechooser");
+    await page.getByRole("button", {name:"Reimport model Workshop"}).click();
+    await (await chooser).setFiles(files);
+  }
+  await replaceWith({name:"Broken.glb",mimeType:"model/gltf-binary",buffer:Buffer.from("not a model")});
+  await expect(page.getByRole("status")).toHaveClass(/error/);
+  expect(await readProject(page)).toEqual(before);
+  const replacement = { ...gltf, asset:{...gltf.asset, generator:"Aurora reimport fixture"} };
+  replacement.materials[0].pbrMetallicRoughness.baseColorFactor = [0.82,0.34,0.11,1];
+  await replaceWith([
+    {name:"Different name.gltf",mimeType:"model/gltf+json",buffer:Buffer.from(JSON.stringify(replacement))},
+    {name:"mesh-data.bin",mimeType:"application/octet-stream",buffer},
+  ]);
+  await expect.poll(async () => changedAsset(await readProject(page)).data).not.toBe(changedAsset(before).data);
+  const after = await readProject(page);
+  expect(after.scenes).toEqual(before.scenes);
+  expect(after.prefabs).toEqual(before.prefabs);
+  expect(after.assets).toHaveLength(initialAssetCount + 1);
+  expect(changedAsset(after)).toMatchObject({id:model.components.model,name:"Workshop"});
+  await page.getByRole("button", {name:"Undo",exact:true}).click();
+  await expect.poll(async () => changedAsset(await readProject(page)).data).toBe(changedAsset(before).data);
+  await page.getByRole("button", {name:"Redo",exact:true}).click();
+  await expect.poll(async () => changedAsset(await readProject(page)).data).toBe(changedAsset(after).data);
+  await page.screenshot({path:testInfo.outputPath("asset-usage-inspector.png")});
+  await page.getByRole("button", {name:"Scene · Exported scene / Workshop"}).click();
+  await expect.poll(async () => (await readSelected(page))?.id).toBe(model.id);
+  await page.getByRole("checkbox", { name: /Ray shadows/ }).check();
+  await expect.poll(async () => (await readState(page)).ray_shadows_active).toBe(true);
   await page.getByRole("button", { name: "Set startup" }).click();
   const startup = (await readProject(page)).scenes[1];
   await expect.poll(async () => (await readProject(page)).startup).toBe(startup.id);
@@ -209,14 +382,84 @@ test("native and WebGPU exports run the edited startup scene", async ({ page }, 
   });
   const port = await listen(staticServer);
   try {
-    const exported = await page.context().newPage();
-    await exported.goto(`http://127.0.0.1:${port}/nested/`);
-    await expect.poll(() => exported.evaluate(() => JSON.parse(window.auroraState?.() || "null")?.scene), { timeout: 20_000 }).toBe(startup.id);
-    await expect(exported.getByRole("status")).toContainText("Right-drag");
-    await expect.poll(() => exported.evaluate(() => JSON.parse(window.auroraDiagnostics?.() || "null")?.mesh_draw_calls)).toBe(1);
-    const packed = JSON.parse(await readFile(join(web, "scene.json"), "utf8"));
-    expect(packed.scenes[1].entities[0].transform.position[0]).toBe(1.25);
-    await exported.close();
+    const fourK = process.env.AURORA_HARDWARE === "1";
+    const context = await browser.newContext({
+      viewport: fourK ? { width: 1920, height: 1080 } : { width: 1000, height: 630 },
+      deviceScaleFactor: fourK ? 2 : 1,
+    });
+    try {
+      const exported = await context.newPage();
+      await exported.goto(`http://127.0.0.1:${port}/nested/`);
+      const state = () => exported.evaluate(() => JSON.parse(window.auroraState?.() || "null"));
+      const diagnostics = () => exported.evaluate(() => JSON.parse(window.auroraDiagnostics?.() || "null"));
+      await expect.poll(async () => (await state())?.scene, { timeout: 20000 }).toBe(startup.id);
+      await expect(exported.getByRole("status")).toContainText("Right-drag");
+      const resolution = fourK ? [3840, 2160] : [1000, 630];
+      await expect.poll(async () => (await state())?.surface).toEqual(resolution);
+      await expect.poll(async () => (await state())?.rendered).toEqual(resolution);
+      await expect.poll(async () => (await state())?.ray_shadows_active).toBe(true);
+      await expect.poll(async () => (await diagnostics())?.mesh_draw_calls).toBe(3);
+      await expect.poll(async () => (await diagnostics())?.shadow_draw_calls).toBe(0);
+      const packed = JSON.parse(await readFile(join(web, "scene.json"), "utf8"));
+      expect(packed.assets).toEqual(after.assets);
+      expect(packed.scenes[1].entities[0].transform.position[0]).toBe(1.25);
+      expect(packed.scenes[1].entities.filter((item) => item.prefab).length).toBe(2);
+      expect(packed.prefabs.find((item) => item.name === "Linked model").entities[0].transform.position[1]).toBe(0.75);
+
+      async function sample(label) {
+        const report = await exported.evaluate(async (mode) => {
+          const adapter = await navigator.gpu.requestAdapter();
+          const info = adapter.info;
+          const samples = [];
+          let last = 0;
+          for (let i = 0; i < 42; i++) {
+            await new Promise(requestAnimationFrame);
+            const data = JSON.parse(window.auroraDiagnostics());
+            if (i >= 6 && data.frame !== last) samples.push(data.frame_ms);
+            last = data.frame;
+          }
+          samples.sort((a, b) => a - b);
+          return { mode, samples: samples.length, p50: samples[Math.ceil(samples.length * .50) - 1],
+            p95: samples[Math.ceil(samples.length * .95) - 1], adapter: info.vendor,
+            architecture: info.architecture, description:info.description, ...JSON.parse(window.auroraState()) };
+        }, label);
+        expect(report.samples).toBeGreaterThan(8);
+        if (fourK) expect(`${report.adapter} ${report.architecture} ${report.description}`).not.toMatch(/swiftshader|llvmpipe|software/i);
+        const summary = JSON.stringify(report, null, 2);
+        await writeFile(testInfo.outputPath(label.replaceAll(" ", "-") + ".json"), summary);
+        await testInfo.attach(label, { body: summary, contentType: "application/json" });
+      }
+      await sample("full-scale ray shadows");
+      // Exclude the bottom status text. Check that real scene geometry reached
+      // the framebuffer, rather than accepting a healthy draw counter on black.
+      const pixels = PNG.sync.read(await exported.screenshot({path:testInfo.outputPath("export-full-resolution.png")}));
+      expect([pixels.width,pixels.height]).toEqual(resolution);
+      const colors = new Set();
+      let highlights = 0;
+      for (let y=10; y<pixels.height*0.85; y+=8) for (let x=10; x<pixels.width-10; x+=8) {
+        const i=4*(x+y*pixels.width);
+        const [r,g,b]=pixels.data.subarray(i,i+3);
+        colors.add(((r >>> 4)<<8) | ((g >>> 4)<<4) | (b >>> 4));
+        if (Math.max(r,g,b)>80) highlights++;
+      }
+      expect(colors.size).toBeGreaterThan(12);
+      expect(highlights).toBeGreaterThan(12);
+      await exported.evaluate((project) => window.auroraGame("load", JSON.stringify(JSON.stringify(project))), {
+        ...packed, ray_traced_shadows: false, render_scale: 1,
+      });
+      await expect.poll(async () => (await state())?.ray_shadows_active).toBe(false);
+      await expect.poll(async () => (await state())?.rendered).toEqual(resolution);
+      await expect.poll(async () => (await diagnostics())?.shadow_draw_calls).toBe(3);
+      await sample("full-scale raster shadows");
+      await exported.evaluate((project) => window.auroraGame("load", JSON.stringify(JSON.stringify(project))), {
+        ...packed, ray_traced_shadows: false, render_scale: 0.5,
+      });
+      await expect.poll(async () => (await state())?.rendered).toEqual(resolution.map((n) => n / 2));
+      await expect.poll(async () => (await diagnostics())?.shadow_draw_calls).toBe(3);
+      await sample("half-scale raster shadows");
+    } finally {
+      await context.close();
+    }
   } finally { staticServer.close(); }
 
   const nativeZip = testInfo.outputPath("native.zip");
@@ -225,7 +468,7 @@ test("native and WebGPU exports run the edited startup scene", async ({ page }, 
   await mkdir(native, { recursive: true });
   await exec("unzip", ["-q", nativeZip, "-d", native]);
   const app = join(native, "Aurora Scene.app");
-  const executable = process.platform === "darwin" ? join(app, "Contents", "MacOS", "aurora-scene") : join(native, "aurora-scene");
+  const executable = process.platform === "darwin" ? join(app, "Contents", "MacOS", "aurora-scene") : join(native, process.platform === "win32" ? "aurora-scene.exe" : "aurora-scene");
   if (process.platform === "darwin") await exec("codesign", ["--verify", "--strict", app]);
   const source = process.platform === "darwin" ? join(app, "Contents", "Resources", "scene.json") : join(native, "scene.json");
   const result = await exec(executable, ["--verify", source]);

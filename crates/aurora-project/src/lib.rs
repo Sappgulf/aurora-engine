@@ -7,12 +7,18 @@ pub use editor::{Command, Editor};
 use glam::{EulerRot, Mat4, Quat, Vec3};
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet};
+use std::sync::Arc;
 
-pub const VERSION: u32 = 1;
-pub const MAX_FILE_BYTES: usize = 2 * 1024 * 1024;
+pub const VERSION: u32 = 2;
+pub const MAX_FILE_BYTES: usize = 32 * 1024 * 1024;
+pub const MAX_MODEL_BYTES: usize = 16 * 1024 * 1024;
 const MAX_ENTITIES: usize = 512;
 const MAX_COLLECTIONS: usize = 32;
 pub type Id = u32;
+
+fn full_resolution() -> f32 {
+    1.0
+}
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -23,6 +29,12 @@ pub struct Project {
     pub next_id: Id,
     pub scenes: Vec<Scene>,
     pub prefabs: Vec<Prefab>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub assets: Vec<ModelAsset>,
+    #[serde(default)]
+    pub ray_traced_shadows: bool,
+    #[serde(default = "full_resolution")]
+    pub render_scale: f32,
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -33,12 +45,23 @@ pub struct Scene {
     pub entities: Vec<Entity>,
 }
 
+pub type Prefab = Scene;
+
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
-pub struct Prefab {
+pub struct ModelAsset {
     pub id: Id,
     pub name: String,
-    pub entities: Vec<Entity>,
+    /// Base64 GLB or self-contained glTF. Arc keeps undo snapshots shallow.
+    pub data: Arc<str>,
+}
+
+#[derive(Clone, Copy, Debug)]
+pub struct Evaluated<'a> {
+    /// Selecting a rendered prefab member selects its scene instance.
+    pub owner: Id,
+    pub item: &'a Entity,
+    pub matrix: Mat4,
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -49,6 +72,8 @@ pub struct Entity {
     pub parent: Option<Id>,
     pub transform: Transform,
     pub components: Components,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub prefab: Option<Id>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
@@ -101,6 +126,8 @@ impl Transform {
 pub struct Components {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub mesh: Option<Mesh>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub model: Option<Id>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub light: Option<Light>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -192,6 +219,7 @@ impl Entity {
             parent: None,
             transform: Transform::default(),
             components: Components::default(),
+            prefab: None,
         }
     }
 }
@@ -199,9 +227,14 @@ impl Entity {
 impl Project {
     pub fn parse(source: &str) -> Result<Self, String> {
         if source.len() > MAX_FILE_BYTES {
-            return Err("Project exceeds 2 MiB".to_owned());
+            return Err("Project exceeds 32 MiB".to_owned());
         }
-        let project: Self = serde_json::from_str(source).map_err(|error| error.to_string())?;
+        let mut project: Self = serde_json::from_str(source).map_err(|error| error.to_string())?;
+        if project.version == 1 {
+            // Older prefab instances were independent copies; their ownership
+            // cannot be inferred, so preserve their authored data as-is.
+            project.version = VERSION;
+        }
         project.validate()?;
         Ok(project)
     }
@@ -211,6 +244,9 @@ impl Project {
             return Err(format!("Unsupported project version {}", self.version));
         }
         valid_name(&self.name)?;
+        if !(0.5..=1.0).contains(&self.render_scale) {
+            return Err("Render scale must be between 50% and 100%".into());
+        }
         if self.scenes.is_empty()
             || self.scenes.len() > MAX_COLLECTIONS
             || self.prefabs.len() > MAX_COLLECTIONS
@@ -221,15 +257,49 @@ impl Project {
             return Err("Startup scene is missing".to_owned());
         }
         let mut ids = BTreeSet::new();
+        let mut asset_bytes = 0;
+        if self.assets.len() > MAX_COLLECTIONS {
+            return Err("Project supports up to 32 model assets".to_owned());
+        }
+        for asset in &self.assets {
+            claim_id(&mut ids, asset.id)?;
+            valid_name(&asset.name)?;
+            if asset.data.is_empty() || asset.data.len() > MAX_MODEL_BYTES.div_ceil(3) * 4 {
+                return Err("Model asset must contain up to 16 MiB of glTF data".to_owned());
+            }
+            asset_bytes += asset.data.len();
+        }
+        if asset_bytes > 27 * 1024 * 1024 {
+            return Err("Imported assets exceed the project payload budget".to_owned());
+        }
         for scene in &self.scenes {
             claim_id(&mut ids, scene.id)?;
             valid_name(&scene.name)?;
             validate_entities(&scene.entities, &mut ids)?;
+            let mut expanded = scene.entities.len();
+            for entity in &scene.entities {
+                self.validate_asset_reference(entity)?;
+                if let Some(id) = entity.prefab {
+                    let prefab = self
+                        .prefab(id)
+                        .ok_or_else(|| format!("Missing prefab {id}"))?;
+                    expanded += prefab.entities.len();
+                }
+            }
+            if expanded > 8 * MAX_ENTITIES {
+                return Err("Expanded scene exceeds 4096 objects".into());
+            }
         }
         for prefab in &self.prefabs {
             claim_id(&mut ids, prefab.id)?;
             valid_name(&prefab.name)?;
             validate_entities(&prefab.entities, &mut ids)?;
+            for entity in &prefab.entities {
+                self.validate_asset_reference(entity)?;
+                if entity.prefab.is_some() {
+                    return Err("Nested linked prefabs are not supported".into());
+                }
+            }
             if prefab
                 .entities
                 .iter()
@@ -250,6 +320,49 @@ impl Project {
         self.scenes.iter().find(|scene| scene.id == id)
     }
 
+    pub fn prefab(&self, id: Id) -> Option<&Prefab> {
+        self.prefabs.iter().find(|prefab| prefab.id == id)
+    }
+
+    fn validate_asset_reference(&self, entity: &Entity) -> Result<(), String> {
+        if let Some(id) = entity.components.model {
+            if !self.assets.iter().any(|asset| asset.id == id) {
+                return Err(format!("Missing model asset {id}"));
+            }
+        }
+        Ok(())
+    }
+
+    /// Evaluate source transforms once per prefab, then compose each placement.
+    pub fn evaluate<'a>(
+        &'a self,
+        scene: &'a Scene,
+        world: &BTreeMap<Id, Mat4>,
+        seconds: f32,
+    ) -> Vec<Evaluated<'a>> {
+        let mut templates = BTreeMap::new();
+        let mut output = Vec::with_capacity(scene.entities.len());
+        for item in &scene.entities {
+            let matrix = world[&item.id];
+            output.push(Evaluated {
+                owner: item.id,
+                item,
+                matrix,
+            });
+            if let Some(prefab) = item.prefab.and_then(|id| self.prefab(id)) {
+                let source = templates
+                    .entry(prefab.id)
+                    .or_insert_with(|| prefab.world_transforms(seconds, None));
+                output.extend(prefab.entities.iter().map(|part| Evaluated {
+                    owner: item.id,
+                    item: part,
+                    matrix: matrix * source[&part.id],
+                }));
+            }
+        }
+        output
+    }
+
     pub fn blank() -> Self {
         Self {
             version: VERSION,
@@ -262,6 +375,9 @@ impl Project {
                 entities: Vec::new(),
             }],
             prefabs: Vec::new(),
+            assets: Vec::new(),
+            ray_traced_shadows: false,
+            render_scale: 1.0,
         }
     }
 
