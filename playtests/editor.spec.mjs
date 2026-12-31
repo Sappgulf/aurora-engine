@@ -780,3 +780,19 @@ test("camera track previews without changing the document and sequences in one U
   await page.getByRole("button",{name:"Undo",exact:true}).click();
   await expect.poll(()=>readProject(page)).toEqual(before);
 });
+
+test("adaptive detail is reversible and profiler reports captured geometry", async ({page}) => {
+  await ready(page);
+  await page.getByRole("button",{name:"Profiler",exact:true}).click();
+  const toggle = page.getByRole("checkbox",{name:"Adaptive detail"});
+  await expect(toggle).not.toBeChecked();
+  await toggle.check();
+  await expect.poll(async () => (await readProject(page)).adaptive_detail).toBe(true);
+  await page.getByRole("button",{name:"Capture 120 frames"}).click();
+  await expect(page.getByText("Capture complete.",{exact:true})).toBeVisible({timeout:16000});
+  await expect(page.locator(".detail-report")).toContainText("Adaptive");
+  await page.getByRole("button",{name:"Set baseline"}).click();
+  await page.getByRole("button",{name:"Restore baseline camera"}).click();
+  await page.getByRole("button",{name:"Undo",exact:true}).click();
+  await expect(toggle).not.toBeChecked();
+});

@@ -782,7 +782,10 @@ function EditorApp() {
           </div> : shelf === "playtest" ? <Playtest download={download} report={status?.bots} send={send} disabled={locked} hasPlayer={hasPlayer}
             reveal={(id) => send("reveal", [scene.id, id])} /> : null}
           <Profiler childWindow={() => frame.current?.contentWindow} active={shelf === "profile" && !wideView}
-            status={status} download={download}/>
+            status={status} download={download} adaptive={Boolean(project?.adaptive_detail)}
+            restoreView={viewBlocked ? null : row=>row.shot_preview != null
+              ? send("shot_preview",row.shot_preview) : send("view",row.view)}
+            setAdaptive={editingDisabled ? null : enabled=>edit("set_adaptive_detail",{enabled})}/>
         </section>
       </main>
 

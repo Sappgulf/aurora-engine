@@ -1,6 +1,6 @@
 import React, { useEffect, useRef, useState } from "react";
 
-import { LIMIT, captureKey, summarize, timingReport } from "./timing.mjs";
+import { LIMIT, cameraView, captureKey, comparisonWarning, summarize, timingReport } from "./timing.mjs";
 export { summarize };
 const TIMEOUT = 15000;
 const finite = value => Number.isFinite(value) && value >= 0;
@@ -18,7 +18,7 @@ function Graph({ rows, baseline }) {
   </svg>;
 }
 
-export function Profiler({ childWindow, active, status, download }) {
+export function Profiler({ childWindow, active, status, download, adaptive, setAdaptive, restoreView }) {
   const [recording, setRecording] = useState(false);
   const [baseline, setBaseline] = useState([]);
   const [rows, setRows] = useState([]);
@@ -42,7 +42,7 @@ export function Profiler({ childWindow, active, status, download }) {
       try {
         const state = JSON.parse(child.auroraState() || "null");
         if (key !== null && (!state || key !== captureKey(state))) {
-          finish("Scene or render settings changed. Capture stopped.");
+          finish("Camera, scene or render settings changed. Capture stopped.");
           return;
         }
         const row = JSON.parse(child.auroraDiagnostics?.() || "null");
@@ -52,6 +52,7 @@ export function Profiler({ childWindow, active, status, download }) {
           if (warm++ >= 6) {
             key ??= captureKey(state);
             current.current.push({ ...row, scene: state.play?.scene ?? state.scene, revision: state.revision,
+              detail:state.detail, adaptive_detail:adaptive, view:cameraView(state),
               playing: state.playing, shot_preview: state.shot_preview ?? null, surface: state.surface, rendered: state.rendered });
             if (current.current.length % 8 === 0) setRows([...current.current]);
             if (current.current.length >= LIMIT) { finish("Capture complete."); return; }
@@ -88,8 +89,13 @@ export function Profiler({ childWindow, active, status, download }) {
   const last = summary?.last;
   const gpu = last?.gpu_passes_ms;
   const slowest = summary?.slowest;
+  const detail = summary?.detail;
+  const restore = reference?.last;
+  const canRestore = restoreView && restore && !recording && !restore.playing && !status?.playing
+    && restore.scene === status?.scene && (restore.view || restore.shot_preview != null);
+  const warning = comparisonWarning(last,reference?.last);
   const delta = (field) => {
-    if (!reference || !summary || recording || rows.length !== LIMIT || rows === baseline) return null;
+    if (warning || !reference || !summary || recording || rows.length !== LIMIT || rows === baseline) return null;
     const diff = summary[field] - reference[field];
     return <small className="profile-delta">{diff > 0 ? "+" : ""}{diff.toFixed(2)} ms</small>;
   };
@@ -111,7 +117,17 @@ export function Profiler({ childWindow, active, status, download }) {
         <button type="button" disabled={recording || !rows.length}
           onClick={() => download(new Blob([JSON.stringify(timingReport(rows, baseline), null, 2)], {type:"application/json"}), "aurora-profile.json")}>Save JSON</button>
       </div>
+      {canRestore && <button type="button" className="object-action restore-camera" onClick={()=>{
+        restoreView(restore);
+        setMessage("Baseline camera requested. Check framing before capturing.");
+      }}>Restore baseline camera</button>}
       <small>{message}</small>
+      <label className="detail-toggle">
+        <input type="checkbox" checked={Boolean(adaptive)} disabled={!setAdaptive || recording}
+          onChange={event=>setAdaptive(event.target.checked)}/>
+        Adaptive detail
+      </label>
+      <small>Project setting · Uses simpler spheres, rings and capsules when small on screen.</small>
     </section>
     <section className="profile-metrics">
       <dl aria-label="Observed frame timing">
@@ -120,6 +136,16 @@ export function Profiler({ childWindow, active, status, download }) {
         <div><dt>99th percentile</dt><dd>{ms(summary?.p99)}{delta("p99")}</dd></div>
         <div><dt>Over 16.7 ms</dt><dd>{summary ? `${summary.overBudget} / ${rows.length}` : "—"}</dd></div>
       </dl>
+      {warning && <p role="status" className="profile-warning">{warning} Match the baseline to compare timings.</p>}
+      {detail && last?.detail && <section className="detail-report" aria-label="Primitive detail">
+        <strong>Curved primitives · {last.adaptive_detail ? "Adaptive" : "Full detail"}</strong>
+        {detail.full ? <>
+          <span>{detail.submitted.toLocaleString()} / {detail.full.toLocaleString()} triangles per frame · {detail.savedPercent.toFixed(1)}% saved</span>
+          <meter aria-label="Triangle budget used" min="0" max={detail.full} value={detail.submitted}/>
+          <small>Last frame · {last.detail.levels[0]} full · {last.detail.levels[1]} medium · {last.detail.levels[2]} low</small>
+          <small>Average before visibility culling. Frame time also depends on lighting, shadows and other draws.</small>
+        </> : <small>No eligible primitives in this capture.</small>}
+      </section>}
       <dl aria-label="Renderer diagnostics">
         <div><dt>Mesh draws / culled</dt><dd>{last ? `${last.mesh_draw_calls} / ${last.culled_meshes}` : "—"}</dd></div>
         <div><dt>CPU submit</dt><dd>{ms(last?.render_cpu_ms)}</dd></div>
@@ -135,7 +161,7 @@ export function Profiler({ childWindow, active, status, download }) {
       </dl>}
       <p className="profile-note">{gpu ? "GPU timings are asynchronous. Missing passes show a dash." : "GPU timings unavailable."}</p>
       {slowest && <p className="profile-note">Slowest frame #{slowest.frame} · Fixed update {ms(slowest.fixed_cpu_ms)} · Update {ms(slowest.update_cpu_ms)} · CPU submit {ms(slowest.render_cpu_ms)}</p>}
-      {reference && <p className="profile-note">Dotted baseline · Scene #{reference.last.scene} · {reference.last.rendered?.join(" × ")} · Median {ms(reference.median)} · P95 {ms(reference.p95)} · P99 {ms(reference.p99)}. Negative changes are faster.</p>}
+      {reference && <p className="profile-note">Dotted baseline · Scene #{reference.last.scene} · {reference.last.rendered?.join(" × ")} · Median {ms(reference.median)} · P95 {ms(reference.p95)} · P99 {ms(reference.p99)}{reference.detail && ` · ${reference.detail.submitted.toLocaleString()} curved triangles/frame`}. Negative changes are faster.</p>}
       <p className="profile-note">Wall-clock frame intervals · 60 FPS guide · Draw counts and resolution reflect the last frame.</p>
     </section>
   </div>;

@@ -50,6 +50,9 @@ pub struct Project {
     /// original rendering when the field is absent.
     #[serde(default)]
     pub spatial_antialiasing: bool,
+    /// Allow simplified curved primitives at small projected sizes.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub adaptive_detail: bool,
     #[serde(default = "full_resolution")]
     pub render_scale: f32,
 }
@@ -808,6 +811,7 @@ impl Project {
             sounds: Vec::new(),
             ray_traced_shadows: false,
             spatial_antialiasing: false,
+            adaptive_detail: false,
             render_scale: 1.0,
         }
     }

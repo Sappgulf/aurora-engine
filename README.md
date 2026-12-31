@@ -316,6 +316,27 @@ post-processing measurements. Readbacks can lag the displayed frame.
 can be saved but cannot become a baseline. Captures stay in the editor window
 when switching panels and disappear when the window reloads.
 
+**Profiler → Adaptive detail** is a project-wide setting for built-in spheres,
+toruses and capsules. The renderer chooses one of three meshes using projected
+size, including camera lens, scale and internal resolution. The color and
+shadow passes use the same selected mesh. Picking and collision keep the
+full geometry. The setting starts off and is omitted from files when off.
+Older editors cannot load projects saved with it enabled.
+
+Compare at a fixed view. Capture a baseline, toggle Adaptive detail, then use
+**Restore baseline camera** before recording again. The button restores the
+editor orbit or the time on the current camera track, without changing project
+data. A changed track may frame the scene differently at the same time.
+Captures stop on orbit changes in edit mode. In Play, use a repeatable route.
+The report counts triangles for eligible primitives before visibility culling.
+Fewer submitted triangles do not imply fewer draw calls or faster frames.
+
+To generate the Copper Garden test scene, run
+`node scripts/detail-scene.mjs > garden.aurora.json` and open it in the
+editor. The 16-second camera path includes a cut at 12 seconds. Compare
+1440p or smaller views with high-resolution views using the internal
+resolution shown in the profiler.
+
 **Export → Single web page** makes one `.html` file that contains the whole
 game. Send it to someone or put it on any web host; it needs a WebGPU browser.
 

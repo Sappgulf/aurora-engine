@@ -49,9 +49,17 @@ const COLORS: [Color; 3] = [
     Color::rgb(0.43, 0.63, 0.91),
 ];
 
+struct Primitive {
+    shape: Shape,
+    full: Mesh3DHandle,
+    reduced: Option<([Mesh3DHandle; 2], [u32; 3])>,
+    triangles: Vec<[Vec3; 3]>,
+}
+
 #[derive(Default)]
 pub struct Viewport {
-    shapes: Vec<(Shape, Mesh3DHandle, Vec<[Vec3; 3]>)>,
+    shapes: Vec<Primitive>,
+    pub detail: crate::detail::Detail,
     white: TextureHandle,
     grid: Option<Mesh3DHandle>,
     lettering: Option<Lettering>,
@@ -88,14 +96,30 @@ impl Viewport {
         let shapes = SHAPES
             .map(|shape| {
                 let mesh = shape_mesh(shape);
-                (shape, renderer.upload_mesh3d(&mesh), triangles(&mesh))
+                let reduced = reduced_meshes(shape).map(|[medium, low]| {
+                    let counts = [&mesh, &medium, &low].map(|m| (m.indices.len() / 3) as u32);
+                    (
+                        [
+                            renderer.upload_mesh3d(&medium),
+                            renderer.upload_mesh3d(&low),
+                        ],
+                        counts,
+                    )
+                });
+                Primitive {
+                    shape,
+                    full: renderer.upload_mesh3d(&mesh),
+                    reduced,
+                    triangles: triangles(&mesh),
+                }
             })
-            .to_vec();
+            .into();
         let grid = renderer.upload_mesh3d(&grid_mesh());
         let texture = Texture::solid(&renderer.gpu(), Color::WHITE);
         let white = renderer.add_texture(texture);
         Self {
             shapes,
+            detail: Default::default(),
             white,
             grid: Some(grid),
             lettering: Lettering::new(renderer),
@@ -103,17 +127,25 @@ impl Viewport {
     }
 
     pub fn draw_mesh(
-        &self,
+        &mut self,
         renderer: &mut Renderer,
+        part: &Evaluated<'_>,
         shape: Shape,
-        matrix: Mat4,
         material: Material3D,
         surface: u8,
     ) {
-        if let Some((_, mesh, _)) = self.shapes.iter().find(|entry| entry.0 == shape) {
+        if let Some(primitive) = self.shapes.iter().find(|entry| entry.shape == shape) {
+            let mesh = if let Some(([medium, low], counts)) = primitive.reduced {
+                let level = self
+                    .detail
+                    .choose((part.owner, part.item.id), part.matrix, counts);
+                [primitive.full, medium, low][level]
+            } else {
+                primitive.full
+            };
             renderer.draw_mesh3d(MeshDraw3D {
-                mesh: *mesh,
-                transform: matrix,
+                mesh,
+                transform: part.matrix,
                 material,
                 maps: MaterialMaps::default(),
                 surface,
@@ -316,7 +348,11 @@ impl Viewport {
     pub fn shape_hit(&self, shape: Shape, origin: Vec3, displacement: Vec3) -> Option<f64> {
         let (min, max) = shape_bounds(shape);
         ray_box(origin - (min + max) * 0.5, displacement, (max - min) * 0.5)?;
-        let (_, _, triangles) = self.shapes.iter().find(|entry| entry.0 == shape)?;
+        let triangles = &self
+            .shapes
+            .iter()
+            .find(|entry| entry.shape == shape)?
+            .triangles;
         triangles
             .iter()
             .filter_map(|&triangle| cast_triangle(origin, displacement, triangle))
@@ -768,6 +804,15 @@ pub fn shape_triangles(shape: Shape) -> Vec<[Vec3; 3]> {
     triangles(&shape_mesh(shape))
 }
 
+fn reduced_meshes(shape: Shape) -> Option<[Mesh3D; 2]> {
+    match shape {
+        Shape::Sphere => Some([Mesh3D::uv_sphere(16, 10), Mesh3D::uv_sphere(8, 6)]),
+        Shape::Torus => Some([torus(20, 10), torus(12, 6)]),
+        Shape::Capsule => Some([capsule(16, 5), capsule(8, 3)]),
+        _ => None,
+    }
+}
+
 fn shape_mesh(shape: Shape) -> Mesh3D {
     match shape {
         Shape::Cube => Mesh3D::cube(),
@@ -917,6 +962,30 @@ mod tests {
                 );
             }
             assert!(volume > 0.1, "{shape:?} volume {volume}");
+        }
+    }
+
+    #[test]
+    fn reduced_geometry_keeps_silhouette_extents_and_full_pick_mesh() {
+        for shape in [Shape::Sphere, Shape::Torus, Shape::Capsule] {
+            let full = shape_mesh(shape);
+            let mut previous = full.indices.len();
+            for mesh in reduced_meshes(shape).unwrap() {
+                assert!(mesh.indices.len() < previous);
+                previous = mesh.indices.len();
+                let (low, high) = shape_bounds(shape);
+                for axis in AXES {
+                    let positions = mesh.vertices.iter().map(|vertex| axis.dot(vertex.position));
+                    assert!(
+                        (positions.clone().fold(f32::MIN, f32::max) - axis.dot(high)).abs() < 0.025
+                    );
+                    assert!((positions.fold(f32::MAX, f32::min) - axis.dot(low)).abs() < 0.025);
+                }
+                for vertex in &mesh.vertices {
+                    assert!(vertex.position.length() <= 0.5001 && vertex.normal.is_normalized());
+                }
+            }
+            assert_eq!(shape_triangles(shape), triangles(&full));
         }
     }
 

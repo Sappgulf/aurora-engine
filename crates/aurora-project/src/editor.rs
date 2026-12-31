@@ -42,6 +42,9 @@ pub enum Command {
     SetRayTracedShadows {
         enabled: bool,
     },
+    SetAdaptiveDetail {
+        enabled: bool,
+    },
     SetSpatialAntialiasing {
         enabled: bool,
     },
@@ -476,6 +479,7 @@ impl Snapshot {
             Command::SetStartup => self.project.startup = self.scene,
             Command::SetRenderScale { scale } => self.project.render_scale = scale,
             Command::SetRayTracedShadows { enabled } => self.project.ray_traced_shadows = enabled,
+            Command::SetAdaptiveDetail { enabled } => self.project.adaptive_detail = enabled,
             Command::SetSpatialAntialiasing { enabled } => {
                 self.project.spatial_antialiasing = enabled
             }
@@ -1007,6 +1011,21 @@ mod tests {
         assert_eq!(e.project().next_id, 1027);
         assert_eq!(e.scene().entities.len(), 1025);
         assert!(!e.can_undo());
+    }
+
+    #[test]
+    fn adaptive_detail_round_trips_and_undo_preserves_legacy_format() {
+        let old = serde_json::to_string(&Project::blank()).unwrap();
+        assert!(!old.contains("adaptive_detail"));
+        let mut e = Editor::new(Project::parse(&old).unwrap()).unwrap();
+        e.apply(serde_json::from_str(r#"{"op":"set_adaptive_detail","enabled":true}"#).unwrap())
+            .unwrap();
+        let next = serde_json::to_string(e.project()).unwrap();
+        assert!(Project::parse(&next).unwrap().adaptive_detail);
+        e.undo();
+        assert_eq!(serde_json::to_string(e.project()).unwrap(), old);
+        e.redo();
+        assert!(e.project().adaptive_detail);
     }
 
     #[test]

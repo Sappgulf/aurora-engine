@@ -1,11 +1,45 @@
 export const LIMIT = 120;
 export const BUDGET = 1000 / 60;
 
+// Weight the saving by triangle count. Averaging percentages would overstate
+// the effect of frames where only a few eligible primitives were submitted.
+export function detailSummary(rows) {
+  let full = 0, submitted = 0, samples = 0;
+  for (const {detail} of rows) {
+    if (!detail) continue;
+    full += detail.full_triangles;
+    submitted += detail.submitted_triangles;
+    samples++;
+  }
+  if (!samples) return null;
+  return {
+    samples, full:Math.round(full / samples), submitted:Math.round(submitted / samples),
+    savedPercent:full ? 100 * (full - submitted) / full : null,
+  };
+}
+
+// The engine reports radians, but the view command accepts degrees.
+export function cameraView(state) {
+  if (state.playing || state.shot_preview != null || !state.view_angles || !state.view_target) return null;
+  const [yaw,pitch] = state.view_angles.map(angle => Number((angle*180/Math.PI).toFixed(4)));
+  return {target:state.view_target, yaw, pitch, distance:state.view_distance};
+}
+
+export function comparisonWarning(a,b) {
+  if (!a || !b) return "";
+  if (a.scene !== b.scene || a.playing !== b.playing) return "Scene or play mode differs from baseline.";
+  if (a.shot_preview !== b.shot_preview) return "Camera preview time differs from baseline.";
+  if (JSON.stringify(a.view) !== JSON.stringify(b.view)) return "Orbit camera differs from baseline.";
+  if (JSON.stringify(a.rendered) !== JSON.stringify(b.rendered)) return "Internal resolution differs from baseline.";
+  return "";
+}
+
 export function summarize(rows) {
   if (!rows.length) return null;
   const times = rows.map(row => row.frame_ms).sort((a, b) => a - b);
   const middle = Math.floor(times.length / 2);
   return {
+    detail: detailSummary(rows),
     median: times.length % 2 ? times[middle] : (times[middle - 1] + times[middle]) / 2,
     p95: times[Math.ceil(times.length * .95) - 1],
     p99: times[Math.ceil(times.length * .99) - 1],
@@ -19,7 +53,7 @@ export function summarize(rows) {
 // A change during warm-up is harmless. Once sampling starts, keep the
 // original render settings and document revision together in one run.
 export function captureKey(state) {
-  return JSON.stringify([state.scene, state.play?.scene, state.revision, state.playing, state.shot_preview, state.surface, state.rendered,
+  return JSON.stringify([state.scene, state.play?.scene, state.revision, state.playing, state.shot_preview, cameraView(state), state.surface, state.rendered,
     state.ray_shadows_active, state.spatial_antialiasing_active]);
 }
 

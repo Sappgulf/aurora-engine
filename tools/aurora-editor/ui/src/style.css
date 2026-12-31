@@ -379,3 +379,13 @@ ul {padding:0;list-style:none}
 .shot-cues button[aria-pressed=true] {background:var(--selection)}
 .shot-exit {position:absolute;top:10px;left:10px;background:var(--panel);border-color:var(--accent)}
 .shot-track .shot-warning,.audit-scene .shot-warning {color:#f5ca8e}
+
+.detail-toggle {display:flex;align-items:center;gap:7px;min-height:44px;padding:0 8px;font-size:12px;border-radius:5px;background:var(--field);cursor:pointer}
+.detail-toggle input {accent-color:var(--accent);width:16px;min-height:16px;margin:0}
+.detail-report {display:grid;gap:4px;background:var(--field);border-radius:5px;padding:8px;font-size:12px;font-variant-numeric:tabular-nums}
+.detail-report strong {font-weight:550;color:var(--accent)}
+.detail-report small {color:var(--quiet);line-height:1.4}
+.detail-report meter {width:100%;height:9px}
+.profile-warning {color:#f5ca8e;font-size:12px;margin:0}
+
+.restore-camera {min-height:44px;white-space:normal;text-align:left}

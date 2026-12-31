@@ -13,7 +13,7 @@ specific practices to adapt, not a feature-count contest.
 | --- | --- | --- | --- |
 | Cinematics | [Unreal camera cuts](https://dev.epicgames.com/documentation/en-us/unreal-engine/cinematic-camera-cut-track-in-unreal-engine) blend between cameras and gameplay. [Godot Camera3D](https://docs.godotengine.org/en/stable/classes/class_camera3d.html) can become the current camera. | Scene shots support lens changes, timed cuts, eased transitions and scrubbing. A player takes priority. Each camera has one cue. | A skippable intro hands back player input and camera control exactly once, including after restart. |
 | Profiling | [Unreal Insights](https://dev.epicgames.com/documentation/en-us/unreal-engine/unreal-insights-in-unreal-engine) has CPU and GPU tracks. [Godot Visual Profiler](https://docs.godotengine.org/en/stable/tutorials/scripting/debug/debugger_panel.html) separates CPU and GPU rendering costs. | The editor locates the slowest observed frame and displays its CPU phases. GPU pass readback is asynchronous and can repeat. | Record the originating GPU frame number. Match samples to frames and show missing data without counting a repeated readback twice. |
-| Large environments | [Unreal World Partition](https://dev.epicgames.com/documentation/en-us/unreal-engine/world-partition-in-unreal-engine) streams nearby cells. [Godot visibility ranges](https://docs.godotengine.org/en/stable/tutorials/3d/visibility_ranges.html) support distance-based detail groups. | Aurora evaluates a whole scene before renderer culling. Culling alone leaves memory and scene evaluation costs. | First build distance-based groups with separate enter and exit distances. Replay the same camera path and compare visible draws, shadows, memory and P95 with fixed resolution. Then test loading and unloading cells under rapid direction changes. |
+| Large environments | [Unreal World Partition](https://dev.epicgames.com/documentation/en-us/unreal-engine/world-partition-in-unreal-engine) streams nearby cells. [Godot visibility ranges](https://docs.godotengine.org/en/stable/tutorials/3d/visibility_ranges.html) support distance-based detail groups. | Aurora evaluates the whole scene. Curved primitives now have three optional levels of detail. Culling alone leaves memory and scene evaluation costs. | Extend detail selection to imported meshes and groups with authored alternatives. Replay the same camera path and compare visible draws, shadows, memory and P95 with fixed resolution. Then test loading and unloading cells under rapid direction changes. |
 | Character motion | [Unreal Blend Spaces](https://dev.epicgames.com/documentation/en-us/unreal-engine/blend-spaces-in-unreal-engine) and [Godot AnimationTree](https://docs.godotengine.org/en/stable/tutorials/animation/animation_tree.html) blend clips from parameter values. | Aurora already poses imported rigs and fades between locomotion clips over 0.18 seconds. The Inspector exposes named clips and speed. | Add speed-driven blending with synchronized footfalls. Measure foot sliding through acceleration, stopping and reversal on two rigs. |
 
 Prioritize large-scene measurements before increasing object limits. Use a
@@ -21,6 +21,25 @@ saved track for a repeatable camera path with the same render size and scene.
 Then tackle character blending and skippable camera handoffs. For an editor
 advantage, keep before/after captures, asset references and reversible edits
 accessible from one project without an external profiling session.
+
+### Copper Garden geometry comparison
+
+The fixture in `scripts/detail-scene.mjs` has 848 curved objects. A CPU-only
+sweep evaluated the authored camera track and the same Rust detail selector
+used by the player. Each run sampled 0 through 16 seconds at 60 intervals
+per second with fixed internal resolution. Counts below are average triangles
+per sample for eligible geometry, before visibility culling.
+
+| Resolution | Full detail | Adaptive | Reduction |
+| --- | ---: | ---: | ---: |
+| 1280 × 720 | 739,328 | 355,439 | 51.9% |
+| 1920 × 1080 | 739,328 | 402,695 | 45.5% |
+| 3840 × 2160 | 739,328 | 506,544 | 31.5% |
+
+These measurements exclude graphics hardware, actual draw counts and frame
+time. Switching mesh handles can also change shadow cache reuse. Inspect
+silhouettes and moving shadows at threshold crossings before enabling the
+setting for a production project.
 
 ## What the established engines do well
 

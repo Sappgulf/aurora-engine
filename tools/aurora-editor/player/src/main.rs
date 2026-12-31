@@ -3,6 +3,7 @@
 mod anim;
 mod bots;
 mod brush;
+mod detail;
 mod land;
 mod models;
 mod play;
@@ -1229,6 +1230,12 @@ impl Game for Player {
         if show_overlays {
             self.viewport.draw_grid(ctx.renderer);
         }
+        self.viewport.detail.begin(
+            &camera,
+            rendered.height,
+            self.editor.project().adaptive_detail,
+            (scene.id, self.editor.revision(), self.playing),
+        );
         for part in &evaluated {
             if let Some(id) = part.item.components.model {
                 let key = (part.owner, part.item.id);
@@ -1276,8 +1283,8 @@ impl Game for Player {
                 };
                 self.viewport.draw_mesh(
                     ctx.renderer,
+                    part,
                     mesh.shape,
-                    part.matrix,
                     material,
                     mesh.surface as u8,
                 );
@@ -1392,6 +1399,7 @@ impl Game for Player {
                 "selection": self.editor.selected(), "playing": self.playing, "gizmo": self.gizmo,
                 "can_undo": self.editor.can_undo(), "can_redo": self.editor.can_redo(),
                 "shot_preview": self.shot_preview, "dragging": self.drag.is_some(), "time": self.time, "error": self.error,
+                "detail": self.viewport.detail.stats,
                 "objects": self.editor.scene().entities.len(), "handles": self.handles,
                 "surface": self.surface, "rendered": self.rendered, "ray_shadows_active": self.rays_active,
                 "spatial_antialiasing_active": self.antialiasing_active,
