@@ -18,6 +18,7 @@ func turnOff(_ setter: String, on target: NSObject) {
 final class EditorWindow: NSObject, NSWindowDelegate, WKUIDelegate, WKNavigationDelegate, WKDownloadDelegate {
     let window: NSWindow
     let webView: WKWebView
+    private var downloads: [ObjectIdentifier: PendingDownload] = [:]
     var closed: ((EditorWindow) -> Void)?
     var opened: ((EditorWindow) -> Void)?
 
@@ -79,13 +80,23 @@ final class EditorWindow: NSObject, NSWindowDelegate, WKUIDelegate, WKNavigation
         panel.nameFieldStringValue = suggestedFilename
         panel.beginSheetModal(for: window) { result in
             guard result == .OK, let url = panel.url else { completionHandler(nil); return }
-            // The panel already confirmed replacement; WebKit will not overwrite.
-            try? FileManager.default.removeItem(at: url)
-            completionHandler(url)
+            let pending = PendingDownload(destination: url)
+            self.downloads[ObjectIdentifier(download)] = pending
+            completionHandler(pending.staging)
+        }
+    }
+
+    func downloadDidFinish(_ download: WKDownload) {
+        guard let pending = downloads.removeValue(forKey: ObjectIdentifier(download)) else { return }
+        do { try pending.finish() }
+        catch {
+            pending.discard()
+            NSAlert(error: error).beginSheetModal(for: window)
         }
     }
 
     func download(_ download: WKDownload, didFailWithError error: Error, resumeData: Data?) {
+        downloads.removeValue(forKey: ObjectIdentifier(download))?.discard()
         if (error as NSError).code == NSURLErrorCancelled { return }
         let alert = NSAlert(error: error)
         alert.beginSheetModal(for: window)
@@ -255,6 +266,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             command($0, "Save Project…", "save", "s")
             $0.addItem(.separator())
             command($0, "Import glTF…", "import", "i")
+            command($0, "Import Sound…", "import_sound")
+            $0.addItem(.separator())
+            command($0, "Project Audit…", "audit")
             command($0, "Export Mac App…", "export_native", "e")
             command($0, "Export for Web…", "export_web", "e", [.command, .shift])
             command($0, "Export Single Web Page…", "export_page", "")
@@ -277,7 +291,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             $0.addItem(withTitle: "Enter Full Screen", action: #selector(NSWindow.toggleFullScreen(_:)), keyEquivalent: "f").keyEquivalentModifierMask = [.command, .control]
             NSApp.windowsMenu = $0
         }
-        menu("Help") { command($0, "Keyboard Shortcuts", "shortcuts", "/") }
+        menu("Help") {
+            command($0, "Editor Tour…", "tour")
+            command($0, "Keyboard Shortcuts", "shortcuts", "/")
+        }
         NSApp.mainMenu = bar
     }
 }

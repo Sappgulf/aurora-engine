@@ -1,5 +1,6 @@
 // Page side of agent access: receives requests from the local server, runs
 // them against the live viewport, and reports each request's own outcome.
+import { waitForFrame } from "./frames.mjs";
 import { importModel, importSound } from "./assets.js";
 
 const FRAME_TIMEOUT = 12_000;
@@ -8,24 +9,16 @@ let nextRequest = 1;
 const parse = (text) => JSON.parse(text || "null");
 
 /** Runs one viewport action and resolves in the same frame that rendered it. */
-function perform(child, action, args = null, onFrame = () => undefined) {
-  if (typeof child?.auroraGame !== "function") return Promise.reject(new Error("The viewport is still starting."));
+async function perform(child, action, args = null, onFrame = () => undefined) {
+  if (typeof child?.auroraGame !== "function") throw new Error("The viewport is still starting.");
   const id = nextRequest++;
-  return new Promise((resolve, reject) => {
-    const timer = setTimeout(() => reject(new Error(
-      "The viewport is not drawing. Bring the editor window to the front and try again.")), FRAME_TIMEOUT + 250);
-    child.auroraGame("agent", JSON.stringify({ id, action, args, expires: Date.now() + FRAME_TIMEOUT }));
-    const check = () => {
-      const state = parse(child.auroraState());
-      if (state?.agent?.id !== id) { child.requestAnimationFrame(check); return; }
-      clearTimeout(timer);
-      if (state.agent.error) { reject(new Error(state.agent.error)); return; }
-      try { resolve({ state, created: state.agent.created, frame: onFrame() }); }
-      catch (error) { reject(error); }
-    };
-    // Registered after the viewport's own redraw request, so it runs after it.
-    child.requestAnimationFrame(check);
-  });
+  child.auroraGame("agent", JSON.stringify({ id, action, args, expires: Date.now() + FRAME_TIMEOUT }));
+  return waitForFrame(child, () => {
+    const state = parse(child.auroraState());
+    if (state?.agent?.id !== id) return;
+    if (state.agent.error) throw new Error(state.agent.error);
+    return { state, created: state.agent.created, frame: onFrame() };
+  }, FRAME_TIMEOUT + 250);
 }
 
 function documentOf(child, full) {
@@ -46,8 +39,6 @@ function capture(child, maxWidth) {
   return { width: copy.width, height: copy.height, data: copy.toDataURL("image/jpeg", 0.88).split(",")[1] };
 }
 
-const nextFrame = (child) => new Promise((resolve) => child.requestAnimationFrame(resolve));
-
 async function screenshot(child, { max_width: maxWidth = 1280, through_camera: throughCamera = false, clean = false }) {
   const before = parse(child.auroraState());
   try {
@@ -56,7 +47,8 @@ async function screenshot(child, { max_width: maxWidth = 1280, through_camera: t
     // Shadow maps, textures, and layout changes settle on the following frame.
     await perform(child, "noop");
     // Each further frame refines anti-aliasing and soft shadows.
-    for (let i = 0; i < 14; i++) await nextFrame(child);
+    let remaining = 14;
+    await waitForFrame(child, () => --remaining === 0 ? true : undefined, FRAME_TIMEOUT);
     return (await perform(child, "noop", null, () => capture(child, maxWidth))).frame;
   } finally {
     if (clean) await perform(child, "overlays", before.overlays).catch(() => {});

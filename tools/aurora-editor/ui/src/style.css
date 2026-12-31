@@ -294,3 +294,13 @@ ul {padding:0;list-style:none}
 @media (pointer:coarse), (max-width:760px) {
   .transform-tools button,.transform-tools select,.link-scale {min-height:44px;min-width:44px}
 }
+
+.audit-scene {min-width:0;overflow-wrap:anywhere;background:var(--panel);border:1px solid var(--line);border-radius:6px;padding:10px 12px}
+.audit-scene h3 {margin-top:0;font-size:14px}
+.audit-scene small {margin-left:8px;color:var(--accent);font-weight:500}
+.audit-scene p {margin:4px 0}
+.audit-scene button {min-height:44px;color:var(--accent);padding-inline:6px;white-space:normal}
+.tour-steps {margin:0;padding-left:22px;color:var(--accent)}
+.tour-steps button {width:100%;white-space:normal;display:grid;justify-content:stretch;text-align:left;gap:2px;padding:8px;min-height:44px}
+.tour-steps span {color:var(--quiet);line-height:1.45}
+.toolbar-menu > .menu {max-height:calc(100dvh - 120px);overflow-y:auto}

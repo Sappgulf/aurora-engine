@@ -648,3 +648,24 @@ test("glTF, linked instances, and ray shadows survive both exports and a 4K WebG
   expect(JSON.parse(result.stdout).startup).toBe(startup.id);
   await launchAndCheck(executable, startup);
 });
+
+test("editor tour and audit reveal the playable sample's player without editing the project", async ({ page }) => {
+  await ready(page);
+  const menu = page.locator(".project-button");
+  await menu.click();
+  await page.getByRole("button", { name: "Editor tour…" }).click();
+  await page.getByRole("button", { name: /Measure performance/ }).click();
+  await expect(page.getByRole("button", { name: "Capture 120 frames" })).toBeVisible();
+  await menu.click();
+  page.once("dialog", dialog => dialog.accept());
+  await page.getByRole("button", { name: "Open playable sample" }).click();
+  await expect(menu).toContainText("Lost Beacon");
+  const before = await readProject(page);
+  await menu.click();
+  await page.getByRole("button", { name: "Project audit…" }).click();
+  const audit = page.getByRole("dialog", { name: "Project audit" });
+  await expect(audit).toContainText("1 player");
+  await audit.getByRole("button", { name: "Inspect player" }).click();
+  await expect.poll(async () => (await readSelected(page))?.name).toBe("Explorer");
+  expect(await readProject(page)).toEqual(before);
+});

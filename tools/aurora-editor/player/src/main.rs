@@ -1534,6 +1534,28 @@ mod snap_tests {
     }
 
     #[test]
+    fn queued_input_recognizes_a_player_inside_a_linked_prefab() {
+        let mut project = Project::blank();
+        let mut hero = aurora_project::Entity::new(3, "Hero".into());
+        hero.components.player = Some(Default::default());
+        project.prefabs.push(Scene {
+            id: 2,
+            name: "Character".into(),
+            entities: vec![hero],
+            environment: None,
+        });
+        let mut instance = aurora_project::Entity::new(4, "Spawn".into());
+        instance.prefab = Some(2);
+        project.scenes[0].entities.push(instance);
+        project.next_id = 5;
+        let exported = Player::new(project.clone(), false);
+        assert_eq!(exported.play.stage, Stage::Title);
+        let mut player = Player::new(project, true);
+        player.command("play", &json!(true)).unwrap();
+        player.command("drive", &json!([{"seconds": 1}])).unwrap();
+    }
+
+    #[test]
     fn queued_input_plays_through_goals_into_the_next_scene_and_back() {
         let mut project = Project::blank();
         project.scenes.push(aurora_project::Scene {

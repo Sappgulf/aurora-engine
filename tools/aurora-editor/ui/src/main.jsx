@@ -2,7 +2,8 @@ import React, { useEffect, useMemo, useRef, useState } from "react";
 import { createRoot } from "react-dom/client";
 import { connectAgents } from "./agent.js";
 import { importModel, importSound, keepUnreadableDraft, loadDraft, saveDraft } from "./assets.js";
-import { AgentsDialog, ShortcutsDialog } from "./dialogs.jsx";
+import { assetReferences, inspectScene, checkImport } from "./audit.mjs";
+import { AgentsDialog, AuditDialog, ShortcutsDialog, TourDialog } from "./dialogs.jsx";
 import { ColorField, Field, Toggle, VectorField } from "./fields.jsx";
 import { componentNames, defaults, gameplay, looks, shapeNames, studioLook } from "./catalog.js";
 import { BrushBar, ComponentFields, newLandscape } from "./components.jsx";
@@ -272,25 +273,12 @@ function EditorApp() {
   // Objects can change while the game runs; scenes and the view cannot.
   const locked = !project;
   const editingDisabled = locked || status?.playing;
-  const hasPlayer = Boolean(scene?.entities.some((item) => item.components.player));
+  const hasPlayer = useMemo(() => Boolean(scene && inspectScene(scene, project.prefabs).players.length), [scene, project]);
   const duplicable = Boolean(selected && (!activePrefab || selected.parent != null));
   const snapping = status?.snapping;
   const snapTool = status?.gizmo ?? "move";
   const snapField = snapFields[snapTool];
-  const assetUses = useMemo(() => {
-    const uses = new Map();
-    function collect(scenes, kind) {
-      for (const scene of scenes ?? []) for (const object of scene.entities) {
-        const id = object.components.model;
-        if (!id) continue;
-        if (!uses.has(id)) uses.set(id, []);
-        uses.get(id).push({ scene: scene.id, object: object.id, label: `${kind} · ${scene.name} / ${object.name}` });
-      }
-    }
-    collect(project?.scenes, "Scene");
-    collect(project?.prefabs, "Prefab");
-    return uses;
-  }, [project]);
+  const assetUses = useMemo(() => project && assetReferences(project), [project]);
   const viewBlocked = pendingView !== null && (status?.scene !== pendingView.scene
     || (pendingView.entity != null && status?.selection !== pendingView.entity));
 
@@ -430,8 +418,15 @@ function EditorApp() {
     event.target.value = "";
     if (!file) return;
     if (file.size > maxFileBytes) { setNotice("Project exceeds 32 MiB."); return; }
-    try { send("load", await file.text()); setNotice(""); }
-    catch { setNotice("The project file could not be read."); }
+    const before = revision.current;
+    let json;
+    try { json = await file.text(); }
+    catch { setNotice("The project file could not be read."); return; }
+    try {
+      checkImport(JSON.parse(frame.current.contentWindow.auroraState()), before, "project");
+      send("load", json);
+      setNotice("");
+    } catch (error) { setNotice(error.message); }
   }
   async function openModel(event, target = null) {
     const files = Array.from(event.target.files ?? []);
@@ -441,7 +436,7 @@ function EditorApp() {
       const before = target?.revision ?? revision.current;
       const model = await importModel(files);
       const live = JSON.parse(frame.current.contentWindow.auroraState());
-      if (live.revision !== before || live.playing) throw new Error("Project changed. Choose the model file again.");
+      checkImport(live, before, "model");
       setNotice("");
       if (target) send("reimport", { asset: target.id, data:model.data });
       else send("import", model);
@@ -451,8 +446,14 @@ function EditorApp() {
     const [file] = event.target.files ?? [];
     event.target.value = "";
     if (!file) return;
-    try { send("import_sound", await importSound(file)); setNotice(""); setShelf("assets"); }
-    catch (error) { setNotice(error.message); }
+    try {
+      const before = revision.current;
+      const sound = await importSound(file);
+      checkImport(JSON.parse(frame.current.contentWindow.auroraState()), before, "sound");
+      send("import_sound", sound);
+      setNotice("");
+      setShelf("assets");
+    } catch (error) { setNotice(error.message); }
   }
   async function exportScene(platform) {
     if (!project || exporting) return;
@@ -466,7 +467,7 @@ function EditorApp() {
       });
       if (!response.ok) throw new Error(await response.text());
       download(await response.blob(), `${assetFilename(JSON.parse(documentText).name)}${platform === "page" ? ".html" : `-${platform}.zip`}`);
-      setNotice(`${exportNames[platform]} export downloaded.${platform === "page" ? " Send the file to anyone, or put it on any web host." : ""}`);
+      setNotice(`${exportNames[platform]} export prepared.${platform === "page" ? " Send the file to anyone, or put it on any web host." : ""}`);
     } catch (error) { setNotice(error.message || "Export failed."); }
     finally { setExporting(false); }
   }
@@ -524,6 +525,9 @@ function EditorApp() {
     new: () => { if (!editingDisabled && window.confirm("Start a new project? Save the current one first if you want to keep it.")) send("blank"); },
     export_page: () => exportScene("page"),
     import: () => { if (!editingDisabled) assetInput.current.click(); },
+    import_sound: () => { if (!editingDisabled) soundInput.current.click(); },
+    tour: () => { setMenu(null); setDialog("tour"); },
+    audit: () => { if (project) { setMenu(null); setDialog("audit"); } },
     play: () => { if (project) send("play"); },
     undo: () => { if (!locked) send("undo"); },
     redo: () => { if (!locked) send("redo"); },
@@ -550,6 +554,8 @@ function EditorApp() {
           <button type="button" disabled={editingDisabled} onClick={() => ask("Project name", project.name, (name) => edit("name_project", { name }))}>Rename project</button>
           <button type="button" disabled={editingDisabled} onClick={() => { setMenu(null); fileInput.current.click(); }}>Open project…</button>
           <button type="button" disabled={!project} onClick={saveProject}>Save project</button>
+          <button type="button" disabled={!project} onClick={commands.current.tour}>Editor tour…</button>
+          <button type="button" disabled={!project} onClick={commands.current.audit}>Project audit…</button>
           <button type="button" disabled={editingDisabled} onClick={() => { setMenu(null); commands.current.new(); }}>New project</button>
           <button type="button" disabled={editingDisabled} onClick={() => {
             setMenu(null);
@@ -705,37 +711,36 @@ function EditorApp() {
               </div>)
               : <p className="empty">Save a selection to reuse it in any scene.</p>}
           </div> : shelf === "assets" ? <div className="asset-shelf">
-            {project?.assets.length ? project.assets.map((asset) => {
+            {project && !project.assets.length && !project.sounds.length && <p className="empty">Import a GLB, a glTF with its local buffers and textures, or a sound file.</p>}
+            {project && [...project.assets, ...project.sounds].map((asset, index) => {
+              const sound = index >= project.assets.length;
+              const kind = sound ? "sound" : "model";
               const uses = assetUses.get(asset.id) ?? [];
               const expanded = usageAsset === asset.id;
               return <article className="asset-row" key={asset.id}>
                 <div className="asset-row-main">
-                  <div className="asset-title"><Icon name="cube" size={18}/><strong title={asset.name}>{asset.name}</strong></div>
+                  <div className="asset-title"><Icon name={sound ? "play" : "cube"} size={18}/><strong title={asset.name}>{asset.name}</strong></div>
                   <button type="button" className="asset-uses" aria-label={`Show uses of ${asset.name}`} aria-expanded={expanded}
                     onClick={() => setUsageAsset(expanded ? null : asset.id)}>{uses.length} direct {uses.length === 1 ? "use" : "uses"}</button>
-                  <button type="button" disabled={editingDisabled} aria-label={`Place model ${asset.name}`}
-                    onClick={() => edit("add_model", { asset: asset.id })}>Place</button>
-                  <button type="button" disabled={editingDisabled} aria-label={`Reimport model ${asset.name}`}
+                  <button type="button" disabled={editingDisabled} aria-label={`Place ${kind} ${asset.name}`}
+                    onClick={() => sound ? edit("add_tree", { parent: activePrefab?.entities.find(item => item.parent == null)?.id ?? null, nodes: [{
+                      name: asset.name, transform: { ...cleanTransform(), position: ahead([0, 1, 0]) }, components: { sound: { ...defaults.sound, file: asset.id } } }] })
+                      : edit("add_model", { asset: asset.id })}>Place</button>
+                  {!sound && <button type="button" disabled={editingDisabled} aria-label={`Reimport model ${asset.name}`}
                     title="Replace the source for every usage; Undo restores it" onClick={() => {
                       replacement.current = { id:asset.id, revision:revision.current };
                       replacementInput.current.click();
-                    }}>Reimport…</button>
-                  <button type="button" aria-label={`Delete model ${asset.name}`}
-                    title={uses.length ? "Detach all direct uses before deleting" : "Delete unused model"}
-                    disabled={editingDisabled || uses.length > 0} onClick={() => edit("remove_model", { asset: asset.id })}>Delete</button>
+                    }}>Reimport…</button>}
+                  <button type="button" aria-label={`Delete ${kind} ${asset.name}`}
+                    title={uses.length ? "Detach all direct uses before deleting" : `Delete unused ${kind}`}
+                    disabled={editingDisabled || uses.length > 0} onClick={() => sound ? edit("remove_sound", { sound: asset.id }) : edit("remove_model", { asset: asset.id })}>Delete</button>
                 </div>
                 {expanded && <div className="usage-list">{uses.length ? uses.map((use) =>
                   <button type="button" key={use.object} disabled={editingDisabled}
                     onClick={() => send("reveal",[use.scene,use.object])}>{use.label}</button>)
                   : <span>No references. Safe to delete.</span>}</div>}
               </article>;
-            }) : <p className="empty">Select a GLB, or a glTF with its local buffers and textures.</p>}
-            {project?.sounds.map((sound) => <article className="asset-row" key={sound.id}><div className="asset-row-main">
-              <div className="asset-title"><Icon name="play" size={14}/><strong title={sound.name}>{sound.name}</strong></div>
-              <button type="button" disabled={editingDisabled} aria-label={`Place sound ${sound.name}`} onClick={() => edit("add_tree", { parent: null, nodes: [{
-                name: sound.name, transform: { ...cleanTransform(), position: ahead([0, 1, 0]) }, components: { sound: { ...defaults.sound, file: sound.id } } }] })}>Place</button>
-              <button type="button" disabled={editingDisabled} aria-label={`Delete sound ${sound.name}`} onClick={() => edit("remove_sound", { sound: sound.id })}>Delete</button>
-            </div></article>)}
+            })}
           </div> : shelf === "playtest" ? <Playtest report={status?.bots} send={send} disabled={locked} hasPlayer={hasPlayer}
             reveal={(id) => send("reveal", [scene.id, id])} /> : <Profiler childWindow={() => frame.current?.contentWindow} active={!wideView} status={status}/>}
         </section>
@@ -758,6 +763,24 @@ function EditorApp() {
       </div>}
       <span role="status" className={classNames(status?.error && "error")}>{status?.error || notice || (status?.playing ? "Playing" : "")}</span>
     </footer>
+    {dialog === "tour" && <TourDialog close={() => setDialog(null)} visit={panel => {
+      if (panel === "audit") { setDialog("audit"); return; }
+      setDialog(null);
+      setWideView(false);
+      if (panel === "hierarchy" || panel === "inspector") setCompactPanel(panel);
+      else { setCompactPanel("library"); setShelf(panel); }
+      const target = panel === "hierarchy" ? ".tree-search input" : panel === "inspector"
+        ? ".inspector :is(input,select,button,summary):not(:disabled)" : ".library-tabs [aria-pressed=true]";
+      requestAnimationFrame(() => document.querySelector(target)?.focus());
+    }} />}
+    {dialog === "audit" && project && <AuditDialog project={project} uses={assetUses} disabled={editingDisabled} close={() => setDialog(null)}
+      visit={(id, object) => {
+        setDialog(null);
+        setWideView(false);
+        if (object != null) send("reveal", [id, object]);
+        else { send("scene", id); setCompactPanel("hierarchy"); }
+      }}
+      assets={() => { setDialog(null); setWideView(false); setShelf("assets"); setCompactPanel("library"); }} />}
     {dialog === "agents" && <AgentsDialog state={agents} close={() => setDialog(null)} />}
     {dialog === "shortcuts" && <ShortcutsDialog close={() => setDialog(null)} />}
   </div>;

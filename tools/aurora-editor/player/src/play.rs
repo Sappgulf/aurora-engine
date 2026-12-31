@@ -90,6 +90,23 @@ fn hit(buttons: &[(Vec2, Vec2, Choice)], at: Vec2) -> Option<Choice> {
         .map(|entry| entry.2)
 }
 
+// Input and the exported title screen must see the same linked characters
+// as the simulation. Project validation rules out nested prefab instances.
+fn has_player(project: &Project, scene: &Scene) -> bool {
+    scene.entities.iter().any(|item| {
+        item.components.player.is_some()
+            || item
+                .prefab
+                .and_then(|id| project.prefab(id))
+                .is_some_and(|source| {
+                    source
+                        .entities
+                        .iter()
+                        .any(|part| part.components.player.is_some())
+                })
+    })
+}
+
 impl Player {
     pub fn queue_drive(&mut self, args: &Value) -> Result<(), String> {
         let steps: Vec<Drive> =
@@ -97,11 +114,8 @@ impl Player {
         if !self.playing {
             return Err("Start Play first".into());
         }
-        let has_player = shown_scene(&self.editor, self.play.scene)
-            .entities
-            .iter()
-            .any(|item| item.components.player.is_some());
-        if !has_player {
+        let scene = shown_scene(&self.editor, self.play.scene);
+        if !has_player(self.editor.project(), scene) {
             return Err("The scene has no object with a player component".into());
         }
         let valid = steps.len() <= 64
@@ -125,13 +139,7 @@ impl Player {
 
     /// Exported games open on a title; the editor's Play starts right away.
     pub fn open_title(&mut self) {
-        let has_player = self
-            .editor
-            .scene()
-            .entities
-            .iter()
-            .any(|item| item.components.player.is_some());
-        if !self.authoring && has_player {
+        if !self.authoring && has_player(self.editor.project(), self.editor.scene()) {
             self.play.stage = Stage::Title;
             self.saved = self.save_store().load().ok().flatten().is_some();
         }

@@ -248,6 +248,12 @@ up. They need no code. Objects can be edited while the game runs.
 sway in the wind. **Sounds** are built in, or import WAV, MP3, OGG, or FLAC.
 Games have a title screen, pause menu, saved progress, and touch controls.
 
+**Project menu → Editor tour** opens a guide to the hierarchy, inspector,
+assets, playtests, profiler and export review. **Project audit** shows the
+startup scene, players, objects with goals or winning rules, and files with
+no direct uses. Counts include linked prefab parts. Inspecting a linked part
+selects its instance. The audit checks structure, not whether a player can win.
+
 **Library → Playtest** sends bots through the scene. They report whether it can
 be finished, what was never reached, and where players die, with a heatmap in
 the viewport. A scene bots cannot finish may still be possible for a person.
