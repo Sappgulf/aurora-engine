@@ -173,6 +173,16 @@ Use **Align** to match the selected object's local coordinate or **Distribute**
 to space siblings evenly between the outermost origins. Filtering keeps earlier
 selections. Each layout takes one Undo step.
 
+Open **Material Studio…** in the Inspector's Mesh section to compare a finish
+with the original. Load a preset or sample a material from any scene or prefab.
+The spheres approximate lighting on smooth surfaces. Check texture patterns,
+reflections and bloom in the viewport. Apply all channels, only color, or keep
+the original color and change the finish. **Targets** defaults to the selected
+mesh. Choose matching meshes in the current scene or prefab and uncheck any
+exceptions. Matching uses the original color, surface, roughness, metallic and
+emission, regardless of shape. Up to 512 edits share one Undo step. Materials
+are copied by value. Imported model textures are separate.
+
 The Inspector offers numeric transforms and editable Mesh, Directional light,
 Camera, and Spin components. Every object has a transform. The player uses the
 first authored camera and directional light in the active scene when present.

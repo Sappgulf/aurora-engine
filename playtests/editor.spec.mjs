@@ -721,3 +721,37 @@ test("grid preview creates a layout in one undo step", async ({page}) => {
   await page.getByRole("button", {name:"Undo",exact:true}).click();
   await expect.poll(() => readProject(page)).toEqual(before);
 });
+
+test("Material Studio previews, excludes one coin and restores the group in one Undo", async ({page}) => {
+  await ready(page);
+  await page.locator(".project-button").click();
+  page.once("dialog", dialog => dialog.accept());
+  await page.getByRole("button", {name:"Open playable sample"}).click();
+  await expect(page.locator(".project-button")).toContainText("Lost Beacon");
+  await page.frameLocator("iframe").locator("canvas").press("Control+k");
+  const search = page.getByRole("combobox", {name:"Find object"});
+  await search.fill("#10");
+  await search.press("Enter");
+  await expect.poll(async () => (await readSelected(page))?.id).toBe(10);
+  const before = await readProject(page);
+  const open = page.getByRole("button", {name:"Material Studio…"});
+  await open.click();
+  const studio = page.getByRole("dialog", {name:"Material Studio"});
+  const choose = studio.getByLabel("Load material");
+  await choose.selectOption({label:"Glacier"});
+  await expect(studio).toContainText("Draft · #47DFFF");
+  await page.keyboard.press("Escape");
+  await expect(studio).toBeHidden();
+  expect(await readProject(page)).toEqual(before);
+  await open.click();
+  await choose.selectOption({label:"Glacier"});
+  await studio.getByLabel("Targets").selectOption("matches");
+  await studio.getByLabel("Coin · #55").uncheck();
+  await expect(studio).toContainText("5 to update");
+  await studio.getByRole("button", {name:"Apply material"}).click();
+  await expect.poll(async () => (await readSelected(page)).components.mesh.emission).toBe(2);
+  const coins = project => project.scenes[0].entities.filter(e=>e.name==="Coin");
+  expect(coins(await readProject(page)).map(e=>e.components.mesh.emission)).toEqual([2,2,2,2,2,.6]);
+  await page.getByRole("button", {name:"Undo",exact:true}).click();
+  await expect.poll(() => readProject(page)).toEqual(before);
+});

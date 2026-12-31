@@ -7,6 +7,7 @@ import { Dialog, AgentsDialog, AuditDialog, FindDialog, ShortcutsDialog, TourDia
 import { ColorField, Field, Toggle, VectorField } from "./fields.jsx";
 import { componentNames, defaults, gameplay, looks, shapeNames, studioLook } from "./catalog.js";
 import { BrushBar, ComponentFields, newLandscape } from "./components.jsx";
+import { MaterialDialog } from "./materials.jsx";
 import { LayoutDialog } from "./layout.jsx";
 import { Icon } from "./icons.jsx";
 import { Playtest } from "./playtest.jsx";
@@ -133,7 +134,7 @@ function SceneTree({ objects, selected, choose, disabled, query = "" }) {
   return <ul className="tree">{branch(null, 0)}</ul>;
 }
 
-function Inspector({ openLayout, entity, scene, scenes, edit, send, brush, disabled, assets, sounds, prefabs, openPrefab, duplicable, viewingPrefab, playing }) {
+function Inspector({ openMaterial, openLayout, entity, scene, scenes, edit, send, brush, disabled, assets, sounds, prefabs, openPrefab, duplicable, viewingPrefab, playing }) {
   const [copied, setCopied] = useState(null);
   const [part, setPart] = useState("all");
   const [linked, setLinked] = useState(false);
@@ -225,6 +226,8 @@ function Inspector({ openLayout, entity, scene, scenes, edit, send, brush, disab
       {Object.entries(components).filter(([type]) => type !== "model").map(([type, value]) => <details open className="inspector-section" key={type}>
         <summary>{componentNames[type]}</summary>
         <div className="fields">
+          {type === "mesh" && <button type="button" className="object-action material-open" disabled={disabled || playing}
+            onClick={openMaterial}><Icon name="tune" size={14}/> Material Studio…</button>}
           <ComponentFields type={type} value={value} scenes={scenes?.filter((item) => item.id !== scene.id)} disabled={disabled} change={(next) => component(type, next)}
             objects={scene.entities} sounds={sounds} brush={brush} send={send} />
           {type !== "terrain" && <button className="text-button" type="button" disabled={disabled} onClick={() => component(type, null)}>Remove {componentNames[type].toLowerCase()}</button>}
@@ -529,20 +532,31 @@ function EditorApp() {
     const parent = activePrefab ? selected?.id ?? activePrefab.entities.find((item) => !item.parent)?.id : null;
     edit("add_tree", { parent, nodes: [{ name, transform: { ...cleanTransform(), ...pose }, components }] });
   }
+  function openPreview(kind) {
+    if (!selected || editingDisabled || (dialog && dialog !== "tour") || viewBlocked) return;
+    setMenu(null);
+    setDialog({kind, revision:status.revision, scene:scene.id, object:selected.id});
+  }
+  const Preview = dialog?.kind === "layout" ? LayoutDialog : dialog?.kind === "material" ? MaterialDialog : null;
+  const previewTitle = Preview === LayoutDialog ? "Arrange objects" : "Material Studio";
+  function applyPreview(action,args) {
+    const live = JSON.parse(frame.current?.contentWindow?.auroraState?.() || "null");
+    if (live && !live.playing && live.revision === dialog.revision && live.scene === dialog.scene && live.selection === dialog.object) {
+      if (Preview === LayoutDialog) setQuery("");
+      send(action,args);
+    } else setNotice("Scene changed. Reopen " + previewTitle + ".");
+    setDialog(null);
+  }
+
   // The desktop app's menu bar and keys pressed inside the viewport use these.
   commands.current = {
+    layout: () => { if (duplicable && !dialog) openPreview("layout"); },
     save: saveProject,
     open: () => { if (!editingDisabled) fileInput.current.click(); },
     new: () => { if (!editingDisabled && window.confirm("Start a new project? Save the current one first if you want to keep it.")) send("blank"); },
     export_page: () => exportScene("page"),
     import: () => { if (!editingDisabled) assetInput.current.click(); },
     import_sound: () => { if (!editingDisabled) soundInput.current.click(); },
-    layout: () => {
-      if (duplicable && !editingDisabled && !dialog && !viewBlocked) {
-        setMenu(null);
-        setDialog({ kind:"layout", revision:status.revision, scene:scene.id, object:selected.id });
-      }
-    },
     find: () => { if (project && !dialog) { setMenu(null); setDialog("find"); } },
     tour: () => { setMenu(null); setDialog("tour"); },
     audit: () => { if (project) { setMenu(null); setDialog("audit"); } },
@@ -768,7 +782,7 @@ function EditorApp() {
         </section>
       </main>
 
-      <Inspector openLayout={commands.current.layout} entity={viewBlocked ? null : selected} scene={scene} scenes={project?.scenes} edit={edit} send={send} brush={status?.brush} playing={status?.playing} disabled={locked} sounds={project?.sounds}
+      <Inspector openLayout={() => openPreview("layout")} openMaterial={() => openPreview("material")} entity={viewBlocked ? null : selected} scene={scene} scenes={project?.scenes} edit={edit} send={send} brush={status?.brush} playing={status?.playing} disabled={locked} sounds={project?.sounds}
         assets={project?.assets} prefabs={project?.prefabs} openPrefab={(id) => send("prefab", id)} duplicable={duplicable} viewingPrefab={Boolean(activePrefab) || pendingView !== null} />
     </div>
     <footer className="statusbar">
@@ -785,17 +799,10 @@ function EditorApp() {
       </div>}
       <span role="status" className={classNames(status?.error && "error")}>{status?.error || notice || (status?.playing ? "Playing" : "")}</span>
     </footer>
-    {dialog?.kind === "layout" && (status?.revision !== dialog.revision || scene?.id !== dialog.scene
+    {Preview && (status?.revision !== dialog.revision || scene?.id !== dialog.scene
       || selected?.id !== dialog.object || editingDisabled
-      ? <Dialog title="Arrange objects" close={() => setDialog(null)}>The selection or scene changed. Reopen Arrange objects to refresh the preview.</Dialog>
-      : <LayoutDialog scene={scene} source={selected} close={() => setDialog(null)} apply={(action,args) => {
-          const live = JSON.parse(frame.current?.contentWindow?.auroraState?.() || "null");
-          if (live && !live.playing && live.revision === dialog.revision && live.scene === dialog.scene && live.selection === dialog.object) {
-            setQuery("");
-            send(action,args);
-          } else setNotice("Scene changed. Reopen Arrange objects.");
-          setDialog(null);
-        }}/>)}
+      ? <Dialog title={previewTitle} close={() => setDialog(null)}>The selection or scene changed. Reopen {previewTitle} to refresh the preview.</Dialog>
+      : <Preview project={project} scene={scene} source={selected} close={() => setDialog(null)} apply={applyPreview}/>)}
     {dialog === "find" && project && <FindDialog project={project} current={scene?.id} disabled={editingDisabled}
       close={() => setDialog(null)} reveal={item => {
         setDialog(null);
@@ -804,6 +811,19 @@ function EditorApp() {
         requestAnimationFrame(() => frame.current?.contentDocument?.querySelector("canvas")?.focus());
       }} />}
     {dialog === "tour" && <TourDialog close={() => setDialog(null)} visit={panel => {
+      if (panel === "materials") {
+        if (selected?.components.mesh && !editingDisabled && !viewBlocked) {
+          openPreview("material");
+          return;
+        }
+        const mesh = scene?.entities.find(item => item.components.mesh);
+        setWideView(false);
+        setDialog(null);
+        if (editingDisabled || viewBlocked) setNotice("Stop play mode and select a mesh to edit materials.");
+        else if (mesh) send("reveal", [scene.id, mesh.id]);
+        else setNotice("Add a mesh to use Material Studio.");
+        return;
+      }
       if (panel === "audit") { setDialog("audit"); return; }
       setDialog(null);
       setWideView(false);
