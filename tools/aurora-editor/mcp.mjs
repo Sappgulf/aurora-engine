@@ -3,7 +3,7 @@
 // they can build, inspect, capture, and export the project a person has open.
 import { spawn } from "node:child_process";
 import { existsSync } from "node:fs";
-import { readFile, readdir, stat, writeFile } from "node:fs/promises";
+import { readFile, readdir, realpath, stat, writeFile } from "node:fs/promises";
 import { homedir } from "node:os";
 import { basename, dirname, extname, isAbsolute, join, relative, resolve } from "node:path";
 import { createInterface } from "node:readline";
@@ -33,10 +33,12 @@ async function findEditor() {
   for (const file of await readdir(directory).catch(() => [])) {
     if (!/^\d+\.json$/.test(file) || (wanted && file !== `${wanted}.json`)) continue;
     try {
-      const editor = JSON.parse(await readFile(join(directory, file), "utf8"));
-      const status = await (await request(editor, "/api/agent/status")).json();
+      const { port, pid, token } = JSON.parse(await readFile(join(directory, file), "utf8"));
+      if (`${port}.json` !== file || !Number.isInteger(pid)) continue;
+      process.kill(pid, 0); // Throws when that editor is gone and its port may be someone else's.
+      const { connected } = await (await request({ port, token }, "/api/agent/status")).json();
       const modified = (await stat(join(directory, file))).mtimeMs;
-      const found = { ...editor, ...status, modified };
+      const found = { port, token, connected: connected === true, url: `http://127.0.0.1:${port}/`, modified };
       if (!best || found.connected > best.connected || (found.connected === best.connected && modified > best.modified)) best = found;
     } catch { /* stale record from a stopped editor */ }
   }
@@ -152,18 +154,19 @@ async function modelFiles(path) {
   if (!isAbsolute(path) || ![".glb", ".gltf"].includes(extname(path).toLowerCase())) {
     throw new Error("Provide an absolute path to a .glb or .gltf file.");
   }
-  const load = async (file) => ({ name: basename(file), data: (await readFile(file)).toString("base64") });
+  const load = async (file, name = basename(file)) => ({ name, data: (await readFile(file)).toString("base64") });
   const files = [await load(path)];
   if (extname(path).toLowerCase() === ".gltf") {
     const source = JSON.parse(await readFile(path, "utf8"));
-    const root = dirname(path);
+    const root = await realpath(dirname(path));
     const seen = new Set();
     for (const { uri } of [...(source.buffers ?? []), ...(source.images ?? [])]) {
       if (!uri || uri.startsWith("data:")) continue;
-      const file = resolve(root, decodeURIComponent(uri));
+      // Follow links first, so one cannot lead out of the folder.
+      const file = await realpath(resolve(root, decodeURIComponent(uri)));
       const inside = relative(root, file);
       if (inside.startsWith("..") || isAbsolute(inside)) throw new Error(`Dependency ${uri} is outside the model's folder.`);
-      if (!seen.has(file)) { seen.add(file); files.push(await load(file)); }
+      if (!seen.has(file)) { seen.add(file); files.push(await load(file, basename(decodeURIComponent(uri)))); }
     }
   }
   return files;
@@ -224,6 +227,8 @@ const newObject = {
   type: "object", required: ["name"], additionalProperties: false,
   properties: { name: text("1–80 characters"), ...placement, components, prefab: id("Link to this prefab"), children: { type: "array", items: { type: "object" }, description: "Nested objects with these same fields" } },
 };
+
+const maxWidth = { type: "integer", minimum: 160, maximum: 3840, description: "Default 1280" };
 
 const tools = {
   open_editor: {
@@ -403,11 +408,19 @@ const tools = {
   },
   screenshot: {
     description: "See the viewport. Use it to check your work. through_camera captures what a player sees from the scene's camera.",
-    readOnly: true, input: object({ through_camera: flag("Capture the scene camera's view"), clean: flag("Hide the grid, gizmo, and markers"), max_width: { type: "integer", minimum: 160, maximum: 3840, description: "Default 1280" }, path: text("Also save the JPEG to this absolute path"), overwrite: flag("Replace an existing file") }),
-    run: async ({ path, overwrite, ...options }) => {
+    readOnly: true, input: object({ through_camera: flag("Capture the scene camera's view"), clean: flag("Hide the grid, gizmo, and markers"), max_width: maxWidth }),
+    run: async (options) => {
       const image = await call("screenshot", options);
-      const saved = path && await writeOutput(path, Buffer.from(image.data, "base64"), overwrite);
-      return { image, summary: { width: image.width, height: image.height, ...(saved && { saved: saved.path }) } };
+      return { image, summary: { width: image.width, height: image.height } };
+    },
+  },
+  save_screenshot: {
+    description: "Save a picture of the viewport to a JPEG file.",
+    destructive: true, input: object({ path: text("Absolute path ending in .jpg"), overwrite: flag("Replace an existing file"), through_camera: flag("Capture the scene camera's view"), clean: flag("Hide the grid, gizmo, and markers"), max_width: maxWidth }, ["path"]),
+    run: async ({ path, overwrite, ...options }) => {
+      if (!/\.jpe?g$/i.test(path)) throw new Error("The path must end in .jpg.");
+      const image = await call("screenshot", options);
+      return { ...await writeOutput(path, Buffer.from(image.data, "base64"), overwrite), width: image.width, height: image.height };
     },
   },
   set_playing: {
@@ -479,7 +492,7 @@ const tools = {
   },
   save_project: {
     description: "Write the open project to a .aurora.json file.",
-    input: object({ path: text("Absolute path ending in .aurora.json"), overwrite: flag("Replace an existing file") }, ["path"]),
+    destructive: true, input: object({ path: text("Absolute path ending in .aurora.json"), overwrite: flag("Replace an existing file") }, ["path"]),
     run: async ({ path, overwrite }) => {
       if (!path.endsWith(".aurora.json")) throw new Error("The path must end in .aurora.json.");
       return writeOutput(path, JSON.stringify((await call("snapshot", { full: true })).project), overwrite);
@@ -487,7 +500,7 @@ const tools = {
   },
   export_project: {
     description: "Package the project as a zip. native: an app for this computer. web: a WebGPU site.",
-    input: object({ platform: text("Target", { enum: ["native", "web"] }), path: text("Absolute path ending in .zip"), overwrite: flag("Replace an existing file") }, ["platform", "path"]),
+    destructive: true, input: object({ platform: text("Target", { enum: ["native", "web"] }), path: text("Absolute path ending in .zip"), overwrite: flag("Replace an existing file") }, ["platform", "path"]),
     run: async ({ platform, path, overwrite }) => {
       if (!path.endsWith(".zip")) throw new Error("The path must end in .zip.");
       const { project } = await call("snapshot", { full: true });

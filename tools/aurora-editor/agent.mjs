@@ -11,7 +11,6 @@ const REQUEST_TIMEOUT = 45_000;
 export class AgentRelay {
   #page = null;
   #pending = new Map();
-  #next = 1;
   #file = null;
   token = randomBytes(32).toString("hex");
 
@@ -58,7 +57,8 @@ export class AgentRelay {
 
   call(method, params) {
     if (!this.#page) return Promise.resolve({ error: "No editor window is open. Open the editor, then try again." });
-    const id = this.#next++;
+    // Unguessable, so only the page that received a request can answer it.
+    const id = randomBytes(16).toString("hex");
     const page = this.#page;
     return new Promise((resolve) => {
       const timer = setTimeout(() => this.#settle(id, { error: "The editor did not answer in time." }), REQUEST_TIMEOUT);

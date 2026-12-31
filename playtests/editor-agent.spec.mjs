@@ -75,7 +75,7 @@ test("an agent builds, inspects, captures, plays, saves and exports the open pro
     await writeFile(info.outputPath("agent-view.jpg"), image);
     // A blank canvas compresses to a few kilobytes; a lit scene does not.
     expect(image.length).toBeGreaterThan(9000);
-    await mcp.use("screenshot", { through_camera: true, clean: true, path: info.outputPath("agent-camera.jpg") });
+    await mcp.use("save_screenshot", { through_camera: true, clean: true, path: info.outputPath("agent-camera.jpg") });
     expect((await mcp.use("get_project")).playing).toBe(false);
 
     await mcp.use("set_playing", { playing: true });

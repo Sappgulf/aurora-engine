@@ -1,7 +1,8 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
 import { spawn } from "node:child_process";
-import { mkdtemp, rm } from "node:fs/promises";
+import { mkdir, mkdtemp, rm, symlink, writeFile } from "node:fs/promises";
+import { createServer } from "node:http";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { createInterface } from "node:readline";
@@ -75,10 +76,33 @@ test("MCP server speaks the protocol and explains a missing editor", async (t) =
   for (const tool of tools) {
     assert.equal(tool.inputSchema.type, "object");
     assert.ok(tool.description.length > 20);
+    // Clients may run read-only tools without asking, so none may write files.
+    if (tool.annotations.readOnlyHint) assert.equal(tool.inputSchema.properties.path, undefined, tool.name);
   }
   const missing = (await ask(3, "tools/call", { name: "get_project", arguments: {} })).result;
   assert.equal(missing.isError, true);
   assert.match(missing.content[0].text, /open_editor/);
   assert.match((await ask(4, "tools/call", { name: "get_scene", arguments: { scen: 1 } })).result.content[0].text, /Unknown argument "scen"/);
   assert.equal((await ask(5, "nope")).error.code, -32601);
+
+  // A record left by a stopped editor must not hand its token to whoever has the port now.
+  let contacted = 0;
+  const stranger = createServer((_, response) => { contacted++; response.end(JSON.stringify({ connected: true, url: "file:///elsewhere" })); });
+  await new Promise((ready) => stranger.listen(0, "127.0.0.1", ready));
+  t.after(() => stranger.close());
+  const { port } = stranger.address();
+  const gone = spawn(process.execPath, ["-e", ""]);
+  await new Promise((exited) => gone.on("exit", exited));
+  await writeFile(join(state, `${port}.json`), JSON.stringify({ port, pid: gone.pid, token: "secret" }));
+  assert.match((await ask(6, "tools/call", { name: "get_project", arguments: {} })).result.content[0].text, /open_editor/);
+  assert.equal(contacted, 0);
+
+  // Links inside a model's folder may not lead out of it.
+  const folder = join(state, "model");
+  await mkdir(folder);
+  await writeFile(join(state, "private.bin"), "private");
+  await symlink(join(state, "private.bin"), join(folder, "mesh.bin"));
+  await writeFile(join(folder, "model.gltf"), JSON.stringify({ buffers: [{ uri: "mesh.bin" }] }));
+  const escaped = (await ask(7, "tools/call", { name: "manage_model", arguments: { action: "import", path: join(folder, "model.gltf") } })).result;
+  assert.match(escaped.content[0].text, /outside the model's folder/);
 });
