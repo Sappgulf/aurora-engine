@@ -240,8 +240,21 @@ pub struct Animator {
     #[serde(skip_serializing_if = "String::is_empty")]
     pub walk: String,
     #[serde(skip_serializing_if = "String::is_empty")]
+    pub run: String,
+    #[serde(skip_serializing_if = "default_threshold")]
+    pub run_threshold: f32,
+    #[serde(skip_serializing_if = "default_fade")]
+    pub fade: f32,
+    #[serde(skip_serializing_if = "String::is_empty")]
     pub jump: String,
     pub speed: f32,
+}
+
+fn default_threshold(value: &f32) -> bool {
+    *value == Animator::default().run_threshold
+}
+fn default_fade(value: &f32) -> bool {
+    *value == Animator::default().fade
 }
 
 impl Default for Animator {
@@ -249,6 +262,9 @@ impl Default for Animator {
         Self {
             idle: String::new(),
             walk: String::new(),
+            run: String::new(),
+            run_threshold: 3.2,
+            fade: 0.18,
             jump: String::new(),
             speed: 1.0,
         }
@@ -348,16 +364,41 @@ impl Sound {
 
 impl Animator {
     pub(crate) fn valid(&self) -> bool {
-        [&self.idle, &self.walk, &self.jump]
+        [&self.idle, &self.walk, &self.run, &self.jump]
             .into_iter()
             .all(|name| text(name))
             && (0.0..=10.0).contains(&self.speed)
+            && (0.0..=2.0).contains(&self.fade)
+            && (0.0..=100.0).contains(&self.run_threshold)
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn animator_preserves_old_files_and_bounds_transition_settings() {
+        let old = serde_json::json!({"speed":1.0,"walk":"Stride"});
+        let mut actor: Animator = serde_json::from_value(old.clone()).unwrap();
+        assert_eq!(serde_json::to_value(&actor).unwrap(), old);
+        actor.run = "Sprint".into();
+        actor.run_threshold = 5.0;
+        actor.fade = 0.0;
+        assert!(actor.valid());
+        assert_eq!(
+            serde_json::from_value::<Animator>(serde_json::to_value(&actor).unwrap()).unwrap(),
+            actor
+        );
+        actor.fade = 2.1;
+        assert!(!actor.valid());
+        actor.fade = 0.5;
+        actor.run_threshold = -1.0;
+        assert!(!actor.valid());
+        actor.run_threshold = 1.0;
+        actor.run = "a".repeat(81);
+        assert!(!actor.valid());
+    }
 
     #[test]
     fn rules_read_like_sentences_and_reject_nonsense() {

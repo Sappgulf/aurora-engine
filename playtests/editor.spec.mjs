@@ -796,3 +796,30 @@ test("adaptive detail is reversible and profiler reports captured geometry", asy
   await page.getByRole("button",{name:"Undo",exact:true}).click();
   await expect(toggle).not.toBeChecked();
 });
+
+test("character clip preview preserves the document and run assignment supports undo", async ({ page }) => {
+  await ready(page);
+  const menu = page.locator(".project-button");
+  await menu.click();
+  page.once("dialog", dialog => dialog.accept());
+  await page.getByRole("button", { name: "Open playable sample" }).click();
+  await expect(menu).toContainText("Lost Beacon");
+  await menu.click();
+  await page.getByRole("button", { name: "Project audit…" }).click();
+  await page.getByRole("button", { name: "Inspect player" }).click();
+  const before = await readProject(page);
+  const revision = (await readState(page)).revision;
+  await page.getByLabel("Preview clip", { exact: true }).selectOption({ label: "Run · 0.62 s" });
+  await page.getByRole("button", { name: "Advance 1/30 second" }).click();
+  await expect.poll(async () => (await readState(page)).clip_preview?.[2]).toBeCloseTo(1/30);
+  await page.getByRole("button", { name: "Play clip" }).click();
+  await expect.poll(async () => (await readState(page)).clip_preview?.[2]).toBeCloseTo(.62);
+  await page.getByRole("button", { name: "Exit clip preview" }).click();
+  await expect.poll(async () => (await readState(page)).clip_preview).toBeNull();
+  expect((await readState(page)).revision).toBe(revision);
+  expect(await readProject(page)).toEqual(before);
+  await page.getByLabel("Run clip", { exact: true }).selectOption("Run");
+  await expect.poll(async () => (await readSelected(page)).components.animator.run).toBe("Run");
+  await page.getByRole("button", { name: "Undo", exact: true }).click();
+  await expect.poll(() => readProject(page)).toEqual(before);
+});

@@ -244,7 +244,9 @@ const components = {
       volume: number("Loudness", 0, 1), range: number("Distance at which it fades out; 0 plays everywhere, for music", 0, 1000),
     })),
     animator: optional(object({
-      idle: text("Clip name; empty matches by name"), walk: text("Clip name"), jump: text("Clip name"), speed: number("Playback speed", 0, 10),
+      idle: text("Clip name; empty matches by name"), walk: text("Clip name"), run: text("Run clip above the speed threshold"),
+      run_threshold: number("Run above this speed in m/s", 0, 100), fade: number("Transition duration in seconds", 0, 2),
+      jump: text("Clip name"), speed: number("Playback speed", 0, 10),
     })),
     rules: optional({ type: "array", maxItems: 32, description: "Game logic. Replaces the object's whole list.", items: rule }),
     terrain: optional(object({

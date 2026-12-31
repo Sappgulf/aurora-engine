@@ -389,3 +389,9 @@ ul {padding:0;list-style:none}
 .profile-warning {color:#f5ca8e;font-size:12px;margin:0}
 
 .restore-camera {min-height:44px;white-space:normal;text-align:left}
+.animation-fields {display:grid;gap:6px;min-width:0;grid-template-columns:minmax(0,1fr)}
+.animation-fields select,.animation-fields input,.clip-controls button {min-height:44px}
+.clip-controls {display:grid;grid-template-columns:44px minmax(0,1fr) 44px;gap:4px}
+.clip-controls button {background:var(--surface);border-color:var(--line)}
+.clip-time {display:flex;flex-wrap:wrap;justify-content:space-between;color:var(--quiet);font-size:12px}
+.clip-time output {font-variant-numeric:tabular-nums;color:var(--accent)}

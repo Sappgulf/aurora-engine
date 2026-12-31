@@ -310,6 +310,50 @@ impl Models {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn preview_uses_selected_rig_without_editing_or_carrying_into_play() {
+        use aurora_engine::Game;
+        use serde_json::json;
+        let mut player = crate::Player::new(Project::blank(), true);
+        player.command("playground", &json!(null)).unwrap();
+        player.editor.select(Some(4)).unwrap();
+        let asset = &player.editor.project().assets[0];
+        // Exercise the real rig and command bridge without allocating GPU handles.
+        let (parts, rig) = parse(&asset.data, false).unwrap();
+        player.models.0.insert(
+            asset.id,
+            Model {
+                source: asset.data.clone(),
+                draws: vec![],
+                textures: vec![],
+                bounds: (Vec3::ZERO, Vec3::ZERO),
+                picker: Picker::default(),
+                parts: parts.into_iter().map(|p| p.part.mesh).collect(),
+                rig,
+            },
+        );
+        let revision = player.editor.revision();
+        let clips = player.agent_state().unwrap()["clips"].clone();
+        assert_eq!(clips[2][0], "Run");
+        for bad in [json!([5, 2, 0]), json!([4, 99, 0]), json!([4, 2, -1])] {
+            assert!(player.command("clip_preview", &bad).is_err());
+            assert!(player.clip_preview.is_none());
+        }
+        player.command("clip_preview", &json!([4, 2, 9])).unwrap();
+        assert_eq!(
+            player.agent_state().unwrap()["clip_preview"][2],
+            clips[2][1]
+        );
+        player.command("clip_preview", &json!(null)).unwrap();
+        assert!(player.clip_preview.is_none());
+        player.command("clip_preview", &json!([4, 1, 0.3])).unwrap();
+        assert_eq!(player.editor.revision(), revision);
+        player.command("play", &json!(true)).unwrap();
+        assert!(player.clip_preview.is_none());
+        assert!(player.command("clip_preview", &json!([4, 2, 0])).is_err());
+    }
+
     #[test]
     fn imported_picker_rejects_empty_bounds_and_selects_nearest_actual_face() {
         let mut picker = Picker {

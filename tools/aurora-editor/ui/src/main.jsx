@@ -135,7 +135,7 @@ function SceneTree({ objects, selected, choose, disabled, query = "" }) {
   return <ul className="tree">{branch(null, 0)}</ul>;
 }
 
-function Inspector({ preview, hasPlayer, openMaterial, openLayout, entity, scene, scenes, edit, send, brush, disabled, assets, sounds, prefabs, openPrefab, duplicable, viewingPrefab, playing }) {
+function Inspector({ animation, preview, hasPlayer, openMaterial, openLayout, entity, scene, scenes, edit, send, brush, disabled, assets, sounds, prefabs, openPrefab, duplicable, viewingPrefab, playing }) {
   const [copied, setCopied] = useState(null);
   const [part, setPart] = useState("all");
   const [linked, setLinked] = useState(false);
@@ -229,7 +229,7 @@ function Inspector({ preview, hasPlayer, openMaterial, openLayout, entity, scene
         <div className="fields">
           {type === "mesh" && <button type="button" className="object-action material-open" disabled={disabled || playing}
             onClick={openMaterial}><Icon name="tune" size={14}/> Material Studio…</button>}
-          <ComponentFields type={type} value={value} scenes={scenes?.filter((item) => item.id !== scene.id)} disabled={disabled} change={(next) => component(type, next)}
+          <ComponentFields animation={animation} type={type} value={value} scenes={scenes?.filter((item) => item.id !== scene.id)} disabled={disabled} change={(next) => component(type, next)}
             objects={scene.entities} sounds={sounds} brush={brush} send={send} />
           {type === "camera" && !viewingPrefab && <ShotTrack scene={scene} entity={entity} send={send}
             disabled={disabled || playing} hasPlayer={hasPlayer} preview={preview}/>}
@@ -387,7 +387,7 @@ function EditorApp() {
       setPendingView(previous => previous && (next.error || (next.scene === previous.scene
         && (previous.entity == null || next.selection === previous.entity))) ? null : previous);
       {
-        setStatus((previous) => previous && ["revision", "scene", "shot_preview", "selection", "playing", "gizmo", "can_undo", "can_redo", "error", "ray_shadows_active", "spatial_antialiasing_active", "snapping", "profiling", "surface", "rendered", "overlays", "brush", "bots"].every((key) => JSON.stringify(previous[key]) === JSON.stringify(next[key])) ? previous : next);
+        setStatus((previous) => previous && ["revision", "scene", "shot_preview", "clips", "clip_preview", "selection", "playing", "gizmo", "can_undo", "can_redo", "error", "ray_shadows_active", "spatial_antialiasing_active", "snapping", "profiling", "surface", "rendered", "overlays", "brush", "bots"].every((key) => JSON.stringify(previous[key]) === JSON.stringify(next[key])) ? previous : next);
       }
     }, 40);
     return () => clearInterval(interval);
@@ -789,7 +789,7 @@ function EditorApp() {
         </section>
       </main>
 
-      <Inspector preview={status?.shot_preview} hasPlayer={hasPlayer} openLayout={() => openPreview("layout")} openMaterial={() => openPreview("material")} entity={viewBlocked ? null : selected} scene={scene} scenes={project?.scenes} edit={edit} send={send} brush={status?.brush} playing={status?.playing} disabled={locked} sounds={project?.sounds}
+      <Inspector animation={{id:selected?.id, clips:status?.clips, preview:status?.clip_preview, playing:status?.playing}} preview={status?.shot_preview} hasPlayer={hasPlayer} openLayout={() => openPreview("layout")} openMaterial={() => openPreview("material")} entity={viewBlocked ? null : selected} scene={scene} scenes={project?.scenes} edit={edit} send={send} brush={status?.brush} playing={status?.playing} disabled={locked} sounds={project?.sounds}
         assets={project?.assets} prefabs={project?.prefabs} openPrefab={(id) => send("prefab", id)} duplicable={duplicable} viewingPrefab={Boolean(activePrefab) || pendingView !== null} />
     </div>
     <footer className="statusbar">

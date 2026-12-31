@@ -8,8 +8,6 @@ use aurora_project::{Animator, Id};
 use std::collections::BTreeMap;
 use std::sync::Arc;
 
-/// Seconds to fade from one clip to the next.
-const FADE: f32 = 0.18;
 /// Speeds the built-in walk and run look right at.
 const WALK_SPEED: f32 = 1.9;
 const RUN_SPEED: f32 = 4.6;
@@ -21,6 +19,8 @@ struct Actor {
     now: ClipTime,
     before: Option<ClipTime>,
     fade: f32,
+    moving: bool,
+    previewing: bool,
     used: bool,
 }
 
@@ -41,12 +41,14 @@ fn choose(rig: &GltfRig, animator: &Animator, gait: Gait) -> Option<(usize, f32)
         Gait::Idle => (idle, 1.0),
         Gait::Walk(speed) => {
             let chosen = named(&animator.walk);
-            let run = rig
-                .find(&["run", "sprint", "jog"])
-                .filter(|_| chosen.is_none());
+            // An explicit walk used to override the whole locomotion cycle.
+            let run = named(&animator.run).or_else(|| {
+                rig.find(&["run", "sprint", "jog"])
+                    .filter(|_| chosen.is_none())
+            });
             match (chosen.or_else(|| rig.find(&["walk"])), run) {
                 (None, Some(run)) => (run, speed / RUN_SPEED),
-                (_, Some(run)) if speed > 3.2 => (run, speed / RUN_SPEED),
+                (_, Some(run)) if speed > animator.run_threshold => (run, speed / RUN_SPEED),
                 (Some(walk), _) => (walk, speed / WALK_SPEED),
                 (None, None) => (idle, 1.0),
             }
@@ -78,10 +80,17 @@ impl Animations {
         animator: &Animator,
         gait: Gait,
         dt: f32,
+        preview: Option<ClipTime>,
     ) -> Option<(&'a [Draw], &[Mesh3DHandle])> {
         let model: &Model = models.get(id)?;
         let rig = model.rig.as_ref()?;
-        let (clip, rate) = choose(rig, animator, gait)?;
+        let (clip, rate) = match preview {
+            Some(at) => {
+                rig.clips.get(at.clip)?;
+                (at.clip, 0.0)
+            }
+            None => choose(rig, animator, gait)?,
+        };
         if self
             .0
             .get(&key)
@@ -99,13 +108,21 @@ impl Animations {
             now: ClipTime { clip, seconds: 0.0 },
             before: None,
             fade: 1.0,
+            moving: false,
+            previewing: false,
             used: true,
         });
         actor.used = true;
-        if actor.now.clip != clip {
+        let moving = matches!(gait, Gait::Walk(_));
+        if preview.is_some() || actor.previewing {
+            // Enter play at time zero even if no sweep ran after scrubbing.
+            actor.before = None;
+            actor.now = preview.unwrap_or(ClipTime { clip, seconds: 0.0 });
+            actor.fade = 1.0;
+        } else if actor.now.clip != clip {
             // Steps keep their rhythm when walking turns into running.
             let phase = actor.now.seconds / rig.clips[actor.now.clip].seconds.max(1e-3);
-            let carry = matches!(gait, Gait::Walk(_)) && phase.is_finite();
+            let carry = actor.moving && moving && phase.is_finite();
             actor.before = Some(actor.now);
             actor.now = ClipTime {
                 clip,
@@ -117,11 +134,20 @@ impl Animations {
             };
             actor.fade = 0.0;
         }
-        actor.fade = (actor.fade + dt / FADE).min(1.0);
+        actor.previewing = preview.is_some();
+        actor.moving = moving;
+        actor.fade = if animator.fade == 0.0 {
+            1.0
+        } else {
+            (actor.fade + dt / animator.fade).min(1.0)
+        };
+        if actor.fade >= 1.0 {
+            actor.before = None;
+        }
         let length = rig.clips[clip].seconds;
         let next = actor.now.seconds + dt * rate;
         // A jump holds its last pose; everything else repeats.
-        actor.now.seconds = if gait == Gait::Air {
+        actor.now.seconds = if preview.is_some() || gait == Gait::Air {
             next.min(length)
         } else if length > 0.0 {
             next.rem_euclid(length)
@@ -165,6 +191,28 @@ impl Animations {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn custom_walk_keeps_legacy_override_until_a_run_is_assigned() {
+        let rig = GltfRig::from_bytes(include_bytes!("../explorer.glb"))
+            .unwrap()
+            .unwrap();
+        let mut actor = Animator {
+            walk: "Walk".into(),
+            ..Animator::default()
+        };
+        let chosen = |actor: &Animator, speed| {
+            let (i, _) = choose(&rig, actor, Gait::Walk(speed)).unwrap();
+            rig.clips[i].name.as_str()
+        };
+        assert_eq!(chosen(&actor, 5.0), "Walk");
+        actor.run = "Run".into();
+        actor.run_threshold = 4.0;
+        assert_eq!(chosen(&actor, 4.0), "Walk");
+        assert_eq!(chosen(&actor, 4.01), "Run");
+        actor.run = "Deleted".into();
+        assert_eq!(chosen(&actor, 6.0), "Walk");
+    }
 
     #[test]
     fn the_built_in_explorer_has_clips_for_every_movement() {

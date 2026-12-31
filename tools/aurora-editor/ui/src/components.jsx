@@ -1,4 +1,5 @@
 import React from "react";
+import { AnimationFields } from "./AnimationFields.jsx";
 import { componentNames, defaults, groundNames, plantNames, shapeNames, soundNames, surfaceNames } from "./catalog.js";
 import { ColorField, Field, Select, Toggle, VectorField } from "./fields.jsx";
 import { Icon } from "./icons.jsx";
@@ -117,7 +118,7 @@ function Layer({ layer, change, disabled }) {
   </div>;
 }
 
-export function ComponentFields({ type, value, change, disabled, scenes = [], objects = [], sounds = [], brush, send }) {
+export function ComponentFields({ animation, type, value, change, disabled, scenes = [], objects = [], sounds = [], brush, send }) {
   const number = (field, name, min, max, step) => <Field key={field} type="number" name={name} min={min} max={max} step={step}
     value={value[field]} change={(next) => change({ ...value, [field]: next })} disabled={disabled} />;
   const color = (name) => <ColorField name={name} value={value.color} change={(next) => change({ ...value, color: next })} disabled={disabled} />;
@@ -180,12 +181,7 @@ export function ComponentFields({ type, value, change, disabled, scenes = [], ob
       {number("volume", "Volume", 0, 1, .05)}{number("range", "Heard within (m)", 0, 1000, 1)}
       <p className="hint">0 m plays everywhere, for music.</p>
     </>;
-    case "animator": return <>
-      {number("speed", "Speed", .05, 10, .1)}
-      {["idle", "walk", "jump"].map((clip) => <Field key={clip} name={`${clip[0].toUpperCase()}${clip.slice(1)} clip`} value={value[clip] ?? ""} optional maxLength={80} disabled={disabled}
-        change={(next) => change(next ? { ...value, [clip]: next } : without(value, clip))} />)}
-      <p className="hint">Leave a clip empty to match it by name.</p>
-    </>;
+    case "animator": return <AnimationFields {...animation} {...{ value, change, disabled, send }}/>;
     case "light": return <>{color("Light color")}{number("intensity", "Intensity", 0, 12, .1)}</>;
     case "point_light": return <>{color("Light color")}{number("intensity", "Intensity", 0, 500, 1)}{number("range", "Range", .1, 200, .5)}
       <label className="field"><span>Shadows</span><Toggle value={Boolean(value.shadows)} disabled={disabled} change={(shadows) => change({ ...value, shadows })} /></label></>;

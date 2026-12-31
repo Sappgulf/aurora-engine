@@ -58,6 +58,23 @@ reflector, machined mount, pad, crate and cabinet), not a generated background
 image. Its deterministic source generator is
 `tools/aurora-editor/player/signal-station.generate.py`.
 
+### Inspect a character
+
+In Lost Beacon select Explorer, then expand Animation. Choose a source clip
+and drag **Clip time**, step by 1/30 second, or press **Play clip**. Playback
+stops on the final pose. **Exit clip preview** restores the model. Previewing
+doesn't write a project revision or run physics. The source clock ignores
+gameplay speed so the same pose is easy to compare across actors.
+
+Use the four clip menus for gameplay. With automatic matching Aurora looks
+for a run above 3.2 m/s. A manually assigned walk keeps playing at higher
+speeds until you explicitly choose a run. **Fade** controls the transition
+in seconds from 0 (cut) to 2. This is a timed crossfade at a threshold.
+Walking and running carry cycle phase across the switch. For best results,
+author the two cycles with the same foot contacting the ground at time zero.
+Use distinct clip names up to 80 characters for assignments. Preview uses
+the clip index so duplicate names can still be inspected individually.
+
 ## 3. Set a rendering budget
 
 Ray shadows are an optional GPU triangle visibility pass, not a hardware RTX

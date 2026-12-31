@@ -125,6 +125,7 @@ struct Player {
     target: Vec3,
     orbit_override: bool,
     shot_preview: Option<f32>,
+    clip_preview: Option<(Id, usize, f32)>,
     viewport: Viewport,
     gizmo: Gizmo,
     handles: [Option<[f32; 2]>; 3],
@@ -161,6 +162,12 @@ struct Player {
 }
 
 impl Player {
+    fn selected_rig(&self) -> Option<&aurora_engine::gltf_rig::GltfRig> {
+        let item = self.editor.scene().entity(self.editor.selected()?)?;
+        item.components.animator.as_ref()?;
+        self.models.get(item.components.model?)?.rig.as_ref()
+    }
+
     fn new(project: Project, authoring: bool) -> Self {
         let mut editor = Editor::new(project).expect("project validated");
         if authoring {
@@ -179,6 +186,7 @@ impl Player {
             target: Vec3::new(0.0, 1.48, 0.0),
             orbit_override: false,
             shot_preview: None,
+            clip_preview: None,
             viewport: Viewport::default(),
             gizmo: Gizmo::Move,
             handles: [None; 3],
@@ -305,7 +313,27 @@ impl Player {
         }
         self.drag = None;
         self.shot_preview = None;
+        self.clip_preview = None;
         match action {
+            "clip_preview" if !self.playing => {
+                if args.is_null() {
+                    return Ok(());
+                }
+                let (id, index, seconds): (Id, usize, f32) =
+                    serde_json::from_value(args.clone()).map_err(|e| e.to_string())?;
+                if self.editor.selected() != Some(id) {
+                    return Err("Select this character first".into());
+                }
+                let clip = self
+                    .selected_rig()
+                    .and_then(|r| r.clips.get(index))
+                    .ok_or("Animation clip unavailable")?;
+                if !seconds.is_finite() || seconds < 0.0 {
+                    return Err("Invalid clip time".into());
+                }
+                self.clip_preview = Some((id, index, seconds.min(clip.seconds)));
+                Ok(())
+            }
             "shot_preview" if !self.playing => {
                 let seconds: Option<f32> =
                     serde_json::from_value(args.clone()).map_err(|e| e.to_string())?;
@@ -694,6 +722,7 @@ impl Player {
         self.drag = None;
         self.orbit_override = false;
         self.shot_preview = None;
+        self.clip_preview = None;
         self.play = Play::default();
     }
 
@@ -702,6 +731,13 @@ impl Player {
         let size = ctx.renderer.camera.viewport();
         let pointer = input.mouse_position;
         self.pointer = pointer;
+        if input.key_pressed(KeyCode::Escape)
+            || self
+                .clip_preview
+                .is_some_and(|(id, _, _)| self.editor.selected() != Some(id))
+        {
+            self.clip_preview = None;
+        }
         if self.shot_preview.is_some() {
             if input.key_pressed(KeyCode::Escape) {
                 self.shot_preview = None;
@@ -1239,12 +1275,20 @@ impl Game for Player {
         for part in &evaluated {
             if let Some(id) = part.item.components.model {
                 let key = (part.owner, part.item.id);
+                let preview = self
+                    .clip_preview
+                    .filter(|(owner, _, _)| {
+                        !self.playing
+                            && Some(*owner) == self.editor.selected()
+                            && key == (*owner, *owner)
+                    })
+                    .map(|(_, clip, seconds)| aurora_engine::gltf_rig::ClipTime { clip, seconds });
                 let posed = part
                     .item
                     .components
                     .animator
                     .as_ref()
-                    .filter(|_| self.playing)
+                    .filter(|_| self.playing || preview.is_some())
                     .and_then(|animator| {
                         let gait = simulation.map_or(simulation::Gait::Idle, |sim| sim.gait(key));
                         self.animations.pose(
@@ -1255,6 +1299,7 @@ impl Game for Player {
                             animator,
                             gait,
                             animation_step,
+                            preview,
                         )
                     });
                 let draws = self.models.get(id).map_or(&[][..], |model| &model.draws);
@@ -1394,10 +1439,17 @@ impl Game for Player {
     }
 
     fn agent_state(&self) -> Option<Value> {
+        let clips = self.selected_rig().map(|rig| {
+            rig.clips
+                .iter()
+                .map(|c| (&c.name, c.seconds))
+                .collect::<Vec<_>>()
+        });
         Some(
             json!({ "revision": self.editor.revision(), "scene": self.editor.scene().id,
                 "selection": self.editor.selected(), "playing": self.playing, "gizmo": self.gizmo,
                 "can_undo": self.editor.can_undo(), "can_redo": self.editor.can_redo(),
+                "clips": clips, "clip_preview": self.clip_preview,
                 "shot_preview": self.shot_preview, "dragging": self.drag.is_some(), "time": self.time, "error": self.error,
                 "detail": self.viewport.detail.stats,
                 "objects": self.editor.scene().entities.len(), "handles": self.handles,
