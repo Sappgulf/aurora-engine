@@ -9,6 +9,7 @@ import { BrushBar, ComponentFields, newLandscape } from "./components.jsx";
 import { Icon } from "./icons.jsx";
 import { Playtest } from "./playtest.jsx";
 import { Profiler } from "./profiler.jsx";
+import { applyTransform, scaleTogether } from "./transform.mjs";
 import "./style.css";
 
 const maxFileBytes = 32 * 1024 * 1024;
@@ -124,10 +125,18 @@ function SceneTree({ objects, selected, choose, disabled, query = "" }) {
 }
 
 function Inspector({ entity, scene, scenes, edit, send, brush, disabled, assets, sounds, prefabs, openPrefab, duplicable, viewingPrefab, playing }) {
+  const [copied, setCopied] = useState(null);
+  const [part, setPart] = useState("all");
+  const [linked, setLinked] = useState(false);
+  const [scaleError, setScaleError] = useState("");
+  useEffect(() => setScaleError(""), [scene?.id, entity?.id, entity?.transform]);
   if (!entity && scene && !viewingPrefab) return <SceneSettings scene={scene} edit={edit} disabled={disabled} />;
   if (!entity) return <aside className="inspector"><PaneTitle icon="tune">Inspector</PaneTitle><p className="empty">Select an object in the hierarchy or viewport.</p></aside>;
   const set = (op, data) => edit(op, { id: entity.id, ...data });
   const transform = entity.transform;
+  const reset = applyTransform(transform, cleanTransform(), part);
+  const paste = copied && applyTransform(transform, copied.transform, part);
+  const target = part === "all" ? "transform" : part;
   const components = entity.components;
   const addable = Object.keys(defaults).filter((key) => !components[key]);
   const model = assets?.find((asset) => asset.id === components.model);
@@ -165,10 +174,34 @@ function Inspector({ entity, scene, scenes, edit, send, brush, disabled, assets,
             const name = property[0].toUpperCase() + property.slice(1);
             return <VectorField key={property} name={name} value={transform[property]} disabled={disabled}
               min={property === "scale" ? 0.01 : undefined}
-              change={(vector) => set("set_transform", { transform: { ...transform, [property]: vector } })} />;
+              action={property === "scale" && <button type="button" className="link-scale" aria-pressed={linked}
+                disabled={disabled} onClick={() => setLinked(!linked)} title="Keep scale proportions when editing an axis">
+                <Icon name="linked" size={12}/>Link axes</button>}
+              change={(vector, axis) => {
+                if (linked && property === "scale") vector = scaleTogether(transform.scale, axis, vector[axis]);
+                if (!vector) {
+                  setScaleError("Every scale axis must stay between 0.01 and 1,000.");
+                  return false;
+                }
+                set("set_transform", { transform: { ...transform, [property]: vector } });
+              }} />;
           })}
-          <button className="text-button" type="button" onClick={() => set("set_transform", { transform:cleanTransform() })}
-            disabled={disabled || JSON.stringify(transform) === JSON.stringify(cleanTransform())}>Reset transform</button>
+          {scaleError && <small role="alert">{scaleError}</small>}
+          <div className="transform-tools">
+            <select aria-label="Transform channels" value={part} disabled={disabled} onChange={event => setPart(event.target.value)}>
+              <option value="all">All</option>
+              <option value="position">Position</option>
+              <option value="rotation">Rotation</option>
+              <option value="scale">Scale</option>
+            </select>
+            <button type="button" disabled={disabled} title="Copy all local transform values" aria-label="Copy transform"
+              onClick={() => setCopied({ name:entity.name, transform })}>Copy</button>
+            <button type="button" disabled={disabled || !paste} aria-label={`Paste ${target}`}
+              onClick={() => set("set_transform", { transform:paste })}>Paste</button>
+            <button type="button" disabled={disabled || !reset} aria-label={`Reset ${target}`}
+              onClick={() => set("set_transform", { transform:reset })}>Reset</button>
+          </div>
+          {copied && <small className="copy-source" aria-live="polite" title={copied.name}>Copied from {copied.name}</small>}
         </div>
       </details>
       {source && <div className="fields last-fields">
@@ -285,6 +318,17 @@ function EditorApp() {
   }
   useEffect(() => {
 
+    let autosave = true;
+    function saveRevision(child, version) {
+      setStorageStatus("Saving…");
+      saveDraft(child.auroraDocument).then(() => {
+        if (revision.current === version) setStorageStatus("Saved locally");
+      }).catch(() => {
+        if (revision.current !== version) return;
+        setStorageStatus("Unsaved");
+        setNotice("Autosave failed. Use Save Project to keep your work.");
+      });
+    }
     const interval = setInterval(() => {
       const child = frame.current?.contentWindow;
       if (child?.auroraBootError) {
@@ -303,6 +347,8 @@ function EditorApp() {
           else loadingSaved.current = false;
         }).catch(() => {
           loadingSaved.current = false;
+          autosave = false;
+          setStorageStatus("Autosave paused");
           setNotice("Browser storage is unavailable. Use Save Project to keep your work.");
         });
         return;
@@ -312,8 +358,16 @@ function EditorApp() {
       if (draft.current !== null) {
         // The next autosave would replace a draft this version cannot open.
         if (next.revision === 0 && next.error) {
-          keepUnreadableDraft(draft.current).catch(() => {});
-          setNotice("Your saved workspace could not be opened. A copy was kept in this browser.");
+          autosave = false;
+          setStorageStatus("Autosave paused");
+          keepUnreadableDraft(draft.current).then(() => {
+            autosave = true;
+            if (revision.current !== 0) saveRevision(child, revision.current);
+            else setStorageStatus("Recovery copy saved");
+            setNotice("Your workspace could not be opened. A copy was kept in this browser.");
+          }).catch(() => {
+            setNotice("Recovery copy failed. Autosave is paused to protect the original. Use Save Project.");
+          });
         }
         draft.current = null;
       }
@@ -324,12 +378,7 @@ function EditorApp() {
         doc.sounds = (doc.sounds ?? []).map(({ id, name }) => ({ id, name }));
         setProject(doc);
         // The document is always valid; an error only describes a rejected edit.
-        if (!isolatedSample && next.revision !== 0) {
-          setStorageStatus("Saving…");
-          saveDraft(child.auroraDocument).then(() => {
-            if (revision.current === next.revision) setStorageStatus("Saved locally");
-          }).catch(() => { setStorageStatus("Unsaved"); setNotice("Autosave failed. Use Save Project to keep your work."); });
-        }
+        if (autosave && !isolatedSample && next.revision !== 0) saveRevision(child, next.revision);
       }
       setPendingView(previous => previous && (next.error || (next.scene === previous.scene
         && (previous.entity == null || next.selection === previous.entity))) ? null : previous);
@@ -355,7 +404,7 @@ function EditorApp() {
       if (event.key === "?") setDialog("shortcuts");
       if ((event.key === "Delete" || event.key === "Backspace") && !locked && selected) {
         event.preventDefault();
-        edit("remove", { id: selected.id });
+        if (!event.repeat && !viewBlocked) edit("remove", { id: selected.id });
       }
       if ((event.metaKey || event.ctrlKey) && event.key.toLowerCase() === "z" && !locked) {
         event.preventDefault();
@@ -363,7 +412,7 @@ function EditorApp() {
       }
       if ((event.metaKey || event.ctrlKey) && event.key.toLowerCase() === "d" && !locked) {
         event.preventDefault();
-        if (duplicable) edit("duplicate", {id:selected.id});
+        if (!event.repeat && !viewBlocked && duplicable) edit("duplicate", {id:selected.id});
       }
       if (event.key === "Escape") { setMenu(null); setWideView(false); }
       if (!editingDisabled && !event.metaKey && !event.ctrlKey) {
@@ -374,7 +423,7 @@ function EditorApp() {
     };
     window.addEventListener("keydown", onKey);
     return () => window.removeEventListener("keydown", onKey);
-  }, [locked, editingDisabled, duplicable, selected?.id]);
+  }, [locked, editingDisabled, duplicable, selected?.id, viewBlocked]);
 
   async function openFile(event) {
     const file = event.target.files?.[0];

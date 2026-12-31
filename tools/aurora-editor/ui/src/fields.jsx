@@ -20,8 +20,8 @@ export function ValueInput({ value, label, change, disabled, type = "text", min,
       const commit = !cancelled.current && !badInput && !rangeUnderflow && !rangeOverflow
         && (type === "number" ? Number.isFinite(next) : optional || Boolean(next));
       cancelled.current = false;
-      if (commit && next !== value) change(next);
-      else setDraft(String(value));
+      if (commit && next !== value && change(next) !== false) return;
+      setDraft(String(value));
     }}
   />;
 }
@@ -55,13 +55,13 @@ export function ColorField({ name, value, change, disabled }) {
     <span>{hex.toUpperCase()}</span></span></label>;
 }
 
-export function VectorField({ name, value, change, disabled, min }) {
+export function VectorField({ name, value, change, disabled, min, action }) {
   return <fieldset className="axes">
-    <legend>{name}</legend>
+    <legend>{name}{action}</legend>
     {axisNames.map((axis, index) => <label key={axis}>
       <span className={`axis axis-${axis.toLowerCase()}`}>{axis}</span>
       <ValueInput label={`${name} ${axis}`} type="number" value={Number(value[index].toFixed(3))} min={min} disabled={disabled}
-        change={(next) => change(value.map((old, i) => i === index ? next : old))} />
+        change={(next) => change(value.map((old, i) => i === index ? next : old), index)} />
     </label>)}
   </fieldset>;
 }
