@@ -3,7 +3,7 @@ import { findObjects, indexObjects } from "./search.mjs";
 import React, { useEffect, useMemo, useRef, useState } from "react";
 import { Icon } from "./icons.jsx";
 
-function Dialog({ title, close, children }) {
+export function Dialog({ title, close, children }) {
   const element = useRef(null);
   useEffect(() => {
     element.current.showModal();
@@ -97,7 +97,7 @@ export function AuditDialog({ project, uses, close, visit, assets, disabled }) {
 
 const tour = [
   ["hierarchy", "Find an object", "Use Find object in the project menu to search every scene and prefab. Press Enter to frame a match."],
-  ["inspector", "Adjust the transform", "Link axes to keep proportions. Copy a transform, select another object, then choose which values to paste."],
+  ["inspector", "Adjust the transform", "Link axes to keep proportions. Copy a transform, select another object, then choose which values to paste. Use Arrange objects to preview copies or space existing objects evenly."],
   ["assets", "Check dependencies", "Open the direct use count for a model or sound to find the scene or prefab that uses it."],
   ["playtest", "Test the level", "Run bots and inspect the heatmap. Change the seed for another route or keep it to compare edits."],
   ["profile", "Measure performance", "Capture 120 frames, set a baseline and measure again after one change. Compare the median and 95th percentile."],

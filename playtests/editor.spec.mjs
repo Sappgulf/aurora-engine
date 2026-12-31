@@ -701,3 +701,23 @@ test("find an object from the viewport and configure a seeded playtest", async (
   await expect.poll(async () => (await readState(page)).bots).toBeNull();
   expect((await readState(page)).revision).toBe(revision);
 });
+
+test("grid preview creates a layout in one undo step", async ({page}) => {
+  await ready(page);
+  const before = await readProject(page);
+  const original = await readSelected(page);
+  await page.getByRole("button", {name:"Arrange objects…"}).click();
+  const dialog = page.getByRole("dialog");
+  await dialog.getByLabel("Layout", {exact:true}).selectOption({label:"Grid"});
+  await expect(dialog.locator(".placement-preview circle")).toHaveCount(11);
+  const create = dialog.getByRole("button", {name:"Create copies"});
+  await dialog.getByLabel("Columns").fill("0");
+  await expect(create).toBeDisabled();
+  await dialog.getByLabel("Columns").fill("4");
+  await create.click();
+  await expect.poll(async () => (await readSelected(page)).id).not.toBe(original.id);
+  const [x,y,z] = original.transform.position;
+  expect((await readSelected(page)).transform.position).toEqual([Math.fround(x+6),y,Math.fround(z+4)]);
+  await page.getByRole("button", {name:"Undo",exact:true}).click();
+  await expect.poll(() => readProject(page)).toEqual(before);
+});

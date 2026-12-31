@@ -165,6 +165,14 @@ right-drag to orbit, scroll to zoom, and press **F** to frame a selection.
 prefabs. Combine words from names, parents and components, or enter a precise
 ID such as `#85`. Use the arrow keys and Enter to select and frame a match.
 
+Choose **Arrange objects…** in the Inspector to preview a row, grid or ring.
+The count includes the selected object, which stays in place. Negative spacing
+reverses direction. Each copy includes the full subtree, up to 100 copies
+within the scene limit. The preview shows origins, so meshes can still overlap.
+Use **Align** to match the selected object's local coordinate or **Distribute**
+to space siblings evenly between the outermost origins. Filtering keeps earlier
+selections. Each layout takes one Undo step.
+
 The Inspector offers numeric transforms and editable Mesh, Directional light,
 Camera, and Spin components. Every object has a transform. The player uses the
 first authored camera and directional light in the active scene when present.

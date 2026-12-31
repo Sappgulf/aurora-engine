@@ -328,3 +328,23 @@ ul {padding:0;list-style:none}
 @media (pointer:coarse),(max-width:760px) {
   .playtest-buttons :is(input,select,button) {min-height:44px}
 }
+
+.dialog-body:has(.layout-source) {grid-template-columns:minmax(0,1fr)}
+.layout-inputs {display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:10px}
+.layout-inputs label {display:grid;grid-template-columns:minmax(0,1fr);min-width:0;gap:4px;font-size:12px;align-content:end}
+.layout-inputs :is(select,input),.layout-buttons button,.layout-footer button,.layout-list label {min-height:44px}
+.layout-source {overflow-wrap:anywhere}
+.layout-source strong,.layout-list b {color:var(--accent)}
+.placement-preview {width:100%;max-height:190px;background:var(--field);border:1px solid var(--line);border-radius:6px;fill:var(--quiet);font-size:11px}
+.layout-buttons,.layout-footer,.layout-list label {display:flex;align-items:center;gap:8px}
+.layout-buttons button {border-color:var(--line)}
+.layout-list {max-height:28dvh;overflow:auto;overscroll-behavior:contain;background:var(--field);border-radius:6px}
+.layout-list label {padding:5px 9px;cursor:pointer}
+.layout-list label:has(:checked) {background:var(--selection)}
+.layout-list span {overflow-wrap:anywhere}
+.layout-list input {width:18px;height:18px;min-height:0;flex:none;accent-color:var(--accent)}
+.layout-list small {margin-left:auto;font-variant-numeric:tabular-nums}
+.layout-footer {justify-content:space-between;flex-wrap:wrap;font-size:12px}
+.layout-footer span {flex:1 1 155px}
+.layout-footer button {color:#151921;background:#ced5dd;font-weight:650}
+.layout-footer button:hover:not(:disabled) {background:#e6eaf0}

@@ -100,6 +100,11 @@ pub enum Command {
     Duplicate {
         id: Id,
     },
+    /// Place copies at absolute positions in the source parent's coordinate system.
+    Pattern {
+        id: Id,
+        positions: Vec<[f32; 3]>,
+    },
     SavePrefab {
         id: Id,
         name: String,
@@ -351,6 +356,22 @@ impl Editor {
     }
 }
 
+// Count the exact encoded bytes without allocating a second copy of every asset.
+struct ProjectBudget(usize);
+
+impl std::io::Write for ProjectBudget {
+    fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+        self.0 = self.0.checked_sub(bytes.len()).ok_or_else(|| {
+            std::io::Error::other("Pattern exceeds the 32 MiB project size limit")
+        })?;
+        Ok(bytes.len())
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        Ok(())
+    }
+}
+
 impl Snapshot {
     fn scene_mut(&mut self) -> &mut Scene {
         self.project
@@ -589,6 +610,25 @@ impl Snapshot {
                     self.selected = None;
                 }
             }
+            Command::Pattern { id, positions } => {
+                if !(1..=100).contains(&positions.len()) {
+                    return Err("A pattern needs 1–100 copies".into());
+                }
+                let scene = self.scene_mut();
+                let size = scene.subtree_ids(id).len();
+                if scene.entities.len() + size * positions.len() > MAX_ENTITIES {
+                    return Err("Pattern exceeds 2048 authored objects".into());
+                }
+                for position in positions {
+                    self.edit(Command::Duplicate { id })?;
+                    let copy = self.selected.expect("duplicate selects its new root");
+                    self.entity_mut(copy)?.transform.position = position;
+                }
+                // A terrain or a large hierarchy can fit the object count but
+                // still produce a project that cannot be reopened.
+                serde_json::to_writer(ProjectBudget(MAX_FILE_BYTES), &self.project)
+                    .map_err(|error| error.to_string())?;
+            }
             Command::Duplicate { id } => {
                 let source = self.entity_mut(id)?.clone();
                 if self.project.prefab(self.scene).is_some() && source.parent.is_none() {
@@ -824,6 +864,63 @@ mod tests {
         assert_eq!(editor.scene().entities.len(), 1);
         editor.redo();
         assert_eq!(editor.scene().entity(child).unwrap().parent, Some(parent));
+    }
+
+    #[test]
+    fn pattern_preserves_children_and_undo_restores_the_whole_scene() {
+        let mut e = Editor::new(Project::blank()).unwrap();
+        let parent = add(&mut e, None);
+        let root = add(&mut e, Some(parent));
+        let child = add(&mut e, Some(root));
+        e.select(Some(root)).unwrap();
+        let before = e.current.clone();
+        e.apply(
+            serde_json::from_value(serde_json::json!({
+                "op":"pattern", "id":root, "positions":[[2,0,0],[4,0,0]]
+            }))
+            .unwrap(),
+        )
+        .unwrap();
+        let after = e.current.clone();
+        assert_eq!(e.scene().entities.len(), 7);
+        for x in [2., 4.] {
+            let copy = e
+                .scene()
+                .entities
+                .iter()
+                .find(|item| item.transform.position[0] == x)
+                .unwrap();
+            assert_eq!(copy.parent, Some(parent));
+            assert_eq!(e.scene().subtree_ids(copy.id).len(), 2);
+            assert!(!e.scene().subtree_ids(copy.id).contains(&child));
+        }
+        let saved = serde_json::to_string(e.project()).unwrap();
+        assert_eq!(&Project::parse(&saved).unwrap(), e.project());
+        e.undo();
+        assert_eq!(e.current, before);
+        e.redo();
+        assert_eq!(e.current, after);
+    }
+
+    #[test]
+    fn pattern_budget_counts_encoded_bytes_including_escaped_names() {
+        let name = "Lamp \"A\"";
+        let size = serde_json::to_vec(name).unwrap().len();
+        assert!(serde_json::to_writer(ProjectBudget(size), name).is_ok());
+        assert!(serde_json::to_writer(ProjectBudget(size - 1), name).is_err());
+    }
+
+    #[test]
+    fn invalid_patterns_do_not_consume_ids_or_history() {
+        let mut e = Editor::new(Project::blank()).unwrap();
+        let id = add(&mut e, None);
+        let before = e.current.clone();
+        for positions in [vec![], vec![[1.; 3]; 101], vec![[1.; 3], [10001.; 3]]] {
+            assert!(e.apply(Command::Pattern { id, positions }).is_err());
+            assert_eq!(e.current, before);
+        }
+        e.undo();
+        assert!(e.scene().entities.is_empty());
     }
 
     #[test]

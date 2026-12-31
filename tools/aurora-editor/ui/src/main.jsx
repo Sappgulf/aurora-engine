@@ -3,10 +3,11 @@ import { createRoot } from "react-dom/client";
 import { connectAgents } from "./agent.js";
 import { importModel, importSound, keepUnreadableDraft, loadDraft, saveDraft } from "./assets.js";
 import { assetReferences, inspectScene, checkImport } from "./audit.mjs";
-import { AgentsDialog, AuditDialog, FindDialog, ShortcutsDialog, TourDialog } from "./dialogs.jsx";
+import { Dialog, AgentsDialog, AuditDialog, FindDialog, ShortcutsDialog, TourDialog } from "./dialogs.jsx";
 import { ColorField, Field, Toggle, VectorField } from "./fields.jsx";
 import { componentNames, defaults, gameplay, looks, shapeNames, studioLook } from "./catalog.js";
 import { BrushBar, ComponentFields, newLandscape } from "./components.jsx";
+import { LayoutDialog } from "./layout.jsx";
 import { Icon } from "./icons.jsx";
 import { Playtest } from "./playtest.jsx";
 import { Profiler } from "./profiler.jsx";
@@ -132,7 +133,7 @@ function SceneTree({ objects, selected, choose, disabled, query = "" }) {
   return <ul className="tree">{branch(null, 0)}</ul>;
 }
 
-function Inspector({ entity, scene, scenes, edit, send, brush, disabled, assets, sounds, prefabs, openPrefab, duplicable, viewingPrefab, playing }) {
+function Inspector({ openLayout, entity, scene, scenes, edit, send, brush, disabled, assets, sounds, prefabs, openPrefab, duplicable, viewingPrefab, playing }) {
   const [copied, setCopied] = useState(null);
   const [part, setPart] = useState("all");
   const [linked, setLinked] = useState(false);
@@ -237,6 +238,8 @@ function Inspector({ entity, scene, scenes, edit, send, brush, disabled, assets,
         </select>
         <button className="object-action" type="button" disabled={disabled || playing || viewingPrefab} title="Rest it on whatever is below"
           onClick={() => send("drop")}><Icon name="move" size={14}/> Drop to ground</button>
+        <button className="object-action" type="button" disabled={disabled || playing || !duplicable}
+          onClick={openLayout}><Icon name="grid" size={14}/> Arrange objects…</button>
         <button className="object-action" type="button" disabled={disabled || !duplicable}
           title={duplicable ? "Copy this object and all its children in place (Ctrl/Command+D)" : "Prefab roots cannot be duplicated"}
           onClick={() => set("duplicate", {})}><Icon name="duplicate" size={14}/> Duplicate subtree</button>
@@ -534,6 +537,12 @@ function EditorApp() {
     export_page: () => exportScene("page"),
     import: () => { if (!editingDisabled) assetInput.current.click(); },
     import_sound: () => { if (!editingDisabled) soundInput.current.click(); },
+    layout: () => {
+      if (duplicable && !editingDisabled && !dialog && !viewBlocked) {
+        setMenu(null);
+        setDialog({ kind:"layout", revision:status.revision, scene:scene.id, object:selected.id });
+      }
+    },
     find: () => { if (project && !dialog) { setMenu(null); setDialog("find"); } },
     tour: () => { setMenu(null); setDialog("tour"); },
     audit: () => { if (project) { setMenu(null); setDialog("audit"); } },
@@ -759,7 +768,7 @@ function EditorApp() {
         </section>
       </main>
 
-      <Inspector entity={viewBlocked ? null : selected} scene={scene} scenes={project?.scenes} edit={edit} send={send} brush={status?.brush} playing={status?.playing} disabled={locked} sounds={project?.sounds}
+      <Inspector openLayout={commands.current.layout} entity={viewBlocked ? null : selected} scene={scene} scenes={project?.scenes} edit={edit} send={send} brush={status?.brush} playing={status?.playing} disabled={locked} sounds={project?.sounds}
         assets={project?.assets} prefabs={project?.prefabs} openPrefab={(id) => send("prefab", id)} duplicable={duplicable} viewingPrefab={Boolean(activePrefab) || pendingView !== null} />
     </div>
     <footer className="statusbar">
@@ -776,6 +785,17 @@ function EditorApp() {
       </div>}
       <span role="status" className={classNames(status?.error && "error")}>{status?.error || notice || (status?.playing ? "Playing" : "")}</span>
     </footer>
+    {dialog?.kind === "layout" && (status?.revision !== dialog.revision || scene?.id !== dialog.scene
+      || selected?.id !== dialog.object || editingDisabled
+      ? <Dialog title="Arrange objects" close={() => setDialog(null)}>The selection or scene changed. Reopen Arrange objects to refresh the preview.</Dialog>
+      : <LayoutDialog scene={scene} source={selected} close={() => setDialog(null)} apply={(action,args) => {
+          const live = JSON.parse(frame.current?.contentWindow?.auroraState?.() || "null");
+          if (live && !live.playing && live.revision === dialog.revision && live.scene === dialog.scene && live.selection === dialog.object) {
+            setQuery("");
+            send(action,args);
+          } else setNotice("Scene changed. Reopen Arrange objects.");
+          setDialog(null);
+        }}/>)}
     {dialog === "find" && project && <FindDialog project={project} current={scene?.id} disabled={editingDisabled}
       close={() => setDialog(null)} reveal={item => {
         setDialog(null);
