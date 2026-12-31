@@ -16,7 +16,11 @@ use crate::color::Color;
 use crate::gpu_timing::{GpuPassTimings, GpuTimer};
 #[cfg(feature = "3d")]
 use crate::mesh3d::{GpuMesh, Material3D, Mesh3D};
+#[cfg(feature = "3d")]
+use crate::point_shadows::{face_matrices, PointShadows, MAX_SHADOWED_LIGHTS};
 use crate::post::{PostFxSettings, PostPipeline, PostUniforms, ScreenLight, MAX_POINT_LIGHTS};
+#[cfg(feature = "3d")]
+use crate::screen_space::{Billboard, ScreenEffects, ScreenSpace, MAX_BILLBOARDS, SURFACE_FORMAT};
 use crate::sprite::{
     camera_uniform, sprite_corner_uvs, CameraUniform, QueuedSprite, Sprite, SpriteBatch,
     SpriteVertex,
@@ -162,6 +166,18 @@ fn post_effects_enabled(requested: bool, quality: RenderQuality) -> bool {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub struct Mesh3DHandle(pub(crate) usize);
 
+/// Shaders that share the scene's sky and lighting.
+#[cfg(feature = "3d")]
+const MESH_SHADER: &str = concat!(
+    include_str!("../shaders/sky_light.wgsl"),
+    include_str!("../shaders/mesh3d.wgsl")
+);
+#[cfg(feature = "3d")]
+const SKY_SHADER: &str = concat!(
+    include_str!("../shaders/sky_light.wgsl"),
+    include_str!("../shaders/mesh3d_sky.wgsl")
+);
+
 /// Directional-light shadow map settings for the Mesh3D pipeline. The shadow
 /// region is an ortho box of half-extent [`ShadowSettings::extent`] centered
 /// on the world origin.
@@ -175,7 +191,17 @@ pub struct ShadowSettings {
     pub depth_bias: f32,
     /// Half-extent of the ortho shadow region around the origin, in world units.
     pub extent: f32,
+    /// Nested regions, each [`CASCADE_GROWTH`] times wider than the last, so
+    /// shadows stay sharp up close and still reach far away. 1 to 3.
+    pub cascades: usize,
 }
+
+/// Most nested shadow regions.
+#[cfg(feature = "3d")]
+pub const MAX_CASCADES: usize = 3;
+/// How much wider each shadow region is than the one inside it.
+#[cfg(feature = "3d")]
+pub const CASCADE_GROWTH: f32 = 3.4;
 
 #[cfg(feature = "3d")]
 impl Default for ShadowSettings {
@@ -185,6 +211,7 @@ impl Default for ShadowSettings {
             map_size: 2048,
             depth_bias: 0.0015,
             extent: 40.0,
+            cascades: 1,
         }
     }
 }
@@ -224,6 +251,13 @@ pub struct SkySettings {
     pub horizon: [f32; 3],
     /// Brightness of the sun disk drawn toward the directional light.
     pub sun_intensity: f32,
+    /// Cloud cover, 0 to 1. Any clouds also light the scene from the sky
+    /// instead of the studio.
+    pub clouds: f32,
+    /// Light surfaces and fog from this sky rather than from the studio.
+    pub lights_scene: bool,
+    /// Without a sky, shade the clear color like a studio backdrop.
+    pub backdrop: bool,
 }
 
 #[cfg(feature = "3d")]
@@ -234,6 +268,9 @@ impl Default for SkySettings {
             zenith: [0.22, 0.42, 0.85],
             horizon: [0.78, 0.86, 0.94],
             sun_intensity: 1.0,
+            clouds: 0.0,
+            lights_scene: false,
+            backdrop: false,
         }
     }
 }
@@ -241,13 +278,44 @@ impl Default for SkySettings {
 #[cfg(feature = "3d")]
 #[derive(Clone, Copy)]
 struct QueuedMesh3D {
+    /// Bit per shadowed point light that reaches this mesh.
+    point_visible: u8,
+    /// Counts changes to the mesh's vertices.
+    version: u32,
+    maps: MaterialMaps,
+    surface: u8,
     camera_visible: bool,
-    light_visible: bool,
+    /// Bit per shadow cascade that contains this mesh.
+    light_visible: u8,
     casts_shadow: bool,
     mesh: Mesh3DHandle,
-    base_color_texture: Option<TextureHandle>,
     transform: Mat4,
     material: Material3D,
+}
+
+/// Textures of a material, sampled with UV set zero.
+#[cfg(feature = "3d")]
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash)]
+pub struct MaterialMaps {
+    pub base_color: Option<TextureHandle>,
+    /// Tangent-space normals, in linear color.
+    pub normal: Option<TextureHandle>,
+    /// Roughness in green and metallic in blue, in linear color.
+    pub metallic_roughness: Option<TextureHandle>,
+    pub emissive: Option<TextureHandle>,
+}
+
+/// One mesh to draw this frame.
+#[cfg(feature = "3d")]
+#[derive(Debug, Clone, Copy)]
+pub struct MeshDraw3D {
+    pub mesh: Mesh3DHandle,
+    pub transform: Mat4,
+    pub material: Material3D,
+    pub maps: MaterialMaps,
+    /// Built-in surface detail from `mesh3d.wgsl`, or zero for none.
+    pub surface: u8,
+    pub casts_shadow: bool,
 }
 
 /// Maximum local lights evaluated by the 3D pass each frame.
@@ -255,7 +323,7 @@ struct QueuedMesh3D {
 pub const MAX_POINT_LIGHTS_3D: usize = 16;
 
 /// Local light with a smooth falloff that reaches zero at `range`.
-/// Point lights shade every mesh but do not cast shadows.
+/// The first few lights that ask for shadows cast them.
 #[cfg(feature = "3d")]
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct PointLight3D {
@@ -263,6 +331,7 @@ pub struct PointLight3D {
     pub color: Color,
     pub intensity: f32,
     pub range: f32,
+    pub shadows: bool,
 }
 
 #[cfg(feature = "3d")]
@@ -282,6 +351,7 @@ fn pack_point_lights(
 ) -> ([PointLight3DUniform; MAX_POINT_LIGHTS_3D], usize) {
     let mut packed = [PointLight3DUniform::default(); MAX_POINT_LIGHTS_3D];
     let mut count = 0;
+    let mut shadowed = 0;
     for light in lights {
         let color = [light.color.r, light.color.g, light.color.b].map(|v| v * light.intensity);
         if !light.position.is_finite()
@@ -295,9 +365,16 @@ fn pack_point_lights(
         if count == MAX_POINT_LIGHTS_3D {
             break;
         }
+        let slot = light.shadows && shadowed < MAX_SHADOWED_LIGHTS;
+        shadowed += usize::from(slot);
         packed[count] = PointLight3DUniform {
             position_range: light.position.extend(light.range).to_array(),
-            radiance: [color[0], color[1], color[2], 0.0],
+            radiance: [
+                color[0],
+                color[1],
+                color[2],
+                if slot { shadowed as f32 } else { 0.0 },
+            ],
         };
         count += 1;
     }
@@ -337,7 +414,7 @@ impl Default for Scene3DState {
 struct Scene3DUniform {
     view_proj: [[f32; 4]; 4],
     inv_view_proj: [[f32; 4]; 4],
-    light_view_proj: [[f32; 4]; 4],
+    light_view_proj: [[[f32; 4]; 4]; MAX_CASCADES],
     camera_pos: [f32; 4],
     light_dir: [f32; 4],
     light_color: [f32; 4],
@@ -349,6 +426,8 @@ struct Scene3DUniform {
     environment: [f32; 4],
     // rgb = linear fog color, a = exponential density per world unit
     fog: [f32; 4],
+    // x = cascade count, y = half-extent of the first, z = noise frame
+    cascades: [f32; 4],
     point_lights: [PointLight3DUniform; MAX_POINT_LIGHTS_3D],
 }
 
@@ -370,6 +449,8 @@ struct Object3DUniform {
 struct ObjectBindingKey {
     transform: Mat4,
     material: Material3D,
+    surface: u8,
+    normal_mapped: bool,
 }
 
 #[cfg(feature = "3d")]
@@ -378,6 +459,8 @@ impl From<&QueuedMesh3D> for ObjectBindingKey {
         Self {
             transform: item.transform,
             material: item.material,
+            surface: item.surface,
+            normal_mapped: item.maps.normal.is_some(),
         }
     }
 }
@@ -386,7 +469,7 @@ impl From<&QueuedMesh3D> for ObjectBindingKey {
 #[derive(Default)]
 struct RasterShadowCache {
     light: Option<Mat4>,
-    casters: Vec<(Mesh3DHandle, ObjectBindingKey)>,
+    casters: Vec<(Mesh3DHandle, u32, Mat4)>,
 }
 
 #[cfg(feature = "3d")]
@@ -394,15 +477,11 @@ impl RasterShadowCache {
     fn matches(
         &self,
         light: Mat4,
-        casters: impl Iterator<Item = (Mesh3DHandle, ObjectBindingKey)>,
+        casters: impl Iterator<Item = (Mesh3DHandle, u32, Mat4)>,
     ) -> bool {
         self.light == Some(light) && self.casters.iter().copied().eq(casters)
     }
-    fn remember(
-        &mut self,
-        light: Mat4,
-        casters: impl Iterator<Item = (Mesh3DHandle, ObjectBindingKey)>,
-    ) {
+    fn remember(&mut self, light: Mat4, casters: impl Iterator<Item = (Mesh3DHandle, u32, Mat4)>) {
         self.light = Some(light);
         self.casters.clear();
         self.casters.extend(casters);
@@ -415,11 +494,46 @@ impl RasterShadowCache {
 #[cfg(feature = "3d")]
 fn shadow_casters(
     items: &[QueuedMesh3D],
-) -> impl Iterator<Item = (Mesh3DHandle, ObjectBindingKey)> + '_ {
+    cascade: usize,
+) -> impl Iterator<Item = (Mesh3DHandle, u32, Mat4)> + '_ {
     items
         .iter()
-        .filter(|item| item.light_visible)
-        .map(|item| (item.mesh, item.into()))
+        .filter(move |item| item.light_visible & (1 << cascade) != 0)
+        .map(|item| (item.mesh, item.version, item.transform))
+}
+
+/// What one point light's shadow maps were drawn from.
+#[cfg(feature = "3d")]
+type PointShadowKey = ([f32; 4], Vec<(Mesh3DHandle, u32, Mat4)>);
+
+/// Base color, normal, metallic-roughness and emissive maps.
+#[cfg(feature = "3d")]
+fn material_bind_group_layout(device: &wgpu::Device) -> wgpu::BindGroupLayout {
+    let texture = |binding| wgpu::BindGroupLayoutEntry {
+        binding,
+        visibility: wgpu::ShaderStages::FRAGMENT,
+        ty: wgpu::BindingType::Texture {
+            sample_type: wgpu::TextureSampleType::Float { filterable: true },
+            view_dimension: wgpu::TextureViewDimension::D2,
+            multisampled: false,
+        },
+        count: None,
+    };
+    device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+        label: Some("Mesh3D Material BGL"),
+        entries: &[
+            texture(0),
+            wgpu::BindGroupLayoutEntry {
+                binding: 1,
+                visibility: wgpu::ShaderStages::FRAGMENT,
+                ty: wgpu::BindingType::Sampler(wgpu::SamplerBindingType::Filtering),
+                count: None,
+            },
+            texture(2),
+            texture(3),
+            texture(4),
+        ],
+    })
 }
 
 #[cfg(feature = "3d")]
@@ -447,13 +561,17 @@ fn create_depth_target(
 }
 
 #[cfg(feature = "3d")]
-fn create_shadow_target(device: &wgpu::Device, size: u32) -> (wgpu::Texture, wgpu::TextureView) {
+/// The whole shadow map array, and a view of each cascade to draw into.
+fn create_shadow_target(
+    device: &wgpu::Device,
+    size: u32,
+) -> (wgpu::TextureView, [wgpu::TextureView; MAX_CASCADES]) {
     let texture = device.create_texture(&wgpu::TextureDescriptor {
         label: Some("Mesh3D Shadow Map"),
         size: wgpu::Extent3d {
             width: size.max(1),
             height: size.max(1),
-            depth_or_array_layers: 1,
+            depth_or_array_layers: MAX_CASCADES as u32,
         },
         mip_level_count: 1,
         sample_count: 1,
@@ -462,8 +580,19 @@ fn create_shadow_target(device: &wgpu::Device, size: u32) -> (wgpu::Texture, wgp
         usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::TEXTURE_BINDING,
         view_formats: &[],
     });
-    let view = texture.create_view(&wgpu::TextureViewDescriptor::default());
-    (texture, view)
+    let array = texture.create_view(&wgpu::TextureViewDescriptor {
+        dimension: Some(wgpu::TextureViewDimension::D2Array),
+        ..Default::default()
+    });
+    let layers = std::array::from_fn(|layer| {
+        texture.create_view(&wgpu::TextureViewDescriptor {
+            dimension: Some(wgpu::TextureViewDimension::D2),
+            base_array_layer: layer as u32,
+            array_layer_count: Some(1),
+            ..Default::default()
+        })
+    });
+    (array, layers)
 }
 
 /// Shared GPU objects games use to create textures.
@@ -602,8 +731,7 @@ pub struct Renderer {
     mesh3d_white_texture: Texture,
     // Directional-light shadow map (depth-only pass + comparison sampling)
     #[cfg(feature = "3d")]
-    #[allow(dead_code)]
-    shadow_texture: wgpu::Texture,
+    shadow_layers: [wgpu::TextureView; MAX_CASCADES],
     #[cfg(feature = "3d")]
     shadow_view: wgpu::TextureView,
     #[cfg(feature = "3d")]
@@ -618,9 +746,9 @@ pub struct Renderer {
     #[cfg_attr(target_arch = "wasm32", allow(dead_code))]
     mesh3d_light_bgl: wgpu::BindGroupLayout,
     #[cfg(feature = "3d")]
-    mesh3d_light_buffer: wgpu::Buffer,
+    mesh3d_light_buffer: [wgpu::Buffer; MAX_CASCADES],
     #[cfg(feature = "3d")]
-    mesh3d_light_bind_group: wgpu::BindGroup,
+    mesh3d_light_bind_group: [wgpu::BindGroup; MAX_CASCADES],
     // Gradient sky background pass
     #[cfg(feature = "3d")]
     mesh3d_sky_pipeline: wgpu::RenderPipeline,
@@ -629,11 +757,38 @@ pub struct Renderer {
     #[cfg(feature = "3d")]
     shadow_map_size: u32,
     #[cfg(feature = "3d")]
-    raster_shadow_cache: RasterShadowCache,
+    cinema: crate::cinema::Cinema,
+    #[cfg(feature = "3d")]
+    cinematic: bool,
+    #[cfg(feature = "3d")]
+    wind_time: f32,
+    #[cfg(feature = "3d")]
+    settling: u32,
+    /// What the previous 3D frame showed.
+    #[cfg(feature = "3d")]
+    last_shown: Option<(Mat4, f32, [f32; 4], SkySettings, Vec3)>,
+    #[cfg(feature = "3d")]
+    raster_shadow_cache: [RasterShadowCache; MAX_CASCADES],
     #[cfg(feature = "3d")]
     shadow_center: Vec3,
     #[cfg(feature = "3d")]
     sky: SkySettings,
+    #[cfg(feature = "3d")]
+    material_layout: wgpu::BindGroupLayout,
+    #[cfg(feature = "3d")]
+    material_sampler: wgpu::Sampler,
+    #[cfg(feature = "3d")]
+    material_bind_groups: std::collections::HashMap<MaterialMaps, wgpu::BindGroup>,
+    #[cfg(feature = "3d")]
+    point_shadows: PointShadows,
+    #[cfg(feature = "3d")]
+    point_shadow_keys: [Option<PointShadowKey>; MAX_SHADOWED_LIGHTS],
+    #[cfg(feature = "3d")]
+    screen_space: ScreenSpace,
+    #[cfg(feature = "3d")]
+    screen_effects: ScreenEffects,
+    #[cfg(feature = "3d")]
+    billboards: Vec<Billboard>,
 }
 
 fn normalized_scale_factor(scale_factor: f64) -> f64 {
@@ -666,7 +821,6 @@ fn logical_viewport(size: winit::dpi::PhysicalSize<u32>, scale_factor: f64) -> (
 }
 
 /// HDR scene color format shared by every scene-pass pipeline.
-#[cfg(not(target_arch = "wasm32"))]
 const SCENE_FORMAT: wgpu::TextureFormat = wgpu::TextureFormat::Rgba16Float;
 
 /// Thickness, in world units, of debug outlines, rays, and grid lines.
@@ -806,6 +960,31 @@ fn build_triangle_pipeline(
     })
 }
 
+/// Color targets of the 3D pass: the scene, and what screen effects need to
+/// know about each surface.
+#[cfg(feature = "3d")]
+fn mesh_targets(
+    blend: Option<wgpu::BlendState>,
+    surface: bool,
+) -> [Option<wgpu::ColorTargetState>; 2] {
+    [
+        Some(wgpu::ColorTargetState {
+            format: SCENE_FORMAT,
+            blend,
+            write_mask: wgpu::ColorWrites::ALL,
+        }),
+        Some(wgpu::ColorTargetState {
+            format: SURFACE_FORMAT,
+            blend: None,
+            write_mask: if surface {
+                wgpu::ColorWrites::ALL
+            } else {
+                wgpu::ColorWrites::empty()
+            },
+        }),
+    ]
+}
+
 /// Rebuilds the PBR mesh pipeline from `source` (shader hot reload).
 #[cfg(all(feature = "3d", not(target_arch = "wasm32")))]
 fn build_mesh3d_pipeline(
@@ -837,11 +1016,7 @@ fn build_mesh3d_pipeline(
         fragment: Some(wgpu::FragmentState {
             module: &shader,
             entry_point: Some("fs_main"),
-            targets: &[Some(wgpu::ColorTargetState {
-                format: SCENE_FORMAT,
-                blend: Some(wgpu::BlendState::ALPHA_BLENDING),
-                write_mask: wgpu::ColorWrites::ALL,
-            })],
+            targets: &mesh_targets(Some(wgpu::BlendState::ALPHA_BLENDING), true),
             compilation_options: Default::default(),
         }),
         primitive: wgpu::PrimitiveState {
@@ -943,11 +1118,7 @@ fn build_sky_pipeline(
         fragment: Some(wgpu::FragmentState {
             module: &shader,
             entry_point: Some("fs_main"),
-            targets: &[Some(wgpu::ColorTargetState {
-                format: SCENE_FORMAT,
-                blend: None,
-                write_mask: wgpu::ColorWrites::ALL,
-            })],
+            targets: &mesh_targets(None, false),
             compilation_options: Default::default(),
         }),
         primitive: wgpu::PrimitiveState {
@@ -1048,6 +1219,10 @@ impl Renderer {
             .find(|f| f.is_srgb())
             .or_else(|| surface_caps.formats.first().copied())
             .ok_or(RendererInitError::MissingSurfaceFormat)?;
+        // Browsers only offer linear canvas formats. Drawing through an sRGB
+        // view of them keeps colors the same as on native.
+        let canvas_format = surface_format;
+        let surface_format = canvas_format.add_srgb_suffix();
         // FIFO is the portable VSync mode. Selecting it deliberately keeps
         // Aurora's 60 Hz simulation from presenting with unstable pacing.
         let present_mode = surface_caps
@@ -1074,12 +1249,16 @@ impl Renderer {
 
         let config = wgpu::SurfaceConfiguration {
             usage: surface_usage,
-            format: surface_format,
+            format: canvas_format,
             width,
             height,
             present_mode,
             alpha_mode,
-            view_formats: vec![],
+            view_formats: if surface_format == canvas_format {
+                vec![]
+            } else {
+                vec![surface_format]
+            },
             desired_maximum_frame_latency: 2,
         };
         surface.configure(&device, &config);
@@ -1307,7 +1486,8 @@ impl Renderer {
 
         let batch = SpriteBatch::new(&device, SpriteBatch::DEFAULT_CAPACITY);
         let camera = Camera2D::new(logical_width, logical_height);
-        let post = PostPipeline::new(&device, width, height, surface_format);
+        #[cfg_attr(not(feature = "3d"), allow(unused_mut))]
+        let mut post = PostPipeline::new(&device, width, height, surface_format);
 
         #[cfg(feature = "3d")]
         let ray_shadows = crate::ray_shadows::RayShadows::new(&device);
@@ -1320,7 +1500,7 @@ impl Renderer {
             mesh3d_scene_buffer,
             mesh3d_scene_bind_group,
             mesh3d_object_bgl,
-            shadow_texture,
+            shadow_layers,
             shadow_view,
             shadow_comparison_sampler,
             shadow_bind_group,
@@ -1331,6 +1511,8 @@ impl Renderer {
             mesh3d_light_bind_group,
             mesh3d_sky_pipeline,
             shadow_map_size,
+            point_shadows,
+            material_layout,
         ) = {
             let (depth_texture, depth_view) = create_depth_target(&device, width, height);
 
@@ -1430,7 +1612,7 @@ impl Renderer {
                 });
 
             let shadow_map_size = ShadowSettings::default().map_size;
-            let (shadow_texture, shadow_view) = create_shadow_target(&device, shadow_map_size);
+            let (shadow_view, shadow_layers) = create_shadow_target(&device, shadow_map_size);
             let shadow_comparison_sampler = device.create_sampler(&wgpu::SamplerDescriptor {
                 label: Some("Mesh3D Shadow Sampler"),
                 address_mode_u: wgpu::AddressMode::ClampToEdge,
@@ -1452,7 +1634,7 @@ impl Renderer {
                             visibility: wgpu::ShaderStages::FRAGMENT,
                             ty: wgpu::BindingType::Texture {
                                 sample_type: wgpu::TextureSampleType::Depth,
-                                view_dimension: wgpu::TextureViewDimension::D2,
+                                view_dimension: wgpu::TextureViewDimension::D2Array,
                                 multisampled: false,
                             },
                             count: None,
@@ -1463,8 +1645,33 @@ impl Renderer {
                             ty: wgpu::BindingType::Sampler(wgpu::SamplerBindingType::Comparison),
                             count: None,
                         },
+                        wgpu::BindGroupLayoutEntry {
+                            binding: 2,
+                            visibility: wgpu::ShaderStages::FRAGMENT,
+                            ty: wgpu::BindingType::Texture {
+                                sample_type: wgpu::TextureSampleType::Depth,
+                                view_dimension: wgpu::TextureViewDimension::CubeArray,
+                                multisampled: false,
+                            },
+                            count: None,
+                        },
                     ],
                 });
+            let mesh3d_light_bgl =
+                device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+                    label: Some("Mesh3D Light BGL"),
+                    entries: &[wgpu::BindGroupLayoutEntry {
+                        binding: 0,
+                        visibility: wgpu::ShaderStages::VERTEX,
+                        ty: wgpu::BindingType::Buffer {
+                            ty: wgpu::BufferBindingType::Uniform,
+                            has_dynamic_offset: false,
+                            min_binding_size: None,
+                        },
+                        count: None,
+                    }],
+                });
+            let point_shadows = PointShadows::new(&device, &mesh3d_light_bgl);
             let shadow_bind_group = device.create_bind_group(&wgpu::BindGroupDescriptor {
                 label: Some("Mesh3D Shadow BG"),
                 layout: &mesh3d_shadow_bgl,
@@ -1477,12 +1684,17 @@ impl Renderer {
                         binding: 1,
                         resource: wgpu::BindingResource::Sampler(&shadow_comparison_sampler),
                     },
+                    wgpu::BindGroupEntry {
+                        binding: 2,
+                        resource: wgpu::BindingResource::TextureView(&point_shadows.array),
+                    },
                 ],
             });
 
+            let material_layout = material_bind_group_layout(&device);
             let mesh3d_shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
                 label: Some("Mesh3D Shader"),
-                source: wgpu::ShaderSource::Wgsl(include_str!("../shaders/mesh3d.wgsl").into()),
+                source: wgpu::ShaderSource::Wgsl(MESH_SHADER.into()),
             });
             let mesh3d_layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
                 label: Some("Mesh3D PL"),
@@ -1490,7 +1702,7 @@ impl Renderer {
                     &mesh3d_scene_bgl,
                     &mesh3d_object_bgl,
                     &mesh3d_shadow_bgl,
-                    &texture_bind_group_layout,
+                    &material_layout,
                 ],
                 push_constant_ranges: &[],
             });
@@ -1506,11 +1718,7 @@ impl Renderer {
                 fragment: Some(wgpu::FragmentState {
                     module: &mesh3d_shader,
                     entry_point: Some("fs_main"),
-                    targets: &[Some(wgpu::ColorTargetState {
-                        format: scene_format,
-                        blend: Some(wgpu::BlendState::ALPHA_BLENDING),
-                        write_mask: wgpu::ColorWrites::ALL,
-                    })],
+                    targets: &mesh_targets(Some(wgpu::BlendState::ALPHA_BLENDING), true),
                     compilation_options: Default::default(),
                 }),
                 primitive: wgpu::PrimitiveState {
@@ -1537,33 +1745,23 @@ impl Renderer {
                 cache: None,
             });
 
-            let mesh3d_light_bgl =
-                device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
-                    label: Some("Mesh3D Light BGL"),
-                    entries: &[wgpu::BindGroupLayoutEntry {
-                        binding: 0,
-                        visibility: wgpu::ShaderStages::VERTEX,
-                        ty: wgpu::BindingType::Buffer {
-                            ty: wgpu::BufferBindingType::Uniform,
-                            has_dynamic_offset: false,
-                            min_binding_size: None,
-                        },
-                        count: None,
-                    }],
-                });
-            let mesh3d_light_buffer = device.create_buffer(&wgpu::BufferDescriptor {
-                label: Some("Mesh3D Light UB"),
-                size: std::mem::size_of::<Mat4>() as u64,
-                usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
-                mapped_at_creation: false,
+            let mesh3d_light_buffer: [wgpu::Buffer; MAX_CASCADES] = std::array::from_fn(|_| {
+                device.create_buffer(&wgpu::BufferDescriptor {
+                    label: Some("Mesh3D Light UB"),
+                    size: std::mem::size_of::<Mat4>() as u64,
+                    usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
+                    mapped_at_creation: false,
+                })
             });
-            let mesh3d_light_bind_group = device.create_bind_group(&wgpu::BindGroupDescriptor {
-                label: Some("Mesh3D Light BG"),
-                layout: &mesh3d_light_bgl,
-                entries: &[wgpu::BindGroupEntry {
-                    binding: 0,
-                    resource: mesh3d_light_buffer.as_entire_binding(),
-                }],
+            let mesh3d_light_bind_group = std::array::from_fn(|cascade| {
+                device.create_bind_group(&wgpu::BindGroupDescriptor {
+                    label: Some("Mesh3D Light BG"),
+                    layout: &mesh3d_light_bgl,
+                    entries: &[wgpu::BindGroupEntry {
+                        binding: 0,
+                        resource: mesh3d_light_buffer[cascade].as_entire_binding(),
+                    }],
+                })
             });
 
             let shadow_shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
@@ -1613,7 +1811,7 @@ impl Renderer {
 
             let sky_shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
                 label: Some("Mesh3D Sky Shader"),
-                source: wgpu::ShaderSource::Wgsl(include_str!("../shaders/mesh3d_sky.wgsl").into()),
+                source: wgpu::ShaderSource::Wgsl(SKY_SHADER.into()),
             });
             let sky_layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
                 label: Some("Mesh3D Sky PL"),
@@ -1633,11 +1831,7 @@ impl Renderer {
                     fragment: Some(wgpu::FragmentState {
                         module: &sky_shader,
                         entry_point: Some("fs_main"),
-                        targets: &[Some(wgpu::ColorTargetState {
-                            format: scene_format,
-                            blend: None,
-                            write_mask: wgpu::ColorWrites::ALL,
-                        })],
+                        targets: &mesh_targets(None, false),
                         compilation_options: Default::default(),
                     }),
                     primitive: wgpu::PrimitiveState {
@@ -1669,7 +1863,7 @@ impl Renderer {
                 mesh3d_scene_buffer,
                 mesh3d_scene_bind_group,
                 mesh3d_object_bgl,
-                shadow_texture,
+                shadow_layers,
                 shadow_view,
                 shadow_comparison_sampler,
                 shadow_bind_group,
@@ -1680,8 +1874,28 @@ impl Renderer {
                 mesh3d_light_bind_group,
                 mesh3d_sky_pipeline,
                 shadow_map_size,
+                point_shadows,
+                material_layout,
             )
         };
+        #[cfg(feature = "3d")]
+        let screen_space = ScreenSpace::new(&device, &depth_view, (width, height));
+        #[cfg(feature = "3d")]
+        let cinema =
+            crate::cinema::Cinema::new(&device, &post.scene_view, &depth_view, (width, height));
+        #[cfg(feature = "3d")]
+        post.set_bloom(&device, cinema.bloom_view());
+        #[cfg(feature = "3d")]
+        let material_sampler = device.create_sampler(&wgpu::SamplerDescriptor {
+            label: Some("Mesh3D material sampler"),
+            address_mode_u: wgpu::AddressMode::Repeat,
+            address_mode_v: wgpu::AddressMode::Repeat,
+            mag_filter: wgpu::FilterMode::Linear,
+            min_filter: wgpu::FilterMode::Linear,
+            mipmap_filter: wgpu::FilterMode::Linear,
+            anisotropy_clamp: 8,
+            ..Default::default()
+        });
 
         log::info!(
             "Aurora renderer ready — adapter: {:?}, format: {:?}",
@@ -1792,7 +2006,7 @@ impl Renderer {
             #[cfg(feature = "3d")]
             mesh3d_white_texture,
             #[cfg(feature = "3d")]
-            shadow_texture,
+            shadow_layers,
             #[cfg(feature = "3d")]
             shadow_view,
             #[cfg(feature = "3d")]
@@ -1816,11 +2030,37 @@ impl Renderer {
             #[cfg(feature = "3d")]
             shadow_map_size,
             #[cfg(feature = "3d")]
-            raster_shadow_cache: RasterShadowCache::default(),
+            cinema,
+            #[cfg(feature = "3d")]
+            cinematic: false,
+            #[cfg(feature = "3d")]
+            wind_time: 0.0,
+            #[cfg(feature = "3d")]
+            settling: 0,
+            #[cfg(feature = "3d")]
+            last_shown: None,
+            #[cfg(feature = "3d")]
+            raster_shadow_cache: Default::default(),
             #[cfg(feature = "3d")]
             shadow_center: Vec3::ZERO,
             #[cfg(feature = "3d")]
             sky: SkySettings::default(),
+            #[cfg(feature = "3d")]
+            material_layout,
+            #[cfg(feature = "3d")]
+            material_sampler,
+            #[cfg(feature = "3d")]
+            material_bind_groups: std::collections::HashMap::new(),
+            #[cfg(feature = "3d")]
+            point_shadows,
+            #[cfg(feature = "3d")]
+            point_shadow_keys: Default::default(),
+            #[cfg(feature = "3d")]
+            screen_space,
+            #[cfg(feature = "3d")]
+            screen_effects: ScreenEffects::default(),
+            #[cfg(feature = "3d")]
+            billboards: Vec::new(),
         })
     }
 
@@ -1885,6 +2125,16 @@ impl Renderer {
 
     /// Releases a texture without reusing its handle.
     pub fn release_texture(&mut self, handle: TextureHandle) {
+        #[cfg(feature = "3d")]
+        self.material_bind_groups.retain(|maps, _| {
+            ![
+                maps.base_color,
+                maps.normal,
+                maps.metallic_roughness,
+                maps.emissive,
+            ]
+            .contains(&Some(handle))
+        });
         if let Some(slot) = self.textures.get_mut(handle.0) {
             *slot = None;
         }
@@ -2034,6 +2284,26 @@ impl Renderer {
         handle
     }
 
+    /// Film-like tone, wide bloom, and temporal anti-aliasing for 3D scenes.
+    #[cfg(feature = "3d")]
+    pub fn set_cinematic(&mut self, enabled: bool) {
+        self.cinematic = enabled;
+    }
+
+    /// Seconds that move foliage in the wind. Constant means still air.
+    #[cfg(feature = "3d")]
+    pub fn set_wind_time(&mut self, seconds: f32) {
+        self.wind_time = seconds;
+    }
+
+    /// Whether more frames would still improve an unchanged picture.
+    pub fn settling(&self) -> bool {
+        #[cfg(feature = "3d")]
+        return self.settling > 0;
+        #[cfg(not(feature = "3d"))]
+        false
+    }
+
     /// Selects the portable per-frame point-light budget.
     pub fn set_quality(&mut self, quality: RenderQuality) {
         self.quality = quality;
@@ -2069,6 +2339,15 @@ impl Renderer {
             let (texture, view) = create_depth_target(&self.device, size.width, size.height);
             self.depth_texture = texture;
             self.depth_view = view;
+            self.screen_space
+                .resize(&self.device, &self.depth_view, (size.width, size.height));
+            self.cinema.resize(
+                &self.device,
+                &self.post.scene_view,
+                &self.depth_view,
+                (size.width, size.height),
+            );
+            self.post.set_bloom(&self.device, self.cinema.bloom_view());
         }
     }
 
@@ -2101,6 +2380,23 @@ impl Renderer {
         let handle = Mesh3DHandle(idx);
         self.ray_shadows.insert(handle, mesh);
         handle
+    }
+
+    /// Uploads a mesh whose vertices will change. It always uses shadow maps:
+    /// rebuilding ray data every frame would cost more than it shows.
+    #[cfg(feature = "3d")]
+    pub fn upload_moving_mesh3d(&mut self, mesh: &Mesh3D) -> Mesh3DHandle {
+        self.meshes3d.push(Some(GpuMesh::upload(&self.gpu(), mesh)));
+        Mesh3DHandle(self.meshes3d.len() - 1)
+    }
+
+    /// Moves the vertices of a mesh from [`Self::upload_moving_mesh3d`].
+    #[cfg(feature = "3d")]
+    pub fn update_mesh3d(&mut self, handle: Mesh3DHandle, vertices: &[crate::MeshVertex]) {
+        if let Some(Some(mesh)) = self.meshes3d.get_mut(handle.0) {
+            mesh.update(&self.queue, vertices);
+            mesh.version = mesh.version.wrapping_add(1);
+        }
     }
 
     /// Releases an uploaded mesh without reusing its handle.
@@ -2142,7 +2438,7 @@ impl Renderer {
         self.shadow = settings;
         let map_size = settings.map_size.max(1);
         if map_size != self.shadow_map_size {
-            let (shadow_texture, shadow_view) = create_shadow_target(&self.device, map_size);
+            let (shadow_view, shadow_layers) = create_shadow_target(&self.device, map_size);
             self.shadow_bind_group = self.device.create_bind_group(&wgpu::BindGroupDescriptor {
                 label: Some("Mesh3D Shadow BG"),
                 layout: &self.mesh3d_shadow_bgl,
@@ -2155,12 +2451,18 @@ impl Renderer {
                         binding: 1,
                         resource: wgpu::BindingResource::Sampler(&self.shadow_comparison_sampler),
                     },
+                    wgpu::BindGroupEntry {
+                        binding: 2,
+                        resource: wgpu::BindingResource::TextureView(&self.point_shadows.array),
+                    },
                 ],
             });
-            self.shadow_texture = shadow_texture;
+            self.shadow_layers = shadow_layers;
             self.shadow_view = shadow_view;
             self.shadow_map_size = map_size;
-            self.raster_shadow_cache.invalidate();
+            self.raster_shadow_cache
+                .iter_mut()
+                .for_each(RasterShadowCache::invalidate);
         }
     }
 
@@ -2196,6 +2498,24 @@ impl Renderer {
     #[cfg(feature = "3d")]
     pub fn set_point_lights3d(&mut self, lights: &[PointLight3D]) {
         self.point_lights3d = pack_point_lights(lights);
+    }
+
+    /// Sets ambient occlusion and reflections. The performance quality tier
+    /// skips both.
+    #[cfg(feature = "3d")]
+    pub fn set_screen_effects(&mut self, effects: ScreenEffects) {
+        self.screen_effects = effects;
+    }
+
+    /// Queues a soft particle for this frame, up to [`MAX_BILLBOARDS`].
+    #[cfg(feature = "3d")]
+    pub fn queue_billboard(&mut self, billboard: Billboard) {
+        if self.billboards.len() < MAX_BILLBOARDS
+            && billboard.position.is_finite()
+            && billboard.radius > 0.0
+        {
+            self.billboards.push(billboard);
+        }
     }
 
     /// Blends meshes toward `color` (linear) with exponential distance fog.
@@ -2296,7 +2616,7 @@ impl Renderer {
         }
 
         let post_bgl = self.post.bind_group_layout.clone();
-        let surface_format = self.config.format;
+        let surface_format = self.config.format.add_srgb_suffix();
         let post_source = source("post.wgsl", include_str!("../shaders/post.wgsl"));
         match build_validated(&self.device, "post.wgsl", || {
             crate::post::build_post_pipeline(&self.device, &post_bgl, surface_format, &post_source)
@@ -2310,14 +2630,14 @@ impl Renderer {
             let scene_bgl = self.mesh3d_scene_bgl.clone();
             let object_bgl = self.mesh3d_object_bgl.clone();
             let shadow_bgl = self.mesh3d_shadow_bgl.clone();
-            let mesh_source = source("mesh3d.wgsl", include_str!("../shaders/mesh3d.wgsl"));
+            let mesh_source = source("mesh3d.wgsl", MESH_SHADER);
             match build_validated(&self.device, "mesh3d.wgsl", || {
                 build_mesh3d_pipeline(
                     &self.device,
                     &scene_bgl,
                     &object_bgl,
                     &shadow_bgl,
-                    &texture_bgl,
+                    &self.material_layout,
                     &mesh_source,
                 )
             }) {
@@ -2335,15 +2655,14 @@ impl Renderer {
             }) {
                 Ok(pipeline) => {
                     self.mesh3d_shadow_pipeline = pipeline;
-                    self.raster_shadow_cache.invalidate();
+                    self.raster_shadow_cache
+                        .iter_mut()
+                        .for_each(RasterShadowCache::invalidate);
                 }
                 Err(error) => errors.push(error),
             }
 
-            let sky_source = source(
-                "mesh3d_sky.wgsl",
-                include_str!("../shaders/mesh3d_sky.wgsl"),
-            );
+            let sky_source = source("mesh3d_sky.wgsl", SKY_SHADER);
             match build_validated(&self.device, "mesh3d_sky.wgsl", || {
                 build_sky_pipeline(&self.device, &scene_bgl, &sky_source)
             }) {
@@ -2363,11 +2682,16 @@ impl Renderer {
         }
     }
 
-    /// Ortho light-space projection covering a half-`extent` box around the
-    /// shadow center, used both for the shadow depth pass and bias sampling.
+    /// Light-space projection of each shadow cascade around the center.
     #[cfg(feature = "3d")]
-    fn light_view_projection(&self) -> Mat4 {
-        shadow_projection(self.mesh3d_scene.light_dir, self.shadow_center, self.shadow)
+    fn light_view_projections(&self) -> [Mat4; MAX_CASCADES] {
+        std::array::from_fn(|cascade| {
+            let shadow = ShadowSettings {
+                extent: self.shadow.extent * CASCADE_GROWTH.powi(cascade as i32),
+                ..self.shadow
+            };
+            shadow_projection(self.mesh3d_scene.light_dir, self.shadow_center, shadow)
+        })
     }
 
     /// Centers the raster shadow region, by default on the world origin. Move
@@ -2394,7 +2718,39 @@ impl Renderer {
         material: Material3D,
         base_color_texture: Option<TextureHandle>,
     ) {
-        self.push_mesh3d(mesh, transform, material, base_color_texture, true);
+        self.draw_mesh3d(MeshDraw3D {
+            mesh,
+            transform,
+            material,
+            maps: MaterialMaps {
+                base_color: base_color_texture,
+                ..MaterialMaps::default()
+            },
+            surface: 0,
+            casts_shadow: true,
+        });
+    }
+
+    /// Queues a mesh with every option.
+    #[cfg(feature = "3d")]
+    pub fn draw_mesh3d(&mut self, draw: MeshDraw3D) {
+        let Some(mesh) = self.meshes3d.get(draw.mesh.0).and_then(Option::as_ref) else {
+            return;
+        };
+        if draw.transform.is_finite() {
+            self.mesh3d_queue.push(QueuedMesh3D {
+                point_visible: 0,
+                version: mesh.version,
+                maps: draw.maps,
+                surface: draw.surface,
+                camera_visible: true,
+                light_visible: 0,
+                casts_shadow: draw.casts_shadow,
+                mesh: draw.mesh,
+                transform: draw.transform,
+                material: draw.material.sanitized(),
+            });
+        }
     }
 
     /// Queues a mesh that casts no shadow, such as a glowing particle.
@@ -2405,29 +2761,86 @@ impl Renderer {
         transform: Mat4,
         material: Material3D,
     ) {
-        self.push_mesh3d(mesh, transform, material, None, false);
+        self.draw_mesh3d(MeshDraw3D {
+            mesh,
+            transform,
+            material,
+            maps: MaterialMaps::default(),
+            surface: 0,
+            casts_shadow: false,
+        });
     }
 
+    /// Makes sure the frame's material textures are bound together.
     #[cfg(feature = "3d")]
-    fn push_mesh3d(
-        &mut self,
-        mesh: Mesh3DHandle,
-        transform: Mat4,
-        material: Material3D,
-        base_color_texture: Option<TextureHandle>,
-        casts_shadow: bool,
-    ) {
-        if self.meshes3d.get(mesh.0).is_some_and(Option::is_some) && transform.is_finite() {
-            self.mesh3d_queue.push(QueuedMesh3D {
-                camera_visible: true,
-                light_visible: casts_shadow,
-                casts_shadow,
-                mesh,
-                base_color_texture,
-                transform,
-                material: material.sanitized(),
+    fn prepare_materials(&mut self, items: &[QueuedMesh3D]) {
+        for item in items {
+            if self.material_bind_groups.contains_key(&item.maps) {
+                continue;
+            }
+            let view = |handle: Option<TextureHandle>| {
+                wgpu::BindingResource::TextureView(
+                    &handle
+                        .and_then(|handle| self.texture(handle))
+                        .unwrap_or(&self.mesh3d_white_texture)
+                        .view,
+                )
+            };
+            let entry = |binding, resource| wgpu::BindGroupEntry { binding, resource };
+            let group = self.device.create_bind_group(&wgpu::BindGroupDescriptor {
+                label: Some("Mesh3D Material BG"),
+                layout: &self.material_layout,
+                entries: &[
+                    entry(0, view(item.maps.base_color)),
+                    entry(1, wgpu::BindingResource::Sampler(&self.material_sampler)),
+                    entry(2, view(item.maps.normal)),
+                    entry(3, view(item.maps.metallic_roughness)),
+                    entry(4, view(item.maps.emissive)),
+                ],
             });
+            self.material_bind_groups.insert(item.maps, group);
         }
+    }
+
+    /// Finds what each shadowed point light reaches, and which of its maps
+    /// are out of date. Only meshes an outdated map needs keep their bit.
+    #[cfg(feature = "3d")]
+    fn plan_point_shadows(&mut self, items: &mut [QueuedMesh3D]) -> Vec<(usize, [Mat4; 6])> {
+        let mut plan = Vec::new();
+        let (lights, count) = self.point_lights3d;
+        for light in &lights[..count] {
+            let Some(slot) = (light.radiance[3] as usize).checked_sub(1) else {
+                continue;
+            };
+            let [x, y, z, range] = light.position_range;
+            let position = Vec3::new(x, y, z);
+            // An axis-aligned box around the light, as a clip matrix.
+            let reach = Mat4::from_translation(Vec3::new(0.0, 0.0, 0.5))
+                * Mat4::from_scale(Vec3::new(1.0, 1.0, 0.5) / range)
+                * Mat4::from_translation(-position);
+            let mut casters = Vec::new();
+            for item in items.iter_mut().filter(|item| item.casts_shadow) {
+                let bounds = self
+                    .meshes3d
+                    .get(item.mesh.0)
+                    .and_then(Option::as_ref)
+                    .and_then(|mesh| mesh.bounds);
+                if bounds.is_none_or(|bounds| bounds.potentially_visible(reach * item.transform)) {
+                    item.point_visible |= 1 << slot;
+                    casters.push((item.mesh, item.version, item.transform));
+                }
+            }
+            let key = (light.position_range, casters);
+            if self.point_shadow_keys[slot].as_ref() == Some(&key) {
+                for item in items.iter_mut() {
+                    item.point_visible &= !(1 << slot);
+                }
+            } else {
+                self.point_shadow_keys[slot] = Some(key);
+                plan.push((slot, face_matrices(position, range)));
+            }
+        }
+        plan
     }
 
     #[cfg(feature = "3d")]
@@ -2507,7 +2920,9 @@ impl Renderer {
         // Preserve ALL casters in the ray BVH above. Raster camera visibility
         // and raster light visibility are separate; neither implies the other.
         #[cfg(feature = "3d")]
-        let light_clip = shadows_active.then(|| self.light_view_projection());
+        let light_clip = shadows_active.then(|| self.light_view_projections());
+        #[cfg(feature = "3d")]
+        let cascades = self.shadow.cascades.clamp(1, MAX_CASCADES);
         #[cfg(feature = "3d")]
         {
             let camera_clip = self.mesh3d_scene.view_proj;
@@ -2515,50 +2930,91 @@ impl Renderer {
                 let Some(mesh) = self.meshes3d.get(item.mesh.0).and_then(Option::as_ref) else {
                     return false;
                 };
-                if let Some(bounds) = mesh.bounds {
-                    item.camera_visible = bounds.potentially_visible(camera_clip * item.transform);
-                    item.light_visible = item.casts_shadow
-                        && light_clip
-                            .is_some_and(|m| bounds.potentially_visible(m * item.transform));
-                } else {
-                    item.camera_visible = true;
-                    item.light_visible = item.casts_shadow && light_clip.is_some();
+                item.camera_visible = mesh
+                    .bounds
+                    .is_none_or(|bounds| bounds.potentially_visible(camera_clip * item.transform));
+                item.light_visible = 0;
+                if let Some(light) = light_clip.filter(|_| item.casts_shadow) {
+                    for (cascade, matrix) in light.iter().enumerate().take(cascades) {
+                        let inside = mesh.bounds.is_none_or(|bounds| {
+                            bounds.potentially_visible(*matrix * item.transform)
+                        });
+                        item.light_visible |= u8::from(inside) << cascade;
+                    }
                 }
                 culled_meshes += usize::from(!item.camera_visible);
-                item.camera_visible || item.light_visible
+                true
             });
         }
         #[cfg(feature = "3d")]
-        let shadow_cache_hit = light_clip.is_some_and(|matrix| {
-            self.raster_shadow_cache
-                .matches(matrix, shadow_casters(&mesh3d_queue))
+        let stale_cascades = light_clip.map_or(0u8, |light| {
+            (0..cascades)
+                .filter(|&at| {
+                    !self.raster_shadow_cache[at]
+                        .matches(light[at], shadow_casters(&mesh3d_queue, at))
+                })
+                .fold(0, |mask, at| mask | 1 << at)
         });
+        #[cfg(feature = "3d")]
+        let shadow_draw_needed = stale_cascades != 0;
+        #[cfg(feature = "3d")]
+        let shadow_cache_hit = shadows_active && !shadow_draw_needed;
         #[cfg(not(feature = "3d"))]
         let shadow_cache_hit = false;
-        #[cfg(feature = "3d")]
-        let shadow_draw_needed = shadows_active && !shadow_cache_hit;
 
         #[cfg(feature = "3d")]
-        if shadow_cache_hit {
-            // Hidden casters are already represented in the preserved map.
-            mesh3d_queue.retain(|item| item.camera_visible);
+        let point_shadow_plan = self.plan_point_shadows(&mut mesh3d_queue);
+        #[cfg(feature = "3d")]
+        {
+            // Hidden casters are already represented in the preserved maps.
+            mesh3d_queue.retain(|item| {
+                item.camera_visible
+                    || item.point_visible != 0
+                    || item.light_visible & stale_cascades != 0
+            });
+            self.prepare_materials(&mesh3d_queue);
         }
+        #[cfg(feature = "3d")]
+        let film = self.cinematic && mesh_pass_active;
+        #[cfg(feature = "3d")]
+        let steady = film && self.quality != RenderQuality::Performance;
+        // A different sub-pixel offset every frame, averaged by the resolve.
+        #[cfg(feature = "3d")]
+        let jitter = if steady {
+            crate::cinema::jitter(self.frames_rendered, self.scene_size())
+        } else {
+            Vec2::ZERO
+        };
+        #[cfg(feature = "3d")]
+        let drawn_view_proj =
+            Mat4::from_translation(jitter.extend(0.0)) * self.mesh3d_scene.view_proj;
+        #[cfg(feature = "3d")]
+        let screen_effects = if self.quality == RenderQuality::Performance {
+            ScreenEffects::default()
+        } else {
+            self.screen_effects
+        };
+        #[cfg(feature = "3d")]
+        let mut billboards = std::mem::take(&mut self.billboards);
         #[cfg(feature = "3d")]
         let mut object_uniform_uploads = 0;
         #[cfg(not(feature = "3d"))]
         let object_uniform_uploads = 0;
         #[cfg(feature = "3d")]
         if mesh_pass_active {
+            self.ensure_mesh3d_object_capacity(mesh3d_queue.len());
             let scene = &self.mesh3d_scene;
             let scene_uniform = Scene3DUniform {
-                view_proj: scene.view_proj.to_cols_array_2d(),
-                inv_view_proj: scene.view_proj.inverse().to_cols_array_2d(),
-                light_view_proj: light_clip.unwrap_or(Mat4::IDENTITY).to_cols_array_2d(),
+                view_proj: drawn_view_proj.to_cols_array_2d(),
+                inv_view_proj: drawn_view_proj.inverse().to_cols_array_2d(),
+                light_view_proj: light_clip
+                    .unwrap_or([Mat4::IDENTITY; MAX_CASCADES])
+                    .map(|matrix| matrix.to_cols_array_2d()),
                 camera_pos: [
                     scene.camera_pos.x,
                     scene.camera_pos.y,
                     scene.camera_pos.z,
-                    0.0,
+                    self.wind_time,
                 ],
                 light_dir: [scene.light_dir.x, scene.light_dir.y, scene.light_dir.z, 0.0],
                 light_color: [
@@ -2577,7 +3033,7 @@ impl Renderer {
                     self.sky.horizon[0],
                     self.sky.horizon[1],
                     self.sky.horizon[2],
-                    0.0,
+                    self.sky.clouds,
                 ],
                 shadow_params: [
                     if shadows_active { 1.0 } else { 0.0 },
@@ -2589,6 +3045,22 @@ impl Renderer {
                     self.environment_intensity,
                     self.exposure,
                     self.point_lights3d.1 as f32,
+                    if self.sky.enabled && self.sky.lights_scene {
+                        1.0
+                    } else if self.sky.backdrop {
+                        2.0
+                    } else {
+                        0.0
+                    },
+                ],
+                cascades: [
+                    cascades as f32,
+                    self.shadow.extent,
+                    if steady {
+                        (self.frames_rendered % 64) as f32
+                    } else {
+                        0.0
+                    },
                     0.0,
                 ],
                 fog: self.fog,
@@ -2600,18 +3072,16 @@ impl Renderer {
                 bytemuck::bytes_of(&scene_uniform),
             );
 
-            if shadow_draw_needed {
-                let light_matrix = light_clip
-                    .expect("raster lights use a projection")
-                    .to_cols_array_2d();
-                self.queue.write_buffer(
-                    &self.mesh3d_light_buffer,
-                    0,
-                    bytemuck::bytes_of(&light_matrix),
-                );
+            for (buffer, matrix) in self
+                .mesh3d_light_buffer
+                .iter()
+                .zip(light_clip.iter().flatten())
+            {
+                let matrix = matrix.to_cols_array_2d();
+                self.queue
+                    .write_buffer(buffer, 0, bytemuck::bytes_of(&matrix));
             }
 
-            self.ensure_mesh3d_object_capacity(mesh3d_queue.len());
             for (i, item) in mesh3d_queue.iter().enumerate() {
                 let key = ObjectBindingKey::from(item);
                 if self.mesh3d_object_keys[i] == Some(key) {
@@ -2638,7 +3108,12 @@ impl Renderer {
                         item.material.emissive.b,
                         0.0,
                     ],
-                    metallic_roughness: [item.material.metallic, item.material.roughness, 0.0, 0.0],
+                    metallic_roughness: [
+                        item.material.metallic,
+                        item.material.roughness,
+                        f32::from(item.surface),
+                        f32::from(u8::from(item.maps.normal.is_some())),
+                    ],
                 };
                 self.queue.write_buffer(
                     &self.mesh3d_object_buffers[i],
@@ -2648,6 +3123,25 @@ impl Renderer {
                 self.mesh3d_object_keys[i] = Some(key);
                 object_uniform_uploads += 1;
             }
+            // Keep drawing until the averaged image has caught up.
+            let shown = (
+                scene.view_proj,
+                self.wind_time,
+                self.fog,
+                self.sky,
+                scene.light_dir,
+            );
+            let changed = object_uniform_uploads > 0
+                || shadow_draw_needed
+                || !point_shadow_plan.is_empty()
+                || !billboards.is_empty()
+                || self.last_shown != Some(shown);
+            self.last_shown = Some(shown);
+            self.settling = match (steady, changed) {
+                (false, _) => 0,
+                (true, true) => crate::cinema::SETTLE_FRAMES,
+                (true, false) => self.settling.saturating_sub(1),
+            };
         }
 
         #[repr(C)]
@@ -2818,6 +3312,10 @@ impl Renderer {
             &self.screen_lights[..],
         );
         post_u.spatial_aa = if self.spatial_antialiasing { 1.0 } else { 0.0 };
+        #[cfg(feature = "3d")]
+        if film {
+            post_u.film = [1.0, if steady { 0.35 } else { 0.0 }, 0.0, 0.0];
+        }
         self.queue
             .write_buffer(&self.post.uniform_buffer, 0, bytemuck::bytes_of(&post_u));
 
@@ -2840,9 +3338,10 @@ impl Renderer {
         lights.clear();
         self.draw_queue = queue;
         self.light_queue = lights;
-        let surface_view = output
-            .texture
-            .create_view(&wgpu::TextureViewDescriptor::default());
+        let surface_view = output.texture.create_view(&wgpu::TextureViewDescriptor {
+            format: Some(self.config.format.add_srgb_suffix()),
+            ..Default::default()
+        });
 
         let mut encoder = self
             .device
@@ -2867,12 +3366,14 @@ impl Renderer {
 
         // Pass 0 (3d feature only): shadow depth, then opaque mesh scene → offscreen
         #[cfg(feature = "3d")]
-        if shadow_draw_needed {
+        let first_stale = stale_cascades.trailing_zeros() as usize;
+        #[cfg(feature = "3d")]
+        for cascade in (0..cascades).filter(|at| stale_cascades & (1 << at) != 0) {
             let mut shadow_pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
                 label: Some("Mesh3D Shadow Pass"),
                 color_attachments: &[],
                 depth_stencil_attachment: Some(wgpu::RenderPassDepthStencilAttachment {
-                    view: &self.shadow_view,
+                    view: &self.shadow_layers[cascade],
                     depth_ops: Some(wgpu::Operations {
                         load: wgpu::LoadOp::Clear(1.0),
                         store: wgpu::StoreOp::Store,
@@ -2880,12 +3381,14 @@ impl Renderer {
                     stencil_ops: None,
                 }),
                 occlusion_query_set: None,
-                timestamp_writes: gpu_timer.map(|timer| timer.pass(0)),
+                timestamp_writes: gpu_timer
+                    .filter(|_| cascade == first_stale)
+                    .map(|timer| timer.pass(0)),
             });
             shadow_pass.set_pipeline(&self.mesh3d_shadow_pipeline);
-            shadow_pass.set_bind_group(0, &self.mesh3d_light_bind_group, &[]);
+            shadow_pass.set_bind_group(0, &self.mesh3d_light_bind_group[cascade], &[]);
             for (i, item) in mesh3d_queue.iter().enumerate() {
-                if !item.light_visible {
+                if item.light_visible & (1 << cascade) == 0 {
                     continue;
                 }
                 let Some(mesh) = self.meshes3d.get(item.mesh.0).and_then(Option::as_ref) else {
@@ -2901,22 +3404,61 @@ impl Renderer {
         }
 
         #[cfg(feature = "3d")]
+        for (slot, matrices) in &point_shadow_plan {
+            for (face, matrix) in matrices.iter().enumerate() {
+                let mut pass =
+                    self.point_shadows
+                        .face(&self.queue, &mut encoder, *slot, face, *matrix);
+                pass.set_pipeline(&self.mesh3d_shadow_pipeline);
+                for (i, item) in mesh3d_queue.iter().enumerate() {
+                    if item.point_visible & (1 << slot) == 0 {
+                        continue;
+                    }
+                    let Some(mesh) = self.meshes3d.get(item.mesh.0).and_then(Option::as_ref) else {
+                        continue;
+                    };
+                    if mesh
+                        .bounds
+                        .is_some_and(|bounds| !bounds.potentially_visible(*matrix * item.transform))
+                    {
+                        continue;
+                    }
+                    pass.set_bind_group(1, &self.mesh3d_object_bind_groups[i], &[]);
+                    pass.set_vertex_buffer(0, mesh.vertex_buffer.slice(..));
+                    pass.set_index_buffer(mesh.index_buffer.slice(..), wgpu::IndexFormat::Uint32);
+                    pass.draw_indexed(0..mesh.index_count, 0, 0..1);
+                    self.stats.shadow_draw_calls += 1;
+                }
+            }
+        }
+
+        #[cfg(feature = "3d")]
         if mesh_pass_active {
             let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
                 label: Some("Mesh3D Pass"),
-                color_attachments: &[Some(wgpu::RenderPassColorAttachment {
-                    view: &self.post.scene_view,
-                    resolve_target: None,
-                    ops: wgpu::Operations {
-                        load: wgpu::LoadOp::Clear(self.clear_color.to_wgpu()),
-                        store: wgpu::StoreOp::Store,
-                    },
-                })],
+                color_attachments: &[
+                    Some(wgpu::RenderPassColorAttachment {
+                        view: &self.post.scene_view,
+                        resolve_target: None,
+                        ops: wgpu::Operations {
+                            load: wgpu::LoadOp::Clear(self.clear_color.to_wgpu()),
+                            store: wgpu::StoreOp::Store,
+                        },
+                    }),
+                    Some(wgpu::RenderPassColorAttachment {
+                        view: self.screen_space.surface(),
+                        resolve_target: None,
+                        ops: wgpu::Operations {
+                            load: wgpu::LoadOp::Clear(wgpu::Color::TRANSPARENT),
+                            store: wgpu::StoreOp::Store,
+                        },
+                    }),
+                ],
                 depth_stencil_attachment: Some(wgpu::RenderPassDepthStencilAttachment {
                     view: &self.depth_view,
                     depth_ops: Some(wgpu::Operations {
                         load: wgpu::LoadOp::Clear(1.0),
-                        store: wgpu::StoreOp::Discard,
+                        store: wgpu::StoreOp::Store,
                     }),
                     stencil_ops: None,
                 }),
@@ -2924,7 +3466,7 @@ impl Renderer {
                 timestamp_writes: gpu_timer.map(|timer| timer.pass(1)),
             });
 
-            if self.sky.enabled {
+            if self.sky.enabled || self.sky.backdrop {
                 pass.set_pipeline(&self.mesh3d_sky_pipeline);
                 pass.set_bind_group(0, &self.mesh3d_scene_bind_group, &[]);
                 pass.draw(0..3, 0..1);
@@ -2942,17 +3484,60 @@ impl Renderer {
                         continue;
                     };
                     pass.set_bind_group(1, &self.mesh3d_object_bind_groups[i], &[]);
-                    let base_color = item
-                        .base_color_texture
-                        .and_then(|handle| self.texture(handle))
-                        .unwrap_or(&self.mesh3d_white_texture);
-                    pass.set_bind_group(3, &base_color.bind_group, &[]);
+                    pass.set_bind_group(3, &self.material_bind_groups[&item.maps], &[]);
                     pass.set_vertex_buffer(0, mesh.vertex_buffer.slice(..));
                     pass.set_index_buffer(mesh.index_buffer.slice(..), wgpu::IndexFormat::Uint32);
                     pass.draw_indexed(0..mesh.index_count, 0, 0..1);
                     self.stats.mesh_draw_calls += 1;
                 }
             }
+        }
+
+        #[cfg(feature = "3d")]
+        if mesh_pass_active && (screen_effects.active() || !billboards.is_empty()) {
+            let scene = &self.mesh3d_scene;
+            self.screen_space.prepare(
+                &self.queue,
+                drawn_view_proj,
+                scene.camera_pos,
+                screen_effects,
+            );
+            if screen_effects.active() {
+                self.screen_space.compose(
+                    &mut encoder,
+                    &self.post.scene_texture,
+                    &self.post.scene_view,
+                    screen_effects,
+                );
+            }
+            if !billboards.is_empty() {
+                self.screen_space.draw_billboards(
+                    &self.queue,
+                    &mut encoder,
+                    &self.post.scene_view,
+                    scene.camera_pos,
+                    &mut billboards,
+                );
+            }
+        }
+        #[cfg(feature = "3d")]
+        if film {
+            if steady {
+                self.cinema.resolve(
+                    &self.queue,
+                    &mut encoder,
+                    &self.post.scene_texture,
+                    drawn_view_proj,
+                    self.mesh3d_scene.view_proj,
+                    jitter,
+                );
+            }
+            self.cinema.bloom(&mut encoder);
+        }
+        #[cfg(feature = "3d")]
+        {
+            billboards.clear();
+            self.billboards = billboards;
         }
 
         // Preserve a 3D scene only when one was drawn. A workspace build can
@@ -3077,11 +3662,11 @@ impl Renderer {
         #[cfg(feature = "3d")]
         {
             // Only cache a map that was actually encoded for submission.
-            if shadow_draw_needed {
-                self.raster_shadow_cache.remember(
-                    light_clip.expect("shadow projection"),
-                    shadow_casters(&mesh3d_queue),
-                );
+            for (at, light) in light_clip.iter().flatten().enumerate() {
+                if stale_cascades & (1 << at) != 0 {
+                    self.raster_shadow_cache[at]
+                        .remember(*light, shadow_casters(&mesh3d_queue, at));
+                }
             }
             mesh3d_queue.clear();
             self.mesh3d_queue = mesh3d_queue;
@@ -3363,35 +3948,38 @@ mod tests {
     #[test]
     fn shadow_cache_tracks_every_light_visible_caster_and_invalidation() {
         use super::*;
-        let make = |mesh: usize, pos: Vec3, light_visible: bool| QueuedMesh3D {
+        let make = |mesh: usize, pos: Vec3, light_visible: u8| QueuedMesh3D {
             mesh: Mesh3DHandle(mesh),
             transform: Mat4::from_translation(pos),
             material: Material3D::default(),
-            base_color_texture: None,
+            point_visible: 0,
+            version: 0,
+            maps: MaterialMaps::default(),
+            surface: 0,
             camera_visible: true,
             light_visible,
             casts_shadow: true,
         };
         let items = vec![
-            make(0, Vec3::ZERO, true),
-            make(1, Vec3::X, true),
-            make(2, Vec3::ZERO, false),
+            make(0, Vec3::ZERO, 1),
+            make(1, Vec3::X, 3),
+            make(2, Vec3::ZERO, 2),
         ];
         let light = Mat4::IDENTITY;
         let mut cache = RasterShadowCache::default();
-        assert!(!cache.matches(light, shadow_casters(&items)));
-        cache.remember(light, shadow_casters(&items));
-        assert!(cache.matches(light, shadow_casters(&items)));
+        assert!(!cache.matches(light, shadow_casters(&items, 0)));
+        cache.remember(light, shadow_casters(&items, 0));
+        assert!(cache.matches(light, shadow_casters(&items, 0)));
         let mut camera_change = items.clone();
         camera_change[0].camera_visible = false;
         camera_change[2].transform = Mat4::from_translation(Vec3::Y);
-        assert!(cache.matches(light, shadow_casters(&camera_change)));
+        assert!(cache.matches(light, shadow_casters(&camera_change, 0)));
         camera_change[1].transform = Mat4::from_translation(Vec3::Z);
-        assert!(!cache.matches(light, shadow_casters(&camera_change)));
-        assert!(!cache.matches(Mat4::from_rotation_y(0.1), shadow_casters(&items)));
-        assert!(!cache.matches(light, shadow_casters(&items[..1])));
+        assert!(!cache.matches(light, shadow_casters(&camera_change, 0)));
+        assert!(!cache.matches(Mat4::from_rotation_y(0.1), shadow_casters(&items, 0)));
+        assert!(!cache.matches(light, shadow_casters(&items[..1], 0)));
         cache.invalidate();
-        assert!(!cache.matches(light, shadow_casters(&items)));
+        assert!(!cache.matches(light, shadow_casters(&items, 0)));
     }
 
     #[test]
@@ -3432,6 +4020,7 @@ mod tests {
             color: Color::WHITE,
             intensity: 2.0,
             range: 5.0,
+            shadows: true,
         };
         let (packed, count) = pack_point_lights(&[
             PointLight3D {
@@ -3451,7 +4040,10 @@ mod tests {
         assert_eq!(count, 1);
         assert_eq!(packed[0].position_range, [1.0, 0.0, 0.0, 5.0]);
         assert_eq!(packed[0].radiance[0], 2.0);
-        assert_eq!(pack_point_lights(&[light; 40]).1, MAX_POINT_LIGHTS_3D);
+        let (packed, count) = pack_point_lights(&[light; 40]);
+        assert_eq!(count, MAX_POINT_LIGHTS_3D);
+        let slots: Vec<_> = packed[..6].iter().map(|light| light.radiance[3]).collect();
+        assert_eq!(slots, [1.0, 2.0, 3.0, 4.0, 0.0, 0.0]);
     }
 
     #[test]

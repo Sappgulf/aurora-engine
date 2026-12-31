@@ -19,6 +19,8 @@ pub mod color;
 pub mod devtools;
 #[cfg(not(target_arch = "wasm32"))]
 pub use devtools::{DebugHarness, FileWatcher};
+#[cfg(feature = "3d")]
+mod cinema;
 pub mod diagnostics;
 #[cfg(feature = "3d")]
 mod environment;
@@ -26,6 +28,8 @@ pub mod font;
 pub mod fsm;
 #[cfg(feature = "3d")]
 pub mod gltf;
+#[cfg(feature = "3d")]
+pub mod gltf_rig;
 mod gpu_timing;
 pub mod input;
 pub mod juice;
@@ -41,6 +45,8 @@ pub mod physics2d;
 pub mod physics3d;
 pub mod physics_query;
 pub mod platform;
+#[cfg(feature = "3d")]
+mod point_shadows;
 pub mod post;
 pub mod profile;
 #[cfg(feature = "3d")]
@@ -49,6 +55,9 @@ pub mod renderer;
 pub mod rts;
 pub mod save;
 pub mod scene;
+#[cfg(feature = "3d")]
+pub mod screen_space;
+pub mod soundscape;
 pub mod sprite;
 pub mod texture;
 pub mod tilemap;
@@ -86,7 +95,7 @@ pub use gltf::{GltfError, GltfMeshPart, GltfScene, TexturedGltfPart};
 pub use gpu_timing::GpuPassTimings;
 pub use input::{
     ActionBinding, ActionId, GamepadFrame, Input, InputMap, KeyBinding, PadButton, RumbleRequest,
-    MAX_GAMEPADS,
+    TouchPoint, MAX_GAMEPADS,
 };
 pub use juice::{
     motion_intensity, parallax_offset, Easing, HitStop, LoopMode, ScheduledFire, Scheduler, Tween,
@@ -122,7 +131,9 @@ pub use profile::{
 pub use renderer::Mesh3DHandle;
 pub use renderer::{GpuContext, PointLight, RenderBudget, RenderQuality, Renderer};
 #[cfg(feature = "3d")]
-pub use renderer::{PointLight3D, ShadowSettings, SkySettings, MAX_POINT_LIGHTS_3D};
+pub use renderer::{
+    MaterialMaps, MeshDraw3D, PointLight3D, ShadowSettings, SkySettings, MAX_POINT_LIGHTS_3D,
+};
 pub use renderer::{RenderStats, TextureHandle};
 pub use rts::{
     ArmorClass, BlobId, BlockId, BuildId, BuildItem, BuildQueue, BuildQueueError, BuildRecipe,

@@ -84,6 +84,7 @@ fn downsample_rgba(
     width: u32,
     height: u32,
     lookup: &[f32; 256],
+    encode: fn(f32) -> u8,
 ) -> (Vec<u8>, u32, u32) {
     let (w, h) = ((width / 2).max(1), (height / 2).max(1));
     let mut out = vec![0; pixel_len(w, h, 4, "mipmap")];
@@ -112,7 +113,7 @@ fn downsample_rgba(
             let i = ((y * w + x) * 4) as usize;
             if alpha_sum > 0. {
                 for c in 0..3 {
-                    out[i + c] = encode_srgb(weighted[c] / alpha_sum);
+                    out[i + c] = encode(weighted[c] / alpha_sum);
                 }
             }
             out[i + 3] = ((alpha_sum / footprint.max(f32::EPSILON)) * 255.0).round() as u8;
@@ -139,7 +140,7 @@ impl Texture {
         rgba: &[u8],
         label: &str,
     ) -> Self {
-        Self::from_rgba_impl(gpu, width, height, rgba, label, false)
+        Self::from_rgba_impl(gpu, width, height, rgba, label, false, false)
     }
 
     /// Mipmapped sRGB textures for 3D materials and other standalone images.
@@ -151,7 +152,7 @@ impl Texture {
         rgba: &[u8],
         label: &str,
     ) -> Self {
-        Self::from_rgba_impl(gpu, width, height, rgba, label, true)
+        Self::from_rgba_impl(gpu, width, height, rgba, label, true, false)
     }
 
     fn from_rgba_impl(
@@ -161,6 +162,7 @@ impl Texture {
         rgba: &[u8],
         label: &str,
         mipmapped: bool,
+        linear: bool,
     ) -> Self {
         let levels = if mipmapped {
             mip_level_count(width, height)
@@ -181,7 +183,11 @@ impl Texture {
             mip_level_count: levels,
             sample_count: 1,
             dimension: wgpu::TextureDimension::D2,
-            format: wgpu::TextureFormat::Rgba8UnormSrgb,
+            format: if linear {
+                wgpu::TextureFormat::Rgba8Unorm
+            } else {
+                wgpu::TextureFormat::Rgba8UnormSrgb
+            },
             usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST,
             view_formats: &[],
         });
@@ -205,8 +211,19 @@ impl Texture {
         // Upload all levels before publishing the view. Retain at most one
         // level plus its successor on the CPU, not a second copy of the base.
         if levels > 1 {
-            let lookup = std::array::from_fn(|i| linearize(i as u8));
-            let (mut prev, mut w, mut h) = downsample_rgba(rgba, width, height, &lookup);
+            let lookup = std::array::from_fn(|i| {
+                if linear {
+                    i as f32 / 255.0
+                } else {
+                    linearize(i as u8)
+                }
+            });
+            let encode = if linear {
+                |value: f32| (value * 255.0).round() as u8
+            } else {
+                encode_srgb
+            };
+            let (mut prev, mut w, mut h) = downsample_rgba(rgba, width, height, &lookup, encode);
             for level in 1..levels {
                 gpu.queue.write_texture(
                     wgpu::TexelCopyTextureInfo {
@@ -228,7 +245,7 @@ impl Texture {
                     },
                 );
                 if level + 1 < levels {
-                    (prev, w, h) = downsample_rgba(&prev, w, h, &lookup);
+                    (prev, w, h) = downsample_rgba(&prev, w, h, &lookup, encode);
                 }
             }
         }
@@ -271,7 +288,7 @@ impl Texture {
 
     /// Load from PNG (or other formats enabled on the `image` crate).
     pub fn from_bytes(gpu: &GpuContext<'_>, bytes: &[u8], label: &str) -> Result<Self, String> {
-        Self::from_bytes_impl(gpu, bytes, label, false)
+        Self::from_bytes_impl(gpu, bytes, label, false, false)
     }
 
     /// Decode an embedded image and build an alpha-correct sRGB mip chain.
@@ -280,7 +297,17 @@ impl Texture {
         bytes: &[u8],
         label: &str,
     ) -> Result<Self, String> {
-        Self::from_bytes_impl(gpu, bytes, label, true)
+        Self::from_bytes_impl(gpu, bytes, label, true, false)
+    }
+
+    /// Decode an image that holds data instead of color, such as a normal or
+    /// roughness map, with a mip chain.
+    pub fn from_bytes_data(
+        gpu: &GpuContext<'_>,
+        bytes: &[u8],
+        label: &str,
+    ) -> Result<Self, String> {
+        Self::from_bytes_impl(gpu, bytes, label, true, true)
     }
 
     fn from_bytes_impl(
@@ -288,6 +315,7 @@ impl Texture {
         bytes: &[u8],
         label: &str,
         mipmapped: bool,
+        linear: bool,
     ) -> Result<Self, String> {
         let img = image::load_from_memory(bytes).map_err(|e| e.to_string())?;
         let (w, h) = (img.width(), img.height());
@@ -297,8 +325,14 @@ impl Texture {
             .and_then(|bytes| usize::try_from(bytes).ok())
             .unwrap_or(usize::MAX);
         validate_rgba_payload(w, h, expected)?;
-        let rgba = img.to_rgba8();
-        Ok(Self::from_rgba_impl(gpu, w, h, &rgba, label, mipmapped))
+        let mut rgba = img.to_rgba8();
+        if linear {
+            // Averaging is weighted by alpha, which data maps do not use.
+            rgba.pixels_mut().for_each(|pixel| pixel[3] = 255);
+        }
+        Ok(Self::from_rgba_impl(
+            gpu, w, h, &rgba, label, mipmapped, linear,
+        ))
     }
 
     /// Solid color 1×1 (tinted via sprite color).
@@ -489,12 +523,20 @@ mod tests {
     fn mipmaps_filter_linear_light_and_preserve_transparent_color() {
         use super::*;
         let lookup = std::array::from_fn(|i| linearize(i as u8));
-        let (gray, w, h) = downsample_rgba(&[0, 0, 0, 255, 255, 255, 255, 255], 2, 1, &lookup);
+        let (gray, w, h) = downsample_rgba(
+            &[0, 0, 0, 255, 255, 255, 255, 255],
+            2,
+            1,
+            &lookup,
+            encode_srgb,
+        );
         assert_eq!((w, h), (1, 1));
         assert_eq!(gray, [188, 188, 188, 255]);
-        let (red, _, _) = downsample_rgba(&[255, 0, 0, 255, 0, 0, 255, 0], 2, 1, &lookup);
+        let (red, _, _) =
+            downsample_rgba(&[255, 0, 0, 255, 0, 0, 255, 0], 2, 1, &lookup, encode_srgb);
         assert_eq!(red, [255, 0, 0, 128]);
-        let (transparent, _, _) = downsample_rgba(&[255, 4, 0, 0, 0, 4, 255, 0], 1, 2, &lookup);
+        let (transparent, _, _) =
+            downsample_rgba(&[255, 4, 0, 0, 0, 4, 255, 0], 1, 2, &lookup, encode_srgb);
         assert_eq!(transparent, [0, 0, 0, 0]);
     }
 
@@ -506,14 +548,14 @@ mod tests {
         assert_eq!(mip_level_count(17, 33), 6);
         let lookup = std::array::from_fn(|i| linearize(i as u8));
         let src = [0, 0, 0, 255, 0, 0, 0, 255, 255, 255, 255, 255];
-        let (last, w, h) = downsample_rgba(&src, 3, 1, &lookup);
+        let (last, w, h) = downsample_rgba(&src, 3, 1, &lookup, encode_srgb);
         assert_eq!((w, h), (1, 1));
         assert_eq!(last, [156, 156, 156, 255]);
         let mut w = 17;
         let mut h = 33;
         let mut tex = [44, 125, 227, 255].repeat((w * h) as usize);
         for _ in 1..mip_level_count(w, h) {
-            (tex, w, h) = downsample_rgba(&tex, w, h, &lookup);
+            (tex, w, h) = downsample_rgba(&tex, w, h, &lookup, encode_srgb);
             assert!(tex.chunks_exact(4).all(|p| p == [44, 125, 227, 255]));
         }
         assert_eq!((w, h), (1, 1));

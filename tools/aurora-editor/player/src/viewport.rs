@@ -1,9 +1,11 @@
 use aurora_engine::physics3d::cast_triangle;
+use aurora_engine::screen_space::{Billboard, BillboardLook};
 use aurora_engine::{
-    BitmapText, Color, Material3D, Mesh3D, Mesh3DHandle, MeshVertex, Renderer, Sprite, Texture,
-    TextureHandle,
+    font::{layout_with_source, line_width_with, Align, Font, GlyphAtlas},
+    Color, Material3D, MaterialMaps, Mesh3D, Mesh3DHandle, MeshDraw3D, MeshVertex, Renderer,
+    Sprite, Texture, TextureHandle,
 };
-use aurora_project::{Entity, Evaluated, Id, Particles, Shape};
+use aurora_project::{Entity, Evaluated, Id, ParticleLook, Particles, Shape, Terrain};
 use glam::{Mat4, Vec2, Vec3};
 use serde::{Deserialize, Serialize};
 
@@ -52,7 +54,33 @@ pub struct Viewport {
     shapes: Vec<(Shape, Mesh3DHandle, Vec<[Vec3; 3]>)>,
     white: TextureHandle,
     grid: Option<Mesh3DHandle>,
-    particle: Option<Mesh3DHandle>,
+    lettering: Option<Lettering>,
+}
+
+struct Lettering {
+    font: Font,
+    /// Rasterized at a small and a large size.
+    sizes: Vec<(GlyphAtlas, TextureHandle)>,
+}
+
+impl Lettering {
+    fn new(renderer: &mut Renderer) -> Option<Self> {
+        let font = Font::from_bytes(include_bytes!("../cantarell.ttf").to_vec()).ok()?;
+        let sizes = [26, 60]
+            .map(|height| {
+                let atlas = GlyphAtlas::build(&font, height);
+                let texture = Texture::from_rgba(
+                    &renderer.gpu(),
+                    atlas.width(),
+                    atlas.height(),
+                    atlas.pixels(),
+                    "Lettering",
+                );
+                (atlas, renderer.add_texture(texture))
+            })
+            .into();
+        Some(Self { font, sizes })
+    }
 }
 
 impl Viewport {
@@ -70,7 +98,7 @@ impl Viewport {
             shapes,
             white,
             grid: Some(grid),
-            particle: Some(renderer.upload_mesh3d(&Mesh3D::uv_sphere(8, 5))),
+            lettering: Lettering::new(renderer),
         }
     }
 
@@ -80,9 +108,17 @@ impl Viewport {
         shape: Shape,
         matrix: Mat4,
         material: Material3D,
+        surface: u8,
     ) {
-        if let Some((_, handle, _)) = self.shapes.iter().find(|entry| entry.0 == shape) {
-            renderer.queue_mesh3d(*handle, matrix, material);
+        if let Some((_, mesh, _)) = self.shapes.iter().find(|entry| entry.0 == shape) {
+            renderer.draw_mesh3d(MeshDraw3D {
+                mesh: *mesh,
+                transform: matrix,
+                material,
+                maps: MaterialMaps::default(),
+                surface,
+                casts_shadow: true,
+            });
         }
     }
 
@@ -95,30 +131,71 @@ impl Viewport {
         seconds: f32,
         budget: usize,
     ) -> usize {
-        let Some(mesh) = self.particle else { return 0 };
         let color = linear(particles.color);
-        let material = Material3D {
-            base_color: color,
-            roughness: 1.0,
-            metallic: 0.0,
-            emissive: Color::rgb(
-                color.r * particles.glow,
-                color.g * particles.glow,
-                color.b * particles.glow,
-            ),
+        let color = Vec3::new(color.r, color.g, color.b);
+        let look = match particles.look {
+            ParticleLook::Glow => BillboardLook::Glow,
+            ParticleLook::Fire => BillboardLook::Fire,
+            ParticleLook::Smoke => BillboardLook::Smoke,
         };
         let (_, rotation, origin) = emitter.to_scale_rotation_translation();
         let mut used = 0;
         for particle in particles.at(seconds).take(budget) {
-            let position = origin + rotation * particle.offset - Vec3::Y * particle.drop;
-            if particle.size > 1e-3 {
-                let matrix =
-                    Mat4::from_translation(position) * Mat4::from_scale(Vec3::splat(particle.size));
-                renderer.queue_shadowless_mesh3d(mesh, matrix, material);
+            let life = particle.life;
+            let arrive = (life * 8.0).min(1.0);
+            let (radius, light, opacity) = match look {
+                BillboardLook::Glow => (particle.size * 1.6, color * (1.0 + particles.glow), 1.0),
+                BillboardLook::Fire => {
+                    // Flames cool from their own color toward deep red.
+                    let ember = color * Vec3::new(0.55, 0.4, 0.3);
+                    let heat =
+                        color.lerp(ember, life) * (0.6 + particles.glow * 0.45 * (1.0 - life));
+                    let size = particles.size * (1.5 - life) * arrive;
+                    (size, heat, (1.0 - life).powf(0.8) * 0.5)
+                }
+                BillboardLook::Smoke => (
+                    particles.size * (0.6 + life * 2.2),
+                    color * (0.6 + particles.glow),
+                    arrive * (1.0 - life).powf(1.4) * 0.55,
+                ),
+            };
+            if radius > 1e-3 {
+                let mut position = origin + rotation * particle.offset - Vec3::Y * particle.drop;
+                if look != BillboardLook::Glow {
+                    // Air never moves in straight lines.
+                    let sway = particle.seed * 40.0 + life * 5.0;
+                    let drift = particles.size * life * 0.9;
+                    position += Vec3::new(sway.sin(), 0.0, sway.cos()) * drift;
+                }
+                renderer.queue_billboard(Billboard {
+                    position,
+                    radius,
+                    color: light.to_array(),
+                    opacity,
+                    look,
+                    seed: particle.seed,
+                    turn: particle.seed * 6.3 + life * 1.5,
+                });
             }
             used += 1;
         }
         used
+    }
+
+    /// Circle lying on whatever `height` describes, for the terrain brush.
+    pub fn draw_ring(
+        &self,
+        renderer: &mut Renderer,
+        vp: Mat4,
+        size: Vec2,
+        points: &[Vec3],
+        color: Color,
+    ) {
+        for pair in points.windows(2) {
+            if let (Some(a), Some(b)) = (project(vp, size, pair[0]), project(vp, size, pair[1])) {
+                self.line(renderer, a, b, color, 2.0);
+            }
+        }
     }
 
     /// Text on a dark plate, centred on `center` in screen pixels.
@@ -130,28 +207,109 @@ impl Viewport {
         pixel: f32,
         color: Color,
     ) {
-        let width = text.chars().count() as f32 * pixel * 6.0 - pixel;
-        let height = pixel * 7.0;
-        let origin = center - Vec2::new(width, height) * 0.5;
-        let plate = renderer.camera.screen_to_world(center);
-        renderer.draw_sprite(
-            self.white,
-            Sprite::new(plate, Vec2::new(width, height) + Vec2::splat(pixel * 8.0))
-                .with_color(Color::rgba(0.02, 0.025, 0.035, 0.88))
-                .with_z(20.0),
-        );
-        for cell in BitmapText::glyphs(text, Vec2::ZERO, pixel) {
-            let corner = origin + Vec2::new(cell.position.x, -cell.position.y);
-            let position = renderer
-                .camera
-                .screen_to_world(corner + Vec2::splat(pixel * 0.5));
-            renderer.draw_sprite(
-                self.white,
-                Sprite::new(position, Vec2::splat(cell.size))
-                    .with_color(color)
-                    .with_z(21.0),
-            );
+        let Some(Lettering { font, sizes }) = &self.lettering else {
+            return;
+        };
+        let height = pixel * 9.0;
+        let (atlas, texture) = if height > 24.0 { &sizes[1] } else { &sizes[0] };
+        let shrink = height / atlas.pixel_height() as f32;
+        let width = line_width_with(font, text, atlas.pixel_height() as f32) * shrink;
+        let origin = center + Vec2::new(-width, -height) * 0.5;
+        let glyphs = layout_with_source(font, atlas, text, Vec2::ZERO, Align::Left, None);
+        for (shift, color, z) in [
+            (
+                Vec2::splat((height * 0.06).max(1.0)),
+                Color::rgba(0.0, 0.0, 0.0, color.a * 0.6),
+                20.5,
+            ),
+            (Vec2::ZERO, color, 21.0),
+        ] {
+            for glyph in &glyphs {
+                let corner = Vec2::new(glyph.screen_pos.x, -glyph.screen_pos.y) * shrink;
+                let size = glyph.size * shrink;
+                let at = renderer
+                    .camera
+                    .screen_to_world(origin + shift + corner + size * 0.5);
+                let mut sprite = Sprite::new(at, size).with_color(color).with_z(z);
+                (sprite.uv_min, sprite.uv_max) = (glyph.uv_min, glyph.uv_max);
+                renderer.draw_sprite(*texture, sprite);
+            }
         }
+    }
+
+    /// Screen rectangle over everything else.
+    fn draw_rect(&self, renderer: &mut Renderer, center: Vec2, size: Vec2, color: Color, z: f32) {
+        let position = renderer.camera.screen_to_world(center);
+        let sprite = Sprite::new(position, size).with_color(color).with_z(z);
+        renderer.draw_sprite(self.white, sprite);
+    }
+
+    /// Hearts as solid blocks, or one long bar when there would be too many.
+    pub fn draw_health(&self, renderer: &mut Renderer, at: Vec2, pixel: f32, now: f32, max: f32) {
+        let full = Color::rgb(0.93, 0.25, 0.29);
+        let empty = Color::rgba(0.02, 0.025, 0.035, 0.8);
+        let blocks = if max <= 10.0 {
+            max.ceil().max(1.0)
+        } else {
+            1.0
+        };
+        let size = if blocks > 1.0 {
+            Vec2::new(pixel * 8.0, pixel * 7.0)
+        } else {
+            Vec2::new(pixel * 60.0, pixel * 6.0)
+        };
+        let each = max / blocks;
+        for block in 0..blocks as usize {
+            let corner = at + Vec2::X * (size.x + pixel * 2.0) * block as f32;
+            let center = corner + size * 0.5;
+            self.draw_rect(
+                renderer,
+                center,
+                size + Vec2::splat(pixel * 2.0),
+                empty,
+                20.0,
+            );
+            let share = ((now - each * block as f32) / each).clamp(0.0, 1.0);
+            if share > 0.0 {
+                let filled = Vec2::new(size.x * share, size.y);
+                self.draw_rect(renderer, corner + filled * 0.5, filled, full, 21.0);
+            }
+        }
+    }
+
+    /// Small health bar floating at a point in the world.
+    pub fn draw_bar(&self, renderer: &mut Renderer, vp: Mat4, size: Vec2, at: Vec3, share: f32) {
+        let Some(center) = project(vp, size, at) else {
+            return;
+        };
+        let bar = Vec2::new(44.0, 5.0);
+        self.draw_rect(
+            renderer,
+            center,
+            bar + 2.0,
+            Color::rgba(0.02, 0.025, 0.035, 0.8),
+            18.0,
+        );
+        let filled = Vec2::new(bar.x * share, bar.y);
+        let left = center - Vec2::X * (bar.x - filled.x) * 0.5;
+        self.draw_rect(renderer, left, filled, Color::rgb(0.95, 0.55, 0.25), 19.0);
+    }
+
+    pub fn draw_stick(&self, renderer: &mut Renderer, base: Vec2, thumb: Vec2, reach: f32) {
+        let ring = Color::rgba(0.9, 0.93, 0.96, 0.28);
+        let corners: Vec<_> = (0..=24)
+            .map(|i| base + Vec2::from_angle(i as f32 * std::f32::consts::TAU / 24.0) * reach)
+            .collect();
+        for pair in corners.windows(2) {
+            self.line(renderer, pair[0], pair[1], ring, 3.0);
+        }
+        self.draw_rect(
+            renderer,
+            base + thumb,
+            Vec2::splat(44.0),
+            Color::rgba(0.9, 0.93, 0.96, 0.4),
+            20.0,
+        );
     }
 
     /// Fraction along `displacement` where it first touches the visible shape.
@@ -191,7 +349,7 @@ impl Viewport {
 
     pub fn draw_grid(&self, renderer: &mut Renderer) {
         if let Some(mesh) = self.grid {
-            renderer.queue_mesh3d(
+            renderer.queue_shadowless_mesh3d(
                 mesh,
                 Mat4::IDENTITY,
                 Material3D {
@@ -435,6 +593,7 @@ pub fn pick(
     pointer: Vec2,
     model_hit: impl Fn(Id, Vec3, Vec3) -> Option<f64>,
     shape_hit: impl Fn(Shape, Vec3, Vec3) -> Option<f64>,
+    terrain_hit: impl Fn(&Terrain, Vec3, Vec3) -> Option<f64>,
 ) -> Option<Id> {
     // Markers draw on top of the scene, so they also win the click.
     let marker = evaluated
@@ -449,34 +608,52 @@ pub fn pick(
     if let Some((_, id)) = marker {
         return Some(id);
     }
+    let (start, delta) = pointer_ray(vp, size, pointer);
+    first_hit(evaluated, start, delta, model_hit, shape_hit, terrain_hit).map(|(_, id)| id)
+}
+
+/// World-space start and displacement of the ray under a screen point.
+pub fn pointer_ray(vp: Mat4, size: Vec2, pointer: Vec2) -> (Vec3, Vec3) {
     let inv = vp.inverse();
     let ndc = (pointer / size * 2.0 - Vec2::ONE) * Vec2::new(1.0, -1.0);
     let start = inv.project_point3(ndc.extend(0.0));
-    let delta = inv.project_point3(ndc.extend(1.0)) - start;
+    (start, inv.project_point3(ndc.extend(1.0)) - start)
+}
+
+/// Fraction along the ray and owner of the first visible thing it meets.
+pub fn first_hit(
+    evaluated: &[Evaluated<'_>],
+    start: Vec3,
+    delta: Vec3,
+    model_hit: impl Fn(Id, Vec3, Vec3) -> Option<f64>,
+    shape_hit: impl Fn(Shape, Vec3, Vec3) -> Option<f64>,
+    terrain_hit: impl Fn(&Terrain, Vec3, Vec3) -> Option<f64>,
+) -> Option<(f64, Id)> {
     evaluated
         .iter()
         .filter_map(|part| {
             let inverse = part.matrix.inverse();
             let origin = inverse.transform_point3(start);
             let direction = inverse.transform_vector3(delta);
-            let model = part
-                .item
-                .components
+            let components = &part.item.components;
+            let model = components
                 .model
                 .and_then(|id| model_hit(id, origin, direction));
-            let primitive = part
-                .item
-                .components
+            let primitive = components
                 .mesh
                 .and_then(|mesh| shape_hit(mesh.shape, origin, direction));
+            let ground = components
+                .terrain
+                .as_ref()
+                .and_then(|terrain| terrain_hit(terrain, origin, direction));
             model
                 .into_iter()
                 .chain(primitive)
+                .chain(ground)
                 .min_by(f64::total_cmp)
                 .map(|fraction| (fraction, part.owner))
         })
         .min_by(|a, b| a.0.total_cmp(&b.0))
-        .map(|(_, id)| id)
 }
 
 pub fn shape_bounds(shape: Shape) -> (Vec3, Vec3) {
@@ -566,11 +743,16 @@ pub fn has_marker(item: &Entity) -> bool {
     let components = &item.components;
     components.mesh.is_none()
         && components.model.is_none()
+        && components.terrain.is_none()
         && (components.light.is_some()
             || components.point_light.is_some()
             || components.camera.is_some()
             || components.player.is_some()
             || components.trigger.is_some()
+            || components.sound.is_some()
+            || !components.scatter.is_empty()
+            || components.enemy.is_some()
+            || !components.rules.is_empty()
             || components.particles.is_some())
 }
 

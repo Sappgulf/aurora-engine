@@ -30,6 +30,11 @@ pub struct TexturedGltfPart {
     pub base_color_png: Option<Arc<[u8]>>,
     /// Embedded UV0 base-color image in PNG or JPEG format.
     pub base_color_image: Option<Arc<[u8]>>,
+    /// Embedded tangent-space normal map.
+    pub normal_image: Option<Arc<[u8]>>,
+    /// Embedded map with roughness in green and metallic in blue.
+    pub metallic_roughness_image: Option<Arc<[u8]>>,
+    pub emissive_image: Option<Arc<[u8]>>,
 }
 
 /// A parsed glTF scene reduced to flat, transform-baked mesh parts.
@@ -67,6 +72,79 @@ impl fmt::Display for GltfError {
 
 impl std::error::Error for GltfError {}
 
+/// A parsed document with its buffers decoded.
+pub(crate) struct GltfBuffers {
+    pub(crate) document: gltf::Document,
+    bin: Option<Vec<u8>>,
+    decoded: Vec<Option<Vec<u8>>>,
+}
+
+impl GltfBuffers {
+    pub(crate) fn parse(bytes: &[u8]) -> Result<Self, GltfError> {
+        if bytes.is_empty() {
+            return Err(GltfError::EmptyInput);
+        }
+        let parsed =
+            gltf::Gltf::from_slice(bytes).map_err(|error| GltfError::Parse(error.to_string()))?;
+        let mut decoded: Vec<Option<Vec<u8>>> = Vec::new();
+        for buffer in parsed.document.buffers() {
+            while decoded.len() <= buffer.index() {
+                decoded.push(None);
+            }
+            if let Source::Uri(uri) = buffer.source() {
+                decoded[buffer.index()] = Some(decode_data_uri(uri)?);
+            }
+        }
+        Ok(Self {
+            document: parsed.document,
+            bin: parsed.blob,
+            decoded,
+        })
+    }
+
+    /// Bytes of an embedded PNG or JPEG, shared between its users.
+    fn image(
+        &self,
+        image: gltf::Image<'_>,
+        loaded: &mut HashMap<usize, Arc<[u8]>>,
+    ) -> Result<Arc<[u8]>, GltfError> {
+        if let Some(bytes) = loaded.get(&image.index()) {
+            return Ok(Arc::clone(bytes));
+        }
+        let bytes: Arc<[u8]> = match image.source() {
+            gltf::image::Source::View {
+                view,
+                mime_type: "image/png" | "image/jpeg",
+            } => view
+                .offset()
+                .checked_add(view.length())
+                .and_then(|end| self.get(&view.buffer())?.get(view.offset()..end))
+                .ok_or(GltfError::MissingData("embedded image"))?
+                .into(),
+            gltf::image::Source::Uri { uri, .. }
+                if uri.starts_with("data:image/png;base64,")
+                    || uri.starts_with("data:image/jpeg;base64,") =>
+            {
+                Arc::from(decode_data_uri(uri)?)
+            }
+            _ => {
+                return Err(GltfError::Unsupported(
+                    "image source (use embedded PNG or JPEG)",
+                ))
+            }
+        };
+        loaded.insert(image.index(), Arc::clone(&bytes));
+        Ok(bytes)
+    }
+
+    pub(crate) fn get(&self, buffer: &gltf::Buffer<'_>) -> Option<&[u8]> {
+        match buffer.source() {
+            Source::Bin => self.bin.as_deref(),
+            Source::Uri(_) => self.decoded.get(buffer.index())?.as_deref(),
+        }
+    }
+}
+
 impl GltfScene {
     /// Parses a `.glb` container or a `.gltf` JSON document whose buffer is
     /// embedded as a base64 data URI.
@@ -83,27 +161,9 @@ impl GltfScene {
     }
 
     fn parse(bytes: &[u8], textured: bool) -> Result<Vec<TexturedGltfPart>, GltfError> {
-        if bytes.is_empty() {
-            return Err(GltfError::EmptyInput);
-        }
-        let parsed =
-            gltf::Gltf::from_slice(bytes).map_err(|error| GltfError::Parse(error.to_string()))?;
-        let bin = parsed.blob;
-        let document = parsed.document;
-
-        let mut decoded: Vec<Option<Vec<u8>>> = Vec::new();
-        for buffer in document.buffers() {
-            while decoded.len() <= buffer.index() {
-                decoded.push(None);
-            }
-            if let Source::Uri(uri) = buffer.source() {
-                decoded[buffer.index()] = Some(decode_data_uri(uri)?);
-            }
-        }
-        let resolve = |buffer: gltf::Buffer<'_>| match buffer.source() {
-            Source::Bin => bin.as_deref(),
-            Source::Uri(_) => decoded.get(buffer.index()).and_then(|slot| slot.as_deref()),
-        };
+        let buffers = GltfBuffers::parse(bytes)?;
+        let document = &buffers.document;
+        let resolve = |buffer: gltf::Buffer<'_>| buffers.get(&buffer);
 
         let scene = document
             .default_scene()
@@ -135,59 +195,40 @@ impl GltfScene {
                             "more than 300,000 vertices or triangles",
                         ));
                     }
-                    let base_color_image = if textured {
-                        let info = primitive
-                            .material()
-                            .pbr_metallic_roughness()
-                            .base_color_texture();
-                        if let Some(info) = info {
-                            if info.tex_coord() != 0
-                                || primitive.get(&gltf::Semantic::TexCoords(0)).is_none()
-                            {
-                                return Err(GltfError::Unsupported(
-                                    "base-color texture without TEXCOORD_0",
-                                ));
-                            }
-                            let image = info.texture().source();
-                            let entry = match images.entry(image.index()) {
-                                std::collections::hash_map::Entry::Occupied(entry) => {
-                                    entry.into_mut()
-                                }
-                                std::collections::hash_map::Entry::Vacant(entry) => {
-                                    let data = match image.source() {
-                                        gltf::image::Source::View {
-                                            view,
-                                            mime_type: "image/png" | "image/jpeg",
-                                        } => {
-                                            let end = view
-                                                .offset()
-                                                .checked_add(view.length())
-                                                .ok_or(GltfError::MissingData("embedded image"))?;
-                                            let bytes = resolve(view.buffer())
-                                                .and_then(|buffer| buffer.get(view.offset()..end))
-                                                .ok_or(GltfError::MissingData("embedded image"))?;
-                                            Arc::<[u8]>::from(bytes)
-                                        }
-                                        gltf::image::Source::Uri { uri, .. }
-                                            if uri.starts_with("data:image/png;base64,")
-                                                || uri.starts_with("data:image/jpeg;base64,") =>
-                                        {
-                                            Arc::from(decode_data_uri(uri)?)
-                                        }
-                                        _ => return Err(GltfError::Unsupported(
-                                            "base-color image source (use embedded PNG or JPEG)",
-                                        )),
-                                    };
-                                    entry.insert(data)
-                                }
-                            };
-                            Some(Arc::clone(entry))
-                        } else {
-                            None
+                    let material = primitive.material();
+                    let pbr = material.pbr_metallic_roughness();
+                    let has_uv = primitive.get(&gltf::Semantic::TexCoords(0)).is_some();
+                    let base_color_image = match pbr.base_color_texture().filter(|_| textured) {
+                        Some(info) if info.tex_coord() != 0 || !has_uv => {
+                            return Err(GltfError::Unsupported(
+                                "base-color texture without TEXCOORD_0",
+                            ));
                         }
-                    } else {
-                        None
+                        Some(info) => Some(buffers.image(info.texture().source(), &mut images)?),
+                        None => None,
                     };
+                    // The other maps add detail, so a model still loads
+                    // without one Aurora cannot read.
+                    let mut detail = |texture: Option<(gltf::Texture<'_>, u32)>| {
+                        let (texture, set) = texture.filter(|_| textured && has_uv)?;
+                        (set == 0)
+                            .then(|| buffers.image(texture.source(), &mut images).ok())
+                            .flatten()
+                    };
+                    let normal_image = detail(
+                        material
+                            .normal_texture()
+                            .map(|info| (info.texture(), info.tex_coord())),
+                    );
+                    let metallic_roughness_image = detail(
+                        pbr.metallic_roughness_texture()
+                            .map(|info| (info.texture(), info.tex_coord())),
+                    );
+                    let emissive_image = detail(
+                        material
+                            .emissive_texture()
+                            .map(|info| (info.texture(), info.tex_coord())),
+                    );
                     let base_color_png = base_color_image
                         .as_ref()
                         .filter(|bytes| bytes.starts_with(b"\x89PNG\r\n\x1a\n"))
@@ -196,6 +237,9 @@ impl GltfScene {
                         part,
                         base_color_png,
                         base_color_image,
+                        normal_image,
+                        metallic_roughness_image,
+                        emissive_image,
                     });
                 }
             }
@@ -332,7 +376,7 @@ where
 
 /// Area-weighted per-vertex normals for geometry shipped without a NORMAL
 /// accessor.
-fn flat_normals(positions: &[Vec3], indices: &[u32]) -> Vec<Vec3> {
+pub(crate) fn flat_normals(positions: &[Vec3], indices: &[u32]) -> Vec<Vec3> {
     let mut normals = vec![Vec3::ZERO; positions.len()];
     for triangle in indices.chunks_exact(3) {
         let a = positions[triangle[0] as usize];

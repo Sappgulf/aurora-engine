@@ -102,3 +102,12 @@ export async function importModel(files) {
   const name = Array.from(model.name.replace(/\.(gltf|glb)$/i, "")).slice(0, 80).join("").trim() || "Imported model";
   return { name, data: encoded.slice(encoded.indexOf(",") + 1) };
 }
+
+const soundLimit = 8 * 1024 * 1024;
+
+export async function importSound(file) {
+  if (file.size > soundLimit) throw new Error("The sound exceeds 8 MiB. Use a shorter or compressed file.");
+  const encoded = await dataUrl(file);
+  const name = Array.from(file.name.replace(/\.[^.]+$/, "")).slice(0, 80).join("").trim() || "Imported sound";
+  return { name, data: encoded.slice(encoded.indexOf(",") + 1) };
+}

@@ -1,0 +1,4 @@
+cantarell.ttf is Cantarell Regular.
+Copyright (c) 2009-2011, Understanding Limited, and 2010-2011, Jakub Steiner.
+Licensed under the SIL Open Font License, Version 1.1.
+The full license text is embedded in the font file and at https://openfontlicense.org

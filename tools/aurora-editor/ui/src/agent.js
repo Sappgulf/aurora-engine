@@ -1,6 +1,6 @@
 // Page side of agent access: receives requests from the local server, runs
 // them against the live viewport, and reports each request's own outcome.
-import { importModel } from "./assets.js";
+import { importModel, importSound } from "./assets.js";
 
 const FRAME_TIMEOUT = 12_000;
 let nextRequest = 1;
@@ -31,6 +31,7 @@ function perform(child, action, args = null, onFrame = () => undefined) {
 function documentOf(child, full) {
   const project = parse(child.auroraDocument);
   if (!full) project.assets = (project.assets ?? []).map(({ id, name, data }) => ({ id, name, encoded_bytes: data.length }));
+  if (!full) project.sounds = (project.sounds ?? []).map(({ id, name, data }) => ({ id, name, encoded_bytes: data.length }));
   return project;
 }
 
@@ -54,7 +55,8 @@ async function screenshot(child, { max_width: maxWidth = 1280, through_camera: t
     if (clean) await perform(child, "overlays", false);
     // Shadow maps, textures, and layout changes settle on the following frame.
     await perform(child, "noop");
-    await nextFrame(child);
+    // Each further frame refines anti-aliasing and soft shadows.
+    for (let i = 0; i < 14; i++) await nextFrame(child);
     return (await perform(child, "noop", null, () => capture(child, maxWidth))).frame;
   } finally {
     if (clean) await perform(child, "overlays", before.overlays).catch(() => {});
@@ -78,6 +80,10 @@ const methods = {
       ? { action: "reimport", args: { asset, data: model.data } }
       : { action: "import", args: model });
   },
+  async import_sound(child, { name, data }) {
+    const file = new File([Uint8Array.from(atob(data), (letter) => letter.charCodeAt(0))], name);
+    return methods.command(child, { action: "import_sound", args: await importSound(file) });
+  },
   screenshot,
   async diagnostics(child) {
     await perform(child, "noop");
@@ -99,6 +105,7 @@ export function connectAgents(childWindow, onActivity) {
       onActivity("working");
       try {
         if (!Object.hasOwn(methods, method)) throw new Error("Unknown agent method.");
+        for (let i = 0; i < 100 && typeof childWindow()?.auroraGame !== "function"; i++) await new Promise((next) => setTimeout(next, 100));
         answer = { id, result: await methods[method](childWindow(), params ?? {}) };
       } catch (error) { answer = { id, error: error.message || "Request failed." }; }
       await fetch("/api/agent/result", {

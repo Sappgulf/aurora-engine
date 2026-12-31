@@ -268,6 +268,8 @@ pub struct GpuMesh {
     pub(crate) index_buffer: wgpu::Buffer,
     pub(crate) index_count: u32,
     pub(crate) bounds: Option<crate::visibility::MeshBounds>,
+    /// Counts vertex updates, so shadow caches notice them.
+    pub(crate) version: u32,
 }
 
 impl GpuMesh {
@@ -286,7 +288,7 @@ impl GpuMesh {
             .create_buffer_init(&wgpu::util::BufferInitDescriptor {
                 label: Some("Mesh3D VB"),
                 contents: bytemuck::cast_slice(&gpu_vertices),
-                usage: wgpu::BufferUsages::VERTEX,
+                usage: wgpu::BufferUsages::VERTEX | wgpu::BufferUsages::COPY_DST,
             });
         let index_buffer = gpu
             .device
@@ -303,7 +305,22 @@ impl GpuMesh {
             ),
             index_count: u32::try_from(mesh.indices.len())
                 .unwrap_or_else(|_| panic!("mesh index count exceeds u32: {}", mesh.indices.len())),
+            version: 0,
         }
+    }
+
+    /// Replaces the vertices of a mesh that keeps its triangles.
+    pub(crate) fn update(&mut self, queue: &wgpu::Queue, vertices: &[MeshVertex]) {
+        let packed: Vec<GpuMeshVertex> =
+            vertices.iter().copied().map(GpuMeshVertex::from).collect();
+        let bytes: &[u8] = bytemuck::cast_slice(&packed);
+        if bytes.len() as u64 != self.vertex_buffer.size() {
+            log::warn!("mesh update ignored: the vertex count changed");
+            return;
+        }
+        queue.write_buffer(&self.vertex_buffer, 0, bytes);
+        self.bounds =
+            crate::visibility::MeshBounds::from_positions(vertices.iter().map(|v| v.position));
     }
 
     pub(crate) fn layout() -> wgpu::VertexBufferLayout<'static> {

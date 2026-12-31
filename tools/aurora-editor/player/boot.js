@@ -16,10 +16,15 @@ async function boot() {
     status.hidden = true;
     return;
   }
-  const response = await fetch("./scene.json");
-  if (!response.ok) throw new Error("The exported scene.json is missing.");
+  // A single-page game carries its scene with it.
+  let scene = window.auroraScene;
+  if (scene === undefined) {
+    const response = await fetch("./scene.json");
+    if (!response.ok) throw new Error("The exported scene.json is missing.");
+    scene = await response.text();
+  }
   const revision = JSON.parse(window.auroraState()).revision;
-  window.auroraGame("load", JSON.stringify(await response.text()));
+  window.auroraGame("load", JSON.stringify(scene));
   const deadline = performance.now() + 20000;
   for (;;) {
     await new Promise((resolve) => setTimeout(resolve, 30));
@@ -28,6 +33,9 @@ async function boot() {
     if (state.revision !== revision) break;
     if (performance.now() > deadline) throw new Error("The authored scene did not finish loading.");
   }
+  // Games explain their own controls.
+  const isGame = JSON.parse(scene).scenes?.some(({ entities }) => entities.some(({ components }) => components?.player));
+  status.hidden = Boolean(isGame);
   status.textContent = "Right-drag to orbit · scroll to zoom";
 }
 

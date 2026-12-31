@@ -885,7 +885,9 @@ impl<G: Game> ApplicationHandler<UserEvent> for EngineApp<G> {
         self.input.handle_event(&event);
         if matches!(
             event,
-            WindowEvent::KeyboardInput { .. } | WindowEvent::MouseInput { .. }
+            WindowEvent::KeyboardInput { .. }
+                | WindowEvent::MouseInput { .. }
+                | WindowEvent::Touch(_)
         ) {
             self.audio.resume();
         }
@@ -1209,7 +1211,8 @@ impl<G: Game> ApplicationHandler<UserEvent> for EngineApp<G> {
             .game
             .as_ref()
             .map(Game::continuous_redraw)
-            .unwrap_or(true);
+            .unwrap_or(true)
+            || self.renderer.as_ref().is_some_and(Renderer::settling);
         // The browser paces frames itself, and polling stalls in hidden pages.
         if continuous && !cfg!(target_arch = "wasm32") {
             event_loop.set_control_flow(ControlFlow::Poll);

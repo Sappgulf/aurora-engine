@@ -1,13 +1,18 @@
 //! Play-mode physics and gameplay, built from a scene's authored objects.
 //! It never edits the document: stopping Play simply drops the simulation.
+mod rules;
+
 use aurora_project::{
-    BodyKind, Character, Evaluated, Id, PlayerView, Shape as MeshShape, Trigger, TriggerAction,
+    BodyKind, Character, Evaluated, Id, PlayerView, Shape as MeshShape, SoundKind, Trigger,
+    TriggerAction,
 };
 use glam::{EulerRot, Mat4, Quat, Vec2, Vec3};
 use rapier3d::control::{CharacterAutostep, CharacterLength, KinematicCharacterController};
 use rapier3d::na;
 use rapier3d::parry::query::intersection_test;
 use rapier3d::prelude::*;
+use rules::{Foe, Glide, Happening, Script, Volume};
+use std::borrow::Cow;
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 
 const GRAVITY: f32 = 9.81;
@@ -24,6 +29,33 @@ const JUMP_GRACE: f32 = 0.12;
 pub struct Controls {
     pub walk: Vec2,
     pub jump: bool,
+    /// Use whatever is within reach.
+    pub interact: bool,
+}
+
+/// A sound that just happened, somewhere in the world or everywhere.
+#[derive(Clone, Copy, Debug)]
+pub struct Cue {
+    pub sound: SoundKind,
+    pub at: Option<Vec3>,
+}
+
+/// How a character is moving, for choosing its animation.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum Gait {
+    Idle,
+    /// Units per second.
+    Walk(f32),
+    Air,
+}
+
+/// What carries over from one scene to the next, and into saved progress.
+#[derive(Clone, Debug, Default, PartialEq, serde::Serialize, serde::Deserialize)]
+#[serde(default)]
+pub struct Progress {
+    pub points: u32,
+    pub health: Option<f32>,
+    pub variables: BTreeMap<String, f32>,
 }
 
 #[derive(Clone, Copy)]
@@ -75,7 +107,29 @@ fn vector(v: Vec3) -> Vector<f32> {
     vector![v.x, v.y, v.z]
 }
 
-/// A dynamic body or the player, which moves itself and everything below it.
+/// Everything needed to continue from a checkpoint in a later session.
+#[derive(Clone, Debug, Default, serde::Serialize, serde::Deserialize)]
+#[serde(default)]
+pub struct Saved {
+    progress: Progress,
+    spawn: Option<([f32; 3], f32)>,
+    collected: Vec<(Id, Id)>,
+    defeated: Vec<(Id, Id)>,
+    hidden: Vec<(Id, Id)>,
+    moved: Vec<((Id, Id), [f32; 3])>,
+    done: Vec<usize>,
+}
+
+/// Physics scratch space. It holds no state, so a copy starts fresh.
+struct Pipeline(PhysicsPipeline);
+impl Clone for Pipeline {
+    fn clone(&self) -> Self {
+        Self(PhysicsPipeline::new())
+    }
+}
+
+/// A dynamic body, an enemy, or the player, which moves itself and everything below it.
+#[derive(Clone)]
 struct Actor {
     part: usize,
     body: RigidBodyHandle,
@@ -85,12 +139,14 @@ struct Actor {
 }
 
 /// Solid object animated by spin or motion.
+#[derive(Clone)]
 struct Platform {
     part: usize,
     body: RigidBodyHandle,
     current: Pose,
 }
 
+#[derive(Clone)]
 struct Zone {
     part: usize,
     shape: SharedShape,
@@ -99,6 +155,7 @@ struct Zone {
     occupied: bool,
 }
 
+#[derive(Clone)]
 struct Avatar {
     actor: usize,
     config: Character,
@@ -110,11 +167,14 @@ struct Avatar {
     facing: f32,
 }
 
+#[derive(Clone)]
 pub struct Goal {
     pub scene: Option<Id>,
     pub message: String,
+    pub lost: bool,
 }
 
+#[derive(Clone)]
 pub struct Simulation {
     /// Parent index and controlling actor of each evaluated part.
     parents: Vec<Option<usize>>,
@@ -123,7 +183,32 @@ pub struct Simulation {
     platforms: Vec<Platform>,
     zones: Vec<Zone>,
     avatar: Option<Avatar>,
+    /// Objects that are out of the scene: picked up, defeated, or hidden.
     collected: BTreeSet<usize>,
+    defeated: BTreeSet<usize>,
+    hidden: BTreeSet<usize>,
+    /// Identity of every part, stable while the document is edited.
+    keys: Vec<(Id, Id)>,
+    names: Vec<String>,
+    solids: Vec<(usize, ColliderHandle)>,
+    glides: BTreeMap<usize, Glide>,
+    volumes: Vec<Volume>,
+    scripts: Vec<Script>,
+    foes: Vec<Foe>,
+    happenings: Vec<(Option<usize>, Happening)>,
+    started: bool,
+    spawn: Option<Pose>,
+    pub variables: BTreeMap<String, f32>,
+    /// Current and full health, when the player has any.
+    pub health: Option<(f32, f32)>,
+    shield: f32,
+    /// Where the player died so far.
+    pub deaths: Vec<Vec3>,
+    pub cues: Vec<Cue>,
+    /// Whether something within reach can be used.
+    pub prompt: bool,
+    /// Set by checkpoints until the game stores it.
+    pub save: bool,
     lowest: f32,
     pub yaw: f32,
     pub pitch: f32,
@@ -131,7 +216,7 @@ pub struct Simulation {
     pub collectibles: usize,
     pub message: Option<String>,
     pub goal: Option<Goal>,
-    pipeline: PhysicsPipeline,
+    pipeline: Pipeline,
     parameters: IntegrationParameters,
     islands: IslandManager,
     broad_phase: DefaultBroadPhase,
@@ -142,6 +227,8 @@ pub struct Simulation {
     multibody_joints: MultibodyJointSet,
     ccd: CCDSolver,
     queries: QueryPipeline,
+    /// The next physics step would bring hidden objects back into `queries`.
+    stale_queries: bool,
 }
 
 /// Collider for triangles placed by `matrix`, which may be scaled or sheared.
@@ -193,6 +280,81 @@ fn collider(
     SharedShape::convex_hull(&points).map(|shape| (shape, Isometry::identity()))
 }
 
+/// Ground and tree trunks, in world space.
+fn land_shapes(part: &Evaluated<'_>) -> Vec<(SharedShape, Isometry<f32>)> {
+    let components = &part.item.components;
+    let mut out = Vec::new();
+    if let Some(terrain) = &components.terrain {
+        let side = terrain.resolution;
+        let points = (0..side)
+            .flat_map(|z| (0..side).map(move |x| (x, z)))
+            .map(|(x, z)| Point::from(vector(part.matrix.transform_point3(terrain.point(x, z)))))
+            .collect();
+        let faces = (0..side - 1)
+            .flat_map(|z| (0..side - 1).map(move |x| z * side + x))
+            .flat_map(|a| [[a, a + side, a + 1], [a + 1, a + side, a + side + 1]])
+            .collect();
+        if let Ok(shape) = SharedShape::trimesh(points, faces) {
+            out.push((shape, Isometry::identity()));
+        }
+    }
+    for scatter in &components.scatter {
+        let Some((radius, height)) = scatter.plant.trunk() else {
+            continue;
+        };
+        let (matrix, extent) = crate::land::footing(part);
+        for sprout in scatter.sprouts(components.terrain.as_ref(), extent) {
+            let half = height * sprout.scale * 0.5;
+            let foot = matrix.transform_point3(sprout.position);
+            let pose = Pose {
+                position: foot + Vec3::Y * half,
+                rotation: Quat::IDENTITY,
+            };
+            out.push((
+                SharedShape::cylinder(half, radius * sprout.scale),
+                pose.isometry(),
+            ));
+        }
+    }
+    out
+}
+
+/// Middle-anchored capsule standing `height` tall.
+fn character_shape(height: f32) -> SharedShape {
+    let radius = (height * 0.2).min(0.35 * height.max(1.0));
+    SharedShape::capsule_y(height * 0.5 - radius, radius)
+}
+
+/// Volume of an object for triggers and rules: its mesh or model, otherwise a
+/// unit box.
+fn zone_shape<'a>(
+    part: &Evaluated<'_>,
+    shapes: &BTreeMap<u8, Vec<[Vec3; 3]>>,
+    model: &impl Fn(Id) -> Option<&'a [[Vec3; 3]]>,
+) -> Option<(SharedShape, Isometry<f32>)> {
+    let components = &part.item.components;
+    let local = Pose::of(part.matrix).matrix().inverse() * part.matrix;
+    if let Some(player) = components.player {
+        return Some((character_shape(player.height), Isometry::identity()));
+    }
+    if let Some(enemy) = components.enemy {
+        return Some((character_shape(enemy.height), Isometry::identity()));
+    }
+    match components.mesh.map(|mesh| mesh.shape) {
+        // A plane has no volume, so give it enough to notice footsteps.
+        Some(MeshShape::Plane) => {
+            let size = local.to_scale_rotation_translation().0 * 0.5;
+            let shape = SharedShape::cuboid(size.x, 0.15, size.z);
+            Some((shape, Isometry::identity()))
+        }
+        Some(shape) => collider(Some(shape), &shapes[&(shape as u8)], local, false),
+        None => match components.model.and_then(model) {
+            Some(faces) => collider(None, faces, local, false),
+            None => collider(Some(MeshShape::Cube), &[], local, false),
+        },
+    }
+}
+
 impl Simulation {
     /// `model` returns the triangles of an imported model.
     pub fn new<'a>(parts: &[Evaluated<'_>], model: impl Fn(Id) -> Option<&'a [[Vec3; 3]]>) -> Self {
@@ -220,7 +382,18 @@ impl Simulation {
         let avatar_part = parts
             .iter()
             .position(|part| part.item.components.player.is_some());
-        let is_actor = |at: usize| Some(at) == avatar_part || kind(at) == Some(BodyKind::Dynamic);
+        let is_foe =
+            |at: usize| Some(at) != avatar_part && parts[at].item.components.enemy.is_some();
+        let is_actor = |at: usize| {
+            Some(at) == avatar_part || is_foe(at) || kind(at) == Some(BodyKind::Dynamic)
+        };
+        let names: Vec<_> = parts.iter().map(|part| part.item.name.clone()).collect();
+        let keys: Vec<_> = parts
+            .iter()
+            .map(|part| (part.owner, part.item.id))
+            .collect();
+        // Rules can slide these, so they need bodies that carry what stands on them.
+        let sliding = rules::sliding(parts, &keys, &names);
 
         let mut bodies = RigidBodySet::new();
         let mut colliders = ColliderSet::new();
@@ -228,7 +401,7 @@ impl Simulation {
         let mut actor_of = BTreeMap::new();
         for (at, part) in parts.iter().enumerate().filter(|(at, _)| is_actor(*at)) {
             let start = Pose::of(part.matrix);
-            let builder = if Some(at) == avatar_part {
+            let builder = if Some(at) == avatar_part || is_foe(at) {
                 RigidBodyBuilder::kinematic_position_based()
             } else {
                 RigidBodyBuilder::dynamic().ccd_enabled(true)
@@ -255,14 +428,19 @@ impl Simulation {
         }
         let mut lowest = f32::INFINITY;
         let mut platforms: Vec<Platform> = Vec::new();
-        let mut pieces: Vec<Vec<Collider>> = actors.iter().map(|_| Vec::new()).collect();
+        let mut solids = Vec::new();
+        let mut pieces: Vec<Vec<(usize, Collider)>> = actors.iter().map(|_| Vec::new()).collect();
         for (at, part) in parts.iter().enumerate() {
             lowest = lowest.min(part.matrix.w_axis.y);
             let components = &part.item.components;
             let ghost = chain(at).any(|at| {
                 kind(at) == Some(BodyKind::None) || parts[at].item.components.trigger.is_some()
             });
-            if ghost || owners[at].is_some_and(|actor| Some(actors[actor].part) == avatar_part) {
+            // Characters collide as capsules, whatever they look like.
+            let character = |actor: usize| {
+                Some(actors[actor].part) == avatar_part || is_foe(actors[actor].part)
+            };
+            if ghost || owners[at].is_some_and(character) {
                 continue;
             }
             let material = chain(at)
@@ -274,10 +452,20 @@ impl Simulation {
                     .map(|mesh| (Some(mesh.shape), shapes[&(mesh.shape as u8)].as_slice())),
                 components.model.and_then(&model).map(|faces| (None, faces)),
             ];
+            if owners[at].is_none() {
+                for shape in land_shapes(part) {
+                    let (shape, offset) = shape;
+                    let built = ColliderBuilder::new(shape)
+                        .position(offset)
+                        .friction(material.friction)
+                        .restitution(material.bounce);
+                    solids.push((at, colliders.insert(built)));
+                }
+            }
             for (shape, triangles) in geometry.into_iter().flatten() {
                 let moving = chain(at).any(|at| {
                     let item = &parts[at].item.components;
-                    item.spin.is_some() || item.motion.is_some()
+                    item.spin.is_some() || item.motion.is_some() || sliding.contains(&at)
                 });
                 let base = match owners[at] {
                     Some(actor) => actors[actor].start.matrix(),
@@ -295,20 +483,21 @@ impl Simulation {
                     .restitution(material.bounce)
                     .build();
                 if let Some(actor) = owners[at] {
-                    pieces[actor].push(built);
+                    pieces[actor].push((at, built));
                 } else if moving {
                     let current = Pose::of(part.matrix);
                     let body = bodies.insert(
                         RigidBodyBuilder::kinematic_position_based().position(current.isometry()),
                     );
-                    colliders.insert_with_parent(built, body, &mut bodies);
+                    let handle = colliders.insert_with_parent(built, body, &mut bodies);
+                    solids.push((at, handle));
                     platforms.push(Platform {
                         part: at,
                         body,
                         current,
                     });
                 } else {
-                    colliders.insert(built);
+                    solids.push((at, colliders.insert(built)));
                 }
             }
         }
@@ -319,22 +508,23 @@ impl Simulation {
                 .components
                 .body
                 .map_or(1.0, |b| b.mass);
-            for mut piece in pieces {
+            for (at, mut piece) in pieces {
                 piece.set_mass(mass / count);
-                colliders.insert_with_parent(piece, actor.body, &mut bodies);
+                let handle = colliders.insert_with_parent(piece, actor.body, &mut bodies);
+                solids.push((at, handle));
             }
         }
 
         let avatar = avatar_part.map(|at| {
             let config = parts[at].item.components.player.expect("avatar part");
             let actor = actor_of[&at];
-            let radius = (config.height * 0.2).min(0.35 * config.height.max(1.0));
-            let shape = SharedShape::capsule_y(config.height * 0.5 - radius, radius);
-            colliders.insert_with_parent(
+            let shape = character_shape(config.height);
+            let handle = colliders.insert_with_parent(
                 ColliderBuilder::new(shape.clone()).friction(0.0),
                 actors[actor].body,
                 &mut bodies,
             );
+            solids.push((at, handle));
             let forward = actors[actor].start.rotation * Vec3::NEG_Z;
             Avatar {
                 actor,
@@ -348,6 +538,23 @@ impl Simulation {
             }
         });
 
+        let foes: Vec<Foe> = (0..parts.len())
+            .filter(|&at| is_foe(at))
+            .map(|at| {
+                let foe = Foe::new(actor_of[&at], &parts[at]);
+                let handle = colliders.insert_with_parent(
+                    ColliderBuilder::new(foe.shape.clone()).friction(0.0),
+                    actors[foe.actor].body,
+                    &mut bodies,
+                );
+                solids.push((at, handle));
+                foe
+            })
+            .collect();
+        let health = avatar_part
+            .and_then(|at| parts[at].item.components.health)
+            .map(|health| (health.max, health.max));
+
         let mut zones = Vec::new();
         let mut collectibles = 0;
         for (at, part) in parts.iter().enumerate() {
@@ -355,24 +562,7 @@ impl Simulation {
                 continue;
             };
             collectibles += usize::from(trigger.action == TriggerAction::Collect);
-            let (shape, triangles) = part
-                .item
-                .components
-                .mesh
-                .map_or((MeshShape::Cube, None), |mesh| {
-                    (mesh.shape, Some(shapes[&(mesh.shape as u8)].as_slice()))
-                });
-            let local = Pose::of(part.matrix).matrix().inverse() * part.matrix;
-            // A plane has no volume, so give it enough to notice footsteps.
-            let shape = if shape == MeshShape::Plane {
-                let size = local.to_scale_rotation_translation().0 * 0.5;
-                Some((
-                    SharedShape::cuboid(size.x, 0.15, size.z),
-                    Isometry::identity(),
-                ))
-            } else {
-                collider(Some(shape), triangles.unwrap_or_default(), local, false)
-            };
+            let shape = zone_shape(part, &shapes, &model);
             if let Some((shape, offset)) = shape {
                 zones.push(Zone {
                     part: at,
@@ -382,6 +572,8 @@ impl Simulation {
                 });
             }
         }
+
+        let (scripts, volumes) = rules::scripts(parts, |part| zone_shape(part, &shapes, &model));
 
         let mut simulation = Self {
             parents,
@@ -401,7 +593,29 @@ impl Simulation {
             collectibles,
             message: None,
             goal: None,
-            pipeline: PhysicsPipeline::new(),
+            defeated: BTreeSet::new(),
+            hidden: BTreeSet::new(),
+            keys: parts
+                .iter()
+                .map(|part| (part.owner, part.item.id))
+                .collect(),
+            names,
+            solids,
+            glides: BTreeMap::new(),
+            volumes,
+            scripts,
+            foes,
+            happenings: Vec::new(),
+            started: false,
+            spawn: None,
+            variables: BTreeMap::new(),
+            health,
+            shield: 0.0,
+            deaths: Vec::new(),
+            cues: Vec::new(),
+            prompt: false,
+            save: false,
+            pipeline: Pipeline(PhysicsPipeline::new()),
             parameters: IntegrationParameters::default(),
             islands: IslandManager::new(),
             broad_phase: DefaultBroadPhase::new(),
@@ -412,6 +626,7 @@ impl Simulation {
             multibody_joints: MultibodyJointSet::new(),
             ccd: CCDSolver::new(),
             queries: QueryPipeline::new(),
+            stale_queries: false,
         };
         simulation.queries.update(&simulation.colliders);
         simulation
@@ -429,6 +644,22 @@ impl Simulation {
         self.collected.len()
     }
 
+    pub fn progress(&self) -> Progress {
+        Progress {
+            points: self.points,
+            health: self.health.map(|(now, _)| now),
+            variables: self.variables.clone(),
+        }
+    }
+
+    pub fn restore(&mut self, progress: Progress) {
+        self.points = progress.points;
+        self.variables = progress.variables;
+        if let (Some((now, max)), Some(saved)) = (&mut self.health, progress.health) {
+            *now = saved.clamp(0.1, *max);
+        }
+    }
+
     /// Player position and whether it stands on something.
     pub fn player(&self) -> Option<(Vec3, bool)> {
         self.avatar
@@ -444,6 +675,8 @@ impl Simulation {
     /// Advance one fixed step. `parts` holds the authored pose of every object
     /// at the end of the step, in the order given to `new`.
     pub fn step(&mut self, dt: f32, parts: &[Evaluated<'_>], controls: Controls) {
+        self.advance_glides(dt);
+        let parts = &*self.slide(parts);
         for actor in &mut self.actors {
             actor.previous = actor.current;
         }
@@ -455,7 +688,7 @@ impl Simulation {
             self.bodies[platform.body].set_next_kinematic_position(next.isometry());
         }
         self.parameters.dt = dt;
-        self.pipeline.step(
+        self.pipeline.0.step(
             &vector![0.0, -GRAVITY, 0.0],
             &self.parameters,
             &mut self.islands,
@@ -470,6 +703,9 @@ impl Simulation {
             &(),
             &(),
         );
+        if std::mem::take(&mut self.stale_queries) {
+            self.queries.update(&self.colliders);
+        }
         let player = self.avatar.as_ref().map(|avatar| avatar.actor);
         for (at, actor) in self.actors.iter_mut().enumerate() {
             if Some(at) != player {
@@ -478,7 +714,9 @@ impl Simulation {
         }
         // The player moves last, against platforms already in their new places.
         self.move_player(dt, controls, &carried);
+        self.move_foes(dt);
         self.run_triggers(parts);
+        self.run_rules(dt, parts, controls.interact);
         for at in 0..self.actors.len() {
             if self.actors[at].current.position.y < self.lowest - FALL_LIMIT {
                 if self
@@ -486,7 +724,7 @@ impl Simulation {
                     .as_ref()
                     .is_some_and(|avatar| avatar.actor == at)
                 {
-                    self.respawn(at);
+                    self.die();
                 } else {
                     // Out of sight for good; stop spending time on it.
                     self.bodies[self.actors[at].body].set_enabled(false);
@@ -529,6 +767,10 @@ impl Simulation {
         let mut vertical = avatar.velocity.y - PLAYER_GRAVITY * dt;
         if avatar.since_jump <= JUMP_GRACE && avatar.since_ground <= JUMP_GRACE {
             vertical = (2.0 * PLAYER_GRAVITY * avatar.config.jump).sqrt();
+            self.cues.push(Cue {
+                sound: SoundKind::Jump,
+                at: None,
+            });
             avatar.since_jump = f32::INFINITY;
             avatar.since_ground = f32::INFINITY;
         }
@@ -634,7 +876,7 @@ impl Simulation {
                 .trigger
                 .clone()
                 .unwrap_or_default();
-            if self.is_collected(at) {
+            if self.is_gone(at) {
                 continue;
             }
             let pose = Pose::of(self.place(at, parts, 1.0)).isometry() * self.zones[zone].offset;
@@ -673,18 +915,29 @@ impl Simulation {
             TriggerAction::Collect if player => {
                 self.collected.insert(at);
                 self.points = self.points.saturating_add(trigger.points);
+                self.cue(SoundKind::Coin, None);
             }
             TriggerAction::Goal if player => {
                 if self.goal.is_none() && entered {
                     self.goal = Some(Goal {
                         scene: trigger.scene,
                         message: trigger.message.clone(),
+                        lost: false,
                     });
+                    self.cue(SoundKind::Win, None);
                 }
                 return;
             }
+            TriggerAction::Respawn if player => {
+                self.cue(SoundKind::Hurt, None);
+                self.die();
+            }
             TriggerAction::Respawn => self.respawn(actor),
             TriggerAction::Launch => {
+                if entered || !player {
+                    let at = self.actors[actor].current.position;
+                    self.cue(SoundKind::Launch, Some(at));
+                }
                 if let Some(avatar) = self.avatar.as_mut().filter(|_| player) {
                     avatar.velocity.y = (2.0 * PLAYER_GRAVITY * trigger.height).sqrt();
                     avatar.grounded = false;
@@ -703,21 +956,40 @@ impl Simulation {
     }
 
     fn respawn(&mut self, at: usize) {
+        let is_player = self
+            .avatar
+            .as_ref()
+            .is_some_and(|avatar| avatar.actor == at);
         let actor = &mut self.actors[at];
+        let start = self.spawn.filter(|_| is_player).unwrap_or(actor.start);
         let body = &mut self.bodies[actor.body];
-        body.set_position(actor.start.isometry(), true);
+        body.set_position(start.isometry(), true);
         body.set_linvel(Vector::zeros(), true);
         body.set_angvel(Vector::zeros(), true);
-        (actor.previous, actor.current) = (actor.start, actor.start);
+        (actor.previous, actor.current) = (start, start);
         if let Some(avatar) = self.avatar.as_mut().filter(|avatar| avatar.actor == at) {
             avatar.velocity = Vec3::ZERO;
             avatar.grounded = false;
         }
     }
 
-    fn is_collected(&self, at: usize) -> bool {
-        std::iter::successors(Some(at), |&at| self.parents[at])
-            .any(|at| self.collected.contains(&at))
+    /// Whether a part, or something it belongs to, is out of the scene.
+    pub(crate) fn is_gone(&self, at: usize) -> bool {
+        std::iter::successors(Some(at), |&at| self.parents[at]).any(|at| {
+            self.collected.contains(&at) || self.defeated.contains(&at) || self.hidden.contains(&at)
+        })
+    }
+
+    /// How many one-time rules have run.
+    pub fn used_up(&self) -> usize {
+        self.scripts.iter().filter(|script| script.done).count()
+    }
+
+    /// Whether a part's one-time rule has run, such as an opened gate's.
+    pub fn is_used_up(&self, part: usize) -> bool {
+        self.scripts
+            .iter()
+            .any(|script| script.done && script.part == part)
     }
 
     /// World matrix of a part, `alpha` of the way through the latest step.
@@ -731,6 +1003,9 @@ impl Simulation {
 
     /// Moves the parts to their simulated places and removes hidden ones.
     pub fn apply(&self, parts: &mut Vec<Evaluated<'_>>, alpha: f32) {
+        if let Cow::Owned(moved) = self.slide(parts) {
+            *parts = moved;
+        }
         let placed: Vec<_> = (0..parts.len())
             .map(|at| self.place(at, parts, alpha))
             .collect();
@@ -745,7 +1020,7 @@ impl Simulation {
             let own_body = hidden.is_some()
                 && self.owners[at] == hidden
                 && (part.item.components.mesh.is_some() || part.item.components.model.is_some());
-            let keep = !own_body && !self.is_collected(at);
+            let keep = !own_body && !self.is_gone(at);
             at += 1;
             keep
         });
@@ -775,13 +1050,13 @@ impl Simulation {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
     use aurora_project::Project;
 
-    const STEP: f32 = 1.0 / 60.0;
+    pub const STEP: f32 = 1.0 / 60.0;
 
-    fn scene(entities: &str) -> Project {
+    pub fn scene(entities: &str) -> Project {
         let project = format!(
             r#"{{"version":2,"name":"Test","startup":1,"next_id":100,"prefabs":[],
             "scenes":[{{"id":1,"name":"Main","entities":[{entities}]}}]}}"#
@@ -789,24 +1064,30 @@ mod tests {
         Project::parse(&project).unwrap()
     }
 
-    fn entity(id: u32, parent: &str, position: [f32; 3], scale: [f32; 3], parts: &str) -> String {
+    pub fn entity(
+        id: u32,
+        parent: &str,
+        position: [f32; 3],
+        scale: [f32; 3],
+        parts: &str,
+    ) -> String {
         format!(
             r#"{{"id":{id},"name":"Object {id}","parent":{parent},"transform":{{"position":{position:?},
             "rotation":[0,0,0],"scale":{scale:?}}},"components":{{{parts}}}}}"#
         )
     }
 
-    const CUBE: &str =
+    pub const CUBE: &str =
         r#""mesh":{"shape":"cube","color":[1,1,1],"roughness":0.5,"metallic":0,"emission":0}"#;
 
-    struct Run {
-        project: Project,
-        simulation: Simulation,
-        time: f32,
+    pub struct Run {
+        pub project: Project,
+        pub simulation: Simulation,
+        pub time: f32,
     }
 
     impl Run {
-        fn new(entities: &[String]) -> Self {
+        pub fn new(entities: &[String]) -> Self {
             let project = scene(&entities.join(","));
             let simulation = Simulation::new(&Self::parts(&project, 0.0), |_| None);
             Self {
@@ -815,18 +1096,18 @@ mod tests {
                 time: 0.0,
             }
         }
-        fn parts(project: &Project, time: f32) -> Vec<Evaluated<'_>> {
+        pub fn parts(project: &Project, time: f32) -> Vec<Evaluated<'_>> {
             let scene = &project.scenes[0];
             project.evaluate(scene, &scene.world_transforms(time, None), time)
         }
-        fn step(&mut self, seconds: f32, controls: Controls) {
+        pub fn step(&mut self, seconds: f32, controls: Controls) {
             for _ in 0..(seconds / STEP).round() as u32 {
                 self.time += STEP;
                 let parts = Self::parts(&self.project, self.time);
                 self.simulation.step(STEP, &parts, controls);
             }
         }
-        fn place(&self, id: Id) -> Option<Vec3> {
+        pub fn place(&self, id: Id) -> Option<Vec3> {
             let mut parts = Self::parts(&self.project, self.time);
             self.simulation.apply(&mut parts, 1.0);
             parts
@@ -834,23 +1115,23 @@ mod tests {
                 .find(|part| part.item.id == id)
                 .map(|part| part.matrix.w_axis.truncate())
         }
-        fn player(&self) -> Vec3 {
+        pub fn player(&self) -> Vec3 {
             self.simulation.player().unwrap().0
         }
     }
 
-    fn ground() -> String {
+    pub fn ground() -> String {
         entity(1 + 1, "null", [0.0, -0.5, 0.0], [40.0, 1.0, 40.0], CUBE)
     }
 
-    fn hero(position: [f32; 3]) -> String {
+    pub fn hero(position: [f32; 3]) -> String {
         entity(3, "null", position, [1.0; 3], r#""player":{}"#)
     }
 
-    fn forward() -> Controls {
+    pub fn forward() -> Controls {
         Controls {
             walk: Vec2::Y,
-            jump: false,
+            ..Controls::default()
         }
     }
 

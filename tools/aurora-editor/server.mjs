@@ -1,5 +1,6 @@
 import { AgentRelay } from "./agent.mjs";
 import { archiveDirectory, flatNativePlayer } from "./packaging.mjs";
+import { singlePage } from "./page.mjs";
 import { spawn } from "node:child_process";
 import { createReadStream } from "node:fs";
 import { access, chmod, copyFile, cp, mkdir, mkdtemp, rm, stat, writeFile } from "node:fs/promises";
@@ -112,6 +113,12 @@ async function exportProject(request, response, mode) {
     if (!data || data.length !== length) { fail(response, 400, "Incomplete project."); return; }
     try { await execute(player, ["--verify"], { input: data }); }
     catch (error) { fail(response, 422, error.message); return; }
+    if (mode === "page") {
+      const page = Buffer.from(await singlePage(join(dist, "player"), data));
+      response.writeHead(200, { "Content-Type": "application/octet-stream", "Content-Length": page.length,
+        "Content-Disposition": 'attachment; filename="aurora-game.html"', "Cache-Control": "no-store" }).end(page);
+      return;
+    }
     directory = await mkdtemp(join(tmpdir(), "aurora-export-"));
     const archive = await bundle(mode, data, directory);
     response.writeHead(200, { "Content-Type": "application/zip", "Content-Length": (await stat(archive)).size,
@@ -164,7 +171,7 @@ async function handle(request, response) {
   response.setHeader("X-Content-Type-Options", "nosniff");
   if (request.headers.host !== authority) { fail(response, 403, "Use the editor's loopback address."); return; }
   const path = decodeURIComponent(new URL(request.url, origin).pathname);
-  if (request.method === "POST" && ["/api/export/web", "/api/export/native"].includes(path)) {
+  if (request.method === "POST" && ["/api/export/web", "/api/export/native", "/api/export/page"].includes(path)) {
     await exportProject(request, response, path.split("/").at(-1));
     return;
   }

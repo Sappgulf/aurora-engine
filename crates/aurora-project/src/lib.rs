@@ -1,8 +1,15 @@
 //! Versioned scene authoring documents shared by Aurora's editor and player.
 
 mod editor;
+mod gameplay;
+mod terrain;
 
 pub use editor::{Command, Editor, NodeSpec};
+pub use gameplay::{
+    Action, Animator, Comparison, Condition, Enemy, Event, Health, Rule, Sound, SoundKind,
+};
+
+pub use terrain::{Brush, Ground, Plant, Scatter, Sprout, Stroke, Terrain, MAX_SCATTER};
 
 use glam::{EulerRot, Mat4, Quat, Vec3};
 use serde::{Deserialize, Serialize};
@@ -12,7 +19,8 @@ use std::sync::Arc;
 pub const VERSION: u32 = 2;
 pub const MAX_FILE_BYTES: usize = 32 * 1024 * 1024;
 pub const MAX_MODEL_BYTES: usize = 16 * 1024 * 1024;
-const MAX_ENTITIES: usize = 512;
+pub const MAX_SOUND_BYTES: usize = 8 * 1024 * 1024;
+const MAX_ENTITIES: usize = 2048;
 /// Most particles one emitter keeps alive.
 pub const MAX_PARTICLES: usize = 500;
 const MAX_COLLECTIONS: usize = 32;
@@ -33,6 +41,9 @@ pub struct Project {
     pub prefabs: Vec<Prefab>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub assets: Vec<ModelAsset>,
+    /// Imported sound files.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub sounds: Vec<ModelAsset>,
     #[serde(default)]
     pub ray_traced_shadows: bool,
     /// Optional spatial edge smoothing. Existing version-2 files retain their
@@ -70,6 +81,12 @@ pub struct Environment {
     pub bloom: f32,
     /// Exponential density per world unit.
     pub fog: f32,
+    /// Darkening where surfaces meet.
+    pub occlusion: f32,
+    /// Mirror nearby objects in smooth surfaces.
+    pub reflections: bool,
+    /// How much of the sky is covered, 0..=1.
+    pub clouds: f32,
 }
 
 impl Default for Environment {
@@ -82,6 +99,9 @@ impl Default for Environment {
             exposure: 1.1,
             bloom: 0.4,
             fog: 0.0,
+            occlusion: 0.7,
+            reflections: true,
+            clouds: 0.45,
         }
     }
 }
@@ -94,6 +114,8 @@ impl Environment {
             || !(0.1..=8.0).contains(&self.exposure)
             || !(0.0..=3.0).contains(&self.bloom)
             || !(0.0..=0.5).contains(&self.fog)
+            || !(0.0..=2.0).contains(&self.occlusion)
+            || !(0.0..=1.0).contains(&self.clouds)
         {
             return Err("Scene environment is out of range".into());
         }
@@ -200,6 +222,20 @@ pub struct Components {
     pub trigger: Option<Trigger>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub particles: Option<Particles>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub rules: Vec<Rule>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub health: Option<Health>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub enemy: Option<Enemy>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub sound: Option<Sound>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub animator: Option<Animator>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub terrain: Option<Terrain>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub scatter: Vec<Scatter>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -225,6 +261,29 @@ pub struct Mesh {
     pub roughness: f32,
     pub metallic: f32,
     pub emission: f32,
+    #[serde(default, skip_serializing_if = "Surface::is_plain")]
+    pub surface: Surface,
+}
+
+/// Built-in material detail, sized in world units so it never stretches.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Surface {
+    #[default]
+    Plain,
+    Bricks,
+    Planks,
+    Tiles,
+    Stone,
+    Metal,
+    Grass,
+    Checker,
+}
+
+impl Surface {
+    fn is_plain(&self) -> bool {
+        *self == Self::Plain
+    }
 }
 
 impl Default for Mesh {
@@ -235,6 +294,7 @@ impl Default for Mesh {
             roughness: 0.62,
             metallic: 0.1,
             emission: 0.0,
+            surface: Surface::Plain,
         }
     }
 }
@@ -281,13 +341,20 @@ impl Default for Spin {
     }
 }
 
-/// Local light with a smooth falloff reaching zero at `range`. No shadows.
+/// Local light with a smooth falloff reaching zero at `range`.
 #[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct PointLight {
     pub color: [f32; 3],
     pub intensity: f32,
     pub range: f32,
+    /// The nearest few shadowed lights cast real shadows.
+    #[serde(default = "enabled")]
+    pub shadows: bool,
+}
+
+fn enabled() -> bool {
+    true
 }
 
 impl Default for PointLight {
@@ -296,6 +363,7 @@ impl Default for PointLight {
             color: [1.0, 0.78, 0.52],
             intensity: 12.0,
             range: 8.0,
+            shadows: true,
         }
     }
 }
@@ -441,6 +509,7 @@ impl Default for Trigger {
 #[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(default, deny_unknown_fields)]
 pub struct Particles {
+    pub look: ParticleLook,
     pub color: [f32; 3],
     pub glow: f32,
     /// Particles per second.
@@ -455,9 +524,22 @@ pub struct Particles {
     pub gravity: f32,
 }
 
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ParticleLook {
+    /// Soft points of light.
+    #[default]
+    Glow,
+    /// Licking flames that cool and shrink.
+    Fire,
+    /// Puffs that grow and fade, darkening what is behind them.
+    Smoke,
+}
+
 impl Default for Particles {
     fn default() -> Self {
         Self {
+            look: ParticleLook::Glow,
             color: [1.0, 0.55, 0.2],
             glow: 3.0,
             rate: 40.0,
@@ -478,6 +560,10 @@ pub struct Particle {
     /// Extra world-space drop due to gravity.
     pub drop: f32,
     pub size: f32,
+    /// Share of its lifetime that has passed, 0..1.
+    pub life: f32,
+    /// Random value in 0..1.
+    pub seed: f32,
 }
 
 impl Particles {
@@ -511,6 +597,8 @@ impl Particles {
                     * age,
                 drop: 0.5 * self.gravity * age * age,
                 size: self.size * (life * 8.0).min(1.0) * (1.0 - life),
+                life,
+                seed: random(),
             }
         })
     }
@@ -574,6 +662,17 @@ impl Project {
             }
             asset_bytes += asset.data.len();
         }
+        if self.sounds.len() > MAX_COLLECTIONS {
+            return Err("Project supports up to 32 sound files".to_owned());
+        }
+        for sound in &self.sounds {
+            claim_id(&mut ids, sound.id)?;
+            valid_name(&sound.name)?;
+            if sound.data.is_empty() || sound.data.len() > MAX_SOUND_BYTES.div_ceil(3) * 4 {
+                return Err("A sound file must be up to 8 MiB".to_owned());
+            }
+            asset_bytes += sound.data.len();
+        }
         if asset_bytes > 27 * 1024 * 1024 {
             return Err("Imported assets exceed the project payload budget".to_owned());
         }
@@ -595,7 +694,7 @@ impl Project {
                 }
             }
             if expanded > 8 * MAX_ENTITIES {
-                return Err("Expanded scene exceeds 4096 objects".into());
+                return Err("Expanded scene exceeds 16384 objects".into());
             }
         }
         for prefab in &self.prefabs {
@@ -639,6 +738,11 @@ impl Project {
         if let Some(id) = entity.components.model {
             if !self.assets.iter().any(|asset| asset.id == id) {
                 return Err(format!("Missing model asset {id}"));
+            }
+        }
+        if let Some(id) = entity.components.sound.and_then(|sound| sound.file) {
+            if !self.sounds.iter().any(|sound| sound.id == id) {
+                return Err(format!("Missing sound file {id}"));
             }
         }
         Ok(())
@@ -688,6 +792,7 @@ impl Project {
             }],
             prefabs: Vec::new(),
             assets: Vec::new(),
+            sounds: Vec::new(),
             ray_traced_shadows: false,
             spatial_antialiasing: false,
             render_scale: 1.0,
@@ -881,6 +986,29 @@ fn validate_components(components: &Components) -> Result<(), String> {
             || !(0.0..=1.0).contains(&motion.phase)
     }) {
         return Err("Motion is out of range".to_owned());
+    }
+    gameplay::validate_rules(&components.rules)?;
+    if let Some(terrain) = &components.terrain {
+        terrain.validate()?;
+    }
+    if components.scatter.len() > 8 || components.scatter.iter().any(|layer| !layer.valid()) {
+        return Err("Scatter is out of range, or has more than 8 layers".to_owned());
+    }
+    if components.health.is_some_and(|health| !health.valid()) {
+        return Err("Health is out of range".to_owned());
+    }
+    if components.enemy.is_some_and(|enemy| !enemy.valid()) {
+        return Err("Enemy is out of range".to_owned());
+    }
+    if components.sound.is_some_and(|sound| !sound.valid()) {
+        return Err("Sound is out of range".to_owned());
+    }
+    if components
+        .animator
+        .as_ref()
+        .is_some_and(|animator| !animator.valid())
+    {
+        return Err("Animator is out of range".to_owned());
     }
     if components.body.is_some_and(|body| {
         !(0.01..=10_000.0).contains(&body.mass)

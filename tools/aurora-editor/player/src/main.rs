@@ -1,17 +1,25 @@
 //! Runs authored Aurora scenes on native and WebGPU. The editor uses this
 //! same player with an authoring session and input overlays enabled.
+mod anim;
+mod bots;
+mod brush;
+mod land;
 mod models;
+mod play;
 mod simulation;
+mod sounds;
 mod viewport;
 
 use aurora_engine::{
-    run, Camera3D, Color, FrameCtx, Game, Input, Material3D, PadButton, PointLight3D, Renderer,
+    run, screen_space::ScreenEffects, Camera3D, Color, FrameCtx, Game, Input, Material3D,
+    MeshDraw3D, PadButton, PointLight3D, Renderer,
 };
 use aurora_project::{
-    Camera, Command, Components, Editor, Environment, Evaluated, Id, NodeSpec, Project, Scene,
-    Transform,
+    Animator, Camera, Command, Components, Editor, Environment, Evaluated, Id, NodeSpec, Project,
+    Scene, Transform,
 };
 use glam::{EulerRot, Mat3, Mat4, Quat, Vec2, Vec3};
+use play::{Play, Stage};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use simulation::{Controls, Simulation};
@@ -23,6 +31,7 @@ use winit::{
 };
 
 const EXAMPLE: &str = include_str!("../signal-station.json");
+const EXPLORER: &[u8] = include_bytes!("../explorer.glb");
 const PLAYGROUND: &str = include_str!("../playground.json");
 
 /// Just short of vertical, where the orbit camera would lose its up vector.
@@ -44,6 +53,13 @@ struct Snapping {
     movement: f32,
     rotation: f32,
     scaling: f32,
+    /// Pull moved objects flush against their neighbors.
+    #[serde(default = "yes")]
+    faces: bool,
+}
+
+fn yes() -> bool {
+    true
 }
 
 impl Default for Snapping {
@@ -53,6 +69,7 @@ impl Default for Snapping {
             movement: 0.5,
             rotation: 15.0,
             scaling: 0.1,
+            faces: true,
         }
     }
 }
@@ -83,39 +100,6 @@ impl Snapping {
     }
 }
 
-/// Input an agent queued for the player, held for `seconds`.
-#[derive(Clone, Copy, Debug, Default, Deserialize)]
-#[serde(default, deny_unknown_fields)]
-struct Drive {
-    /// Right and forward, each -1..=1.
-    walk: [f32; 2],
-    jump: bool,
-    /// Degrees turned over the whole step. Positive turns right and looks up.
-    turn: [f32; 2],
-    seconds: f32,
-}
-
-/// Everything that exists only while playing.
-#[derive(Default)]
-struct Play {
-    simulation: Option<Simulation>,
-    /// Scene reached through a goal, when it is not the edited one.
-    scene: Option<Id>,
-    /// Points from scenes already finished.
-    banked: u32,
-    script: VecDeque<Drive>,
-    toast: Option<(String, f32)>,
-    finished: Option<String>,
-    seconds: f32,
-}
-
-impl Play {
-    fn score(&self) -> u32 {
-        self.banked
-            .saturating_add(self.simulation.as_ref().map_or(0, |sim| sim.points))
-    }
-}
-
 /// The scene on screen: the edited one, unless Play has moved on.
 fn shown_scene(editor: &Editor, play: Option<Id>) -> &Scene {
     play.and_then(|id| editor.project().scene(id))
@@ -124,14 +108,15 @@ fn shown_scene(editor: &Editor, play: Option<Id>) -> &Scene {
 
 const MAX_SCENE_PARTICLES: usize = 1500;
 /// Half the width of the shadowed region around the view.
-const SHADOW_EXTENT: f32 = 16.0;
-const TOAST_SECONDS: f32 = 2.5;
-
+const SHADOW_EXTENT: f32 = 13.0;
+/// Light strength in project files to the renderer's scale.
+const SUN_GAIN: f32 = 1.9;
 struct Player {
     editor: Editor,
     authoring: bool,
     playing: bool,
     time: f32,
+    pace: Pace,
     yaw: f32,
     pitch: f32,
     distance: f32,
@@ -154,6 +139,18 @@ struct Player {
     /// Grid, gizmo, and markers. Turned off for clean captures.
     overlays: bool,
     play: Play,
+    bots: Option<bots::Bots>,
+    sounds: aurora_engine::soundscape::Soundscape,
+    animations: anim::Animations,
+    muted: bool,
+    /// Whether the title can offer to continue.
+    saved: bool,
+    view_size: Vec2,
+    land: land::Land,
+    /// Terrain tool, while one is picked.
+    brush: Option<brush::Tool>,
+    sculpting: Option<brush::Sculpting>,
+    pointer: Vec2,
     /// Outcome of the latest correlated agent request.
     agent: Value,
     #[cfg(target_arch = "wasm32")]
@@ -167,11 +164,12 @@ impl Player {
             let selected = editor.scene().entities.first().map(|item| item.id);
             editor.select(selected).expect("selection from scene");
         }
-        Self {
+        let mut player = Self {
             editor,
             authoring,
             playing: !authoring,
             time: 0.0,
+            pace: Pace::default(),
             yaw: 0.60,
             pitch: 0.40,
             distance: 12.6,
@@ -193,10 +191,22 @@ impl Player {
             antialiasing_active: false,
             overlays: true,
             play: Play::default(),
+            bots: None,
+            sounds: aurora_engine::soundscape::Soundscape::default(),
+            animations: anim::Animations::default(),
+            muted: false,
+            saved: false,
+            view_size: Vec2::ONE,
+            land: land::Land::default(),
+            brush: None,
+            sculpting: None,
+            pointer: Vec2::ZERO,
             agent: Value::Null,
             #[cfg(target_arch = "wasm32")]
             published_revision: None,
-        }
+        };
+        player.open_title();
+        player
     }
 
     fn camera(&self, size: Vec2, evaluated: &[Evaluated<'_>]) -> Camera3D {
@@ -236,13 +246,18 @@ impl Player {
                 let project = match action {
                     "load" => Project::parse(args.as_str().ok_or("Project text is missing")?)?,
                     "sample" => Project::parse(EXAMPLE)?,
-                    "playground" => Project::parse(PLAYGROUND)?,
+                    "playground" => {
+                        // The sample shares the built-in character's model.
+                        let model = base64::encode(EXPLORER);
+                        Project::parse(&PLAYGROUND.replace("$explorer", &model))?
+                    }
                     _ => Project::blank(),
                 };
                 models::validate_project(&project)?;
                 self.editor.open(project)?;
                 self.model_revision = None;
                 self.reset_play();
+                self.open_title();
                 if self.authoring {
                     let first = self.editor.scene().entities.first().map(|entity| entity.id);
                     self.editor.select(first)?;
@@ -266,13 +281,27 @@ impl Player {
                 return Ok(());
             }
             "drive" => return self.queue_drive(args),
+            "bots" if self.authoring => return self.command_bots(args),
             "restart" if self.playing => {
                 self.reset_play();
                 return Ok(());
             }
             "noop" => return Ok(()),
-            _ if !self.authoring || self.playing => {
-                return Err("Stop play mode before editing".into())
+            _ if !self.authoring => return Err("This is a scene player".into()),
+            // Objects can be edited mid-game, but the game stays in its scene.
+            "scene" | "prefab" | "camera_from_view" | "reveal" if self.playing => {
+                return Err("Stop play mode first".into())
+            }
+            "edit" if self.playing && !editable_in_play(args) => {
+                return Err("Stop play mode before changing scenes".into())
+            }
+            "batch"
+                if self.playing
+                    && !args
+                        .as_array()
+                        .is_some_and(|all| all.iter().all(editable_in_play)) =>
+            {
+                return Err("Stop play mode before changing scenes".into())
             }
             _ => {}
         }
@@ -281,10 +310,22 @@ impl Player {
             "import" => {
                 let name = args["name"].as_str().ok_or("Model name is missing")?;
                 let data = args["data"].as_str().ok_or("Model data is missing")?;
-                models::validate(data)?;
-                self.editor.import_model(name.to_owned(), data.into())?;
+                let clips = models::validate(data)?;
+                let components = Components {
+                    animator: (!clips.is_empty()).then(Animator::default),
+                    ..Components::default()
+                };
+                self.editor
+                    .import_model(name.to_owned(), data.into(), components)?;
                 self.frame_import = true;
                 Ok(())
+            }
+            "add_character" => self.add_character(args),
+            "import_sound" => {
+                let name = args["name"].as_str().ok_or("Sound name is missing")?;
+                let data = args["data"].as_str().ok_or("Sound data is missing")?;
+                models::validate_sound(data)?;
+                self.editor.import_sound(name.to_owned(), data.into())
             }
             "reimport" => {
                 let id: Id =
@@ -338,6 +379,14 @@ impl Player {
                 self.target = Vec3::new(0.0, 1.48, 0.0);
                 Ok(())
             }
+            "brush" => {
+                self.brush = serde_json::from_value::<Option<brush::Tool>>(args.clone())
+                    .map_err(|error| error.to_string())?
+                    .map(brush::Tool::validate)
+                    .transpose()?;
+                Ok(())
+            }
+            "drop" => self.drop_to_ground(),
             "undo" => {
                 self.editor.undo();
                 Ok(())
@@ -352,33 +401,6 @@ impl Player {
             }
             _ => Err("Unknown editor action".into()),
         }
-    }
-
-    fn queue_drive(&mut self, args: &Value) -> Result<(), String> {
-        let steps: Vec<Drive> =
-            serde_json::from_value(args.clone()).map_err(|error| error.to_string())?;
-        if !self.playing {
-            return Err("Start Play first".into());
-        }
-        let has_player = shown_scene(&self.editor, self.play.scene)
-            .entities
-            .iter()
-            .any(|item| item.components.player.is_some());
-        if !has_player {
-            return Err("The scene has no object with a player component".into());
-        }
-        let valid = steps.len() <= 64
-            && steps.iter().all(|step| {
-                (0.0..=20.0).contains(&step.seconds)
-                    && step.walk.iter().all(|v| (-1.0..=1.0).contains(v))
-                    && step.turn.iter().all(|v| (-720.0..=720.0).contains(v))
-            })
-            && steps.iter().map(|step| step.seconds).sum::<f32>() <= 30.0;
-        if !valid {
-            return Err("Input is out of range: up to 64 steps and 30 seconds in total".into());
-        }
-        self.play.script = steps.into();
-        Ok(())
     }
 
     fn set_view(&mut self, args: &Value) -> Result<(), String> {
@@ -403,6 +425,64 @@ impl Player {
         self.pitch = pitch.clamp(-MAX_PITCH, MAX_PITCH);
         self.distance = distance.clamp(1.0, 75.0);
         Ok(())
+    }
+
+    /// Place the built-in explorer, importing its model on first use.
+    fn add_character(&mut self, args: &Value) -> Result<(), String> {
+        #[derive(Deserialize)]
+        #[serde(deny_unknown_fields)]
+        struct Request {
+            name: String,
+            position: Option<[f32; 3]>,
+            components: Components,
+        }
+        let request: Request =
+            serde_json::from_value(args.clone()).map_err(|error| error.to_string())?;
+        let data = base64::encode(EXPLORER);
+        let known = self
+            .editor
+            .project()
+            .assets
+            .iter()
+            .find(|asset| *asset.data == *data)
+            .map(|asset| asset.id);
+        let mut commands = Vec::new();
+        let mut components = request.components;
+        components.animator.get_or_insert_with(Animator::default);
+        if let Some(id) = known {
+            components.model = Some(id);
+            commands.push(Command::AddTree {
+                parent: None,
+                nodes: vec![NodeSpec {
+                    name: request.name,
+                    transform: Transform {
+                        position: request.position.unwrap_or([0.0, 0.92, 0.0]),
+                        ..Transform::default()
+                    },
+                    components,
+                    prefab: None,
+                    children: Vec::new(),
+                }],
+            });
+            return self.editor.apply_batch(commands);
+        }
+        self.editor
+            .import_model("Explorer".into(), data.into(), components)?;
+        let id = self
+            .editor
+            .selected()
+            .ok_or("The character was not placed")?;
+        let transform = Transform {
+            position: request.position.unwrap_or([0.0, 0.92, 0.0]),
+            ..Transform::default()
+        };
+        self.editor.amend(vec![
+            Command::Rename {
+                id,
+                name: request.name,
+            },
+            Command::SetTransform { id, transform },
+        ])
     }
 
     /// Add a camera whose Play view matches the current editor view.
@@ -447,44 +527,157 @@ impl Player {
         {
             self.target = matrix.transform_point3(Vec3::ZERO);
             let subtree = self.editor.scene().subtree_ids(id);
-            let mut min = Vec3::splat(f32::INFINITY);
-            let mut max = Vec3::splat(f32::NEG_INFINITY);
-            for part in self
+            let evaluated = self
                 .editor
                 .project()
-                .evaluate(self.editor.scene(), &world, 0.0)
-                .into_iter()
+                .evaluate(self.editor.scene(), &world, 0.0);
+            let bounds = evaluated
+                .iter()
                 .filter(|part| subtree.contains(&part.owner))
-            {
-                let bounds = part
-                    .item
-                    .components
-                    .model
-                    .and_then(|id| self.models.get(id))
-                    .map(|model| model.bounds)
-                    .or_else(|| {
-                        part.item
-                            .components
-                            .mesh
-                            .map(|mesh| viewport::shape_bounds(mesh.shape))
-                    });
-                if let Some((lo, hi)) = bounds {
-                    for x in [lo.x, hi.x] {
-                        for y in [lo.y, hi.y] {
-                            for z in [lo.z, hi.z] {
-                                let point = part.matrix.transform_point3(Vec3::new(x, y, z));
-                                min = min.min(point);
-                                max = max.max(point);
-                            }
-                        }
-                    }
-                }
-            }
-            if min.is_finite() && max.is_finite() {
+                .filter_map(|part| self.part_bounds(part))
+                .reduce(|a, b| (a.0.min(b.0), a.1.max(b.1)));
+            if let Some((min, max)) = bounds {
                 self.target = (min + max) * 0.5;
                 self.distance = (max - min).length().mul_add(1.65, 0.8).clamp(1.0, 75.0);
             }
         }
+    }
+
+    /// World-space box around what an object shows.
+    fn part_bounds(&self, part: &Evaluated<'_>) -> Option<(Vec3, Vec3)> {
+        let components = &part.item.components;
+        let model = components.model.and_then(|id| self.models.get(id));
+        let (lo, hi) = if let Some(model) = model {
+            model.bounds
+        } else if let Some(mesh) = components.mesh {
+            viewport::shape_bounds(mesh.shape)
+        } else {
+            let terrain = components.terrain.as_ref()?;
+            let half = terrain.size * 0.5;
+            (Vec3::new(-half, 0.0, -half), Vec3::new(half, 0.0, half))
+        };
+        [lo.x, hi.x]
+            .into_iter()
+            .flat_map(|x| [lo.y, hi.y].map(|y| (x, y)))
+            .flat_map(|(x, y)| [lo.z, hi.z].map(|z| Vec3::new(x, y, z)))
+            .map(|corner| part.matrix.transform_point3(corner))
+            .map(|point| (point, point))
+            .reduce(|a, b| (a.0.min(b.0), a.1.max(b.1)))
+    }
+
+    /// Rests the selection on whatever is below it.
+    fn drop_to_ground(&mut self) -> Result<(), String> {
+        let scene = self.editor.scene();
+        let id = self.editor.selected().ok_or("Select an object to drop")?;
+        let item = scene.entity(id).ok_or("Object not found")?;
+        let world = scene.world_transforms(0.0, None);
+        let subtree = scene.subtree_ids(id);
+        let (mine, others): (Vec<_>, Vec<_>) = self
+            .editor
+            .project()
+            .evaluate(scene, &world, 0.0)
+            .into_iter()
+            .partition(|part| subtree.contains(&part.owner));
+        let origin = world[&id].w_axis.truncate();
+        let half = item
+            .components
+            .player
+            .map(|player| player.height)
+            .or(item.components.enemy.map(|enemy| enemy.height))
+            .unwrap_or(0.0)
+            * 0.5;
+        let (min, max) = mine
+            .iter()
+            .filter_map(|part| self.part_bounds(part))
+            .reduce(|a, b| (a.0.min(b.0), a.1.max(b.1)))
+            .filter(|_| half == 0.0)
+            .unwrap_or((origin - Vec3::Y * half, origin + Vec3::Y * half));
+        let center = (min + max) * 0.5;
+        let reach = (max - min) * 0.45;
+        let ground = [
+            (0.0, 0.0),
+            (1.0, 1.0),
+            (1.0, -1.0),
+            (-1.0, 1.0),
+            (-1.0, -1.0),
+        ]
+        .into_iter()
+        .filter_map(|(x, z)| {
+            // Starting at the middle still finds ground it has sunk into.
+            let start = center + Vec3::new(x * reach.x, 0.0, z * reach.z);
+            let fall = Vec3::NEG_Y * 2000.0;
+            self.ray(&others, start, fall)
+                .map(|(fraction, _)| start.y - 2000.0 * fraction as f32)
+        })
+        .reduce(f32::max)
+        .ok_or("There is nothing below to land on")?;
+        let mut transform = item.transform;
+        let parent = item.parent.map_or(Mat4::IDENTITY, |id| world[&id]);
+        let delta = parent
+            .inverse()
+            .transform_vector3(Vec3::Y * (ground - min.y));
+        transform.position = (Vec3::from(transform.position) + delta).to_array();
+        self.editor.apply(Command::SetTransform { id, transform })
+    }
+
+    fn ray(&self, parts: &[Evaluated<'_>], start: Vec3, delta: Vec3) -> Option<(f64, Id)> {
+        viewport::first_hit(
+            parts,
+            start,
+            delta,
+            |id, origin, displacement| self.models.get(id)?.picker.hit(origin, displacement),
+            |shape, origin, displacement| self.viewport.shape_hit(shape, origin, displacement),
+            land::terrain_hit,
+        )
+    }
+
+    /// Extra movement along `axis` that brings the dragged object's faces
+    /// flush with a neighbor's.
+    fn snap_to_faces(&self, id: Id, preview: Transform, axis: Vec3) -> f32 {
+        const REACH: f32 = 0.3;
+        let along = axis.abs();
+        if !self.snapping.enabled || !self.snapping.faces || along.max_element() < 0.999 {
+            return 0.0;
+        }
+        let k = (0..3).find(|&k| along[k] > 0.9).unwrap_or(0);
+        let scene = self.editor.scene();
+        let world = scene.world_transforms(0.0, Some((id, preview)));
+        let subtree = scene.subtree_ids(id);
+        let mut mine: Option<(Vec3, Vec3)> = None;
+        let mut others = Vec::new();
+        for part in self.editor.project().evaluate(scene, &world, 0.0) {
+            if part.item.components.terrain.is_some() {
+                continue;
+            }
+            let Some(bounds) = self.part_bounds(&part) else {
+                continue;
+            };
+            if subtree.contains(&part.owner) {
+                mine = Some(mine.map_or(bounds, |a| (a.0.min(bounds.0), a.1.max(bounds.1))));
+            } else {
+                others.push(bounds);
+            }
+        }
+        let Some((min, max)) = mine else { return 0.0 };
+        let near = |(lo, hi): &(Vec3, Vec3)| {
+            (0..3)
+                .filter(|&other| other != k)
+                .all(|other| lo[other] < max[other] + REACH && hi[other] > min[other] - REACH)
+        };
+        others
+            .iter()
+            .filter(|bounds| near(bounds))
+            .flat_map(|(lo, hi)| {
+                [
+                    hi[k] - min[k],
+                    lo[k] - max[k],
+                    lo[k] - min[k],
+                    hi[k] - max[k],
+                ]
+            })
+            .filter(|gap| gap.abs() < REACH)
+            .min_by(|a, b| a.abs().total_cmp(&b.abs()))
+            .map_or(0.0, |gap| gap * axis[k].signum())
     }
 
     fn reset_play(&mut self) {
@@ -494,165 +687,27 @@ impl Player {
         self.play = Play::default();
     }
 
-    /// What the person, or an agent's queued input, asks of the player.
-    fn controls(&mut self, input: &Input, dt: f32) -> Controls {
-        if let Some(step) = self.play.script.front_mut() {
-            let share = (dt / step.seconds.max(dt)).min(1.0);
-            let controls = Controls {
-                walk: Vec2::from(step.walk),
-                jump: std::mem::take(&mut step.jump),
-            };
-            // `turn` and `seconds` shrink together, so the rate stays constant.
-            let turn = Vec2::from(step.turn) * share;
-            step.turn = (Vec2::from(step.turn) - turn).to_array();
-            step.seconds -= dt;
-            if step.seconds <= dt * 0.5 {
-                self.play.script.pop_front();
-            }
-            if let Some(simulation) = &mut self.play.simulation {
-                simulation.look(-turn.x.to_radians(), -turn.y.to_radians());
-            }
-            return controls;
-        }
-        let held =
-            |keys: [KeyCode; 2]| f32::from(u8::from(keys.iter().any(|&k| input.key_down(k))));
-        let mut walk = Vec2::new(
-            held([KeyCode::KeyD, KeyCode::ArrowRight]) - held([KeyCode::KeyA, KeyCode::ArrowLeft]),
-            held([KeyCode::KeyW, KeyCode::ArrowUp]) - held([KeyCode::KeyS, KeyCode::ArrowDown]),
-        );
-        let mut jump = input.key_pressed(KeyCode::Space);
-        let mut turn = held([KeyCode::KeyQ; 2]) - held([KeyCode::KeyE; 2]);
-        let mut tilt = 0.0;
-        if let Some(pad) = input.first_pad() {
-            walk += input.pad_left_stick(pad);
-            jump |= input.pad_button_pressed(pad, PadButton::South);
-            let look = input.pad_right_stick(pad);
-            turn -= look.x;
-            tilt -= look.y;
-        }
-        if input.control_down() {
-            walk = Vec2::ZERO;
-        }
-        if let Some(simulation) = &mut self.play.simulation {
-            simulation.look(turn * 2.4 * dt, tilt * 1.8 * dt);
-        }
-        Controls { walk, jump }
-    }
-
-    fn advance(&mut self, input: &Input, dt: f32) {
-        self.play.seconds += dt;
-        let controls = self.controls(input, dt);
-        let scene = shown_scene(&self.editor, self.play.scene);
-        let world = scene.world_transforms(self.time, None);
-        let parts = self.editor.project().evaluate(scene, &world, self.time);
-        let Some(simulation) = &mut self.play.simulation else {
-            return;
-        };
-        simulation.step(dt, &parts, controls);
-        if let Some(message) = simulation.message.take() {
-            self.play.toast = Some((message, TOAST_SECONDS));
-        }
-        if let Some((_, left)) = &mut self.play.toast {
-            *left -= dt;
-            if *left <= 0.0 {
-                self.play.toast = None;
-            }
-        }
-        if self.play.finished.is_some() {
-            return;
-        }
-        let Some(goal) = simulation.goal.take() else {
-            return;
-        };
-        let next = goal
-            .scene
-            .filter(|&id| self.editor.project().scene(id).is_some());
-        if let Some(next) = next {
-            let banked = self.play.score();
-            self.time = 0.0;
-            self.play = Play {
-                scene: Some(next),
-                banked,
-                toast: (!goal.message.is_empty()).then_some((goal.message, TOAST_SECONDS)),
-                ..Play::default()
-            };
-        } else {
-            self.play.finished = Some(if goal.message.is_empty() {
-                "Finished".to_owned()
-            } else {
-                goal.message
-            });
-        }
-    }
-
-    /// What happened so far in Play, for the editor and for agents.
-    fn play_state(&self) -> Option<Value> {
-        let simulation = self.play.simulation.as_ref().filter(|_| self.playing)?;
-        let player = simulation.player().map(|(position, grounded)| {
-            json!({ "position": position.to_array(), "grounded": grounded,
-                "yaw": -simulation.yaw.to_degrees() })
-        });
-        Some(json!({
-            "scene": shown_scene(&self.editor, self.play.scene).id,
-            "seconds": self.play.seconds, "score": self.play.score(),
-            "collected": simulation.collected(), "collectibles": simulation.collectibles,
-            "message": self.play.toast.as_ref().map(|(message, _)| message),
-            "finished": self.play.finished, "player": player,
-            "dynamic_bodies": simulation.dynamic_bodies(), "driving": !self.play.script.is_empty(),
-        }))
-    }
-
-    fn draw_hud(&self, renderer: &mut Renderer, size: Vec2) {
-        let Some(simulation) = self.play.simulation.as_ref().filter(|s| s.has_player()) else {
-            return;
-        };
-        let pixel = if size.x < 700.0 { 2.0 } else { 3.0 };
-        let plain = Color::rgb(0.9, 0.93, 0.96);
-        let accent = Color::rgb(1.0, 0.82, 0.42);
-        let row = |line: f32| Vec2::new(size.x * 0.5, pixel * 15.0 * line);
-        if simulation.collectibles > 0 || self.play.score() > 0 {
-            let text = format!(
-                "SCORE {}   {}/{}",
-                self.play.score(),
-                simulation.collected(),
-                simulation.collectibles
-            );
-            self.viewport
-                .draw_text(renderer, &text, row(1.0), pixel, plain);
-        }
-        let middle = Vec2::new(size.x * 0.5, size.y * 0.3);
-        if let Some(message) = &self.play.finished {
-            self.viewport
-                .draw_text(renderer, message, middle, pixel * 1.5, accent);
-            let below = middle + Vec2::Y * pixel * 24.0;
-            self.viewport
-                .draw_text(renderer, "PRESS R TO RESTART", below, pixel * 0.67, plain);
-        } else if let Some((message, _)) = &self.play.toast {
-            self.viewport
-                .draw_text(renderer, message, middle, pixel, accent);
-        }
-        if self.play.seconds < 7.0 && self.play.scene.is_none() && self.play.finished.is_none() {
-            let bottom = Vec2::new(size.x * 0.5, size.y - pixel * 12.0);
-            let hint = "WASD MOVE   SPACE JUMP   DRAG OR Q/E LOOK";
-            self.viewport
-                .draw_text(renderer, hint, bottom, pixel * 0.67, plain);
-        }
-    }
-
     fn update_input(&mut self, ctx: &FrameCtx<'_>) {
         let input = ctx.input;
         let size = ctx.renderer.camera.viewport();
         let pointer = input.mouse_position;
+        self.pointer = pointer;
         if self.playing {
             if input.key_pressed(KeyCode::KeyR) && !input.control_down() {
                 self.reset_play();
                 return;
             }
-            if let Some(simulation) = self.play.simulation.as_mut().filter(|s| s.has_player()) {
+            if self.menu_input(input) {
+                return;
+            }
+            if self
+                .play
+                .simulation
+                .as_ref()
+                .is_some_and(Simulation::has_player)
+            {
                 // The player's own camera replaces orbiting.
-                if input.mouse_down(MouseButton::Left) || input.mouse_down(MouseButton::Right) {
-                    simulation.look(-input.mouse_delta.x * 0.005, input.mouse_delta.y * 0.005);
-                }
+                self.look_around(input);
                 return;
             }
         }
@@ -674,6 +729,29 @@ impl Player {
                 .target
                 .clamp(Vec3::splat(-10_000.0), Vec3::splat(10_000.0));
             self.orbit_override = true;
+        } else if let [a, b] = *input.touches() {
+            // Two fingers pinch to zoom and slide to look around.
+            let before = (a.position - a.delta).distance(b.position - b.delta);
+            let now = a.position.distance(b.position);
+            if before > 1.0 && now > 1.0 {
+                self.distance = (self.distance * before / now).clamp(1.0, 75.0);
+            }
+            let slide = (a.delta + b.delta) * 0.5;
+            self.yaw -= slide.x * 0.008;
+            self.pitch = (self.pitch + slide.y * 0.008).clamp(-MAX_PITCH, MAX_PITCH);
+            self.orbit_override = true;
+            self.drag = None;
+            return;
+        } else if let ([touch], None, None) = (input.touches(), &self.drag, self.brush) {
+            if touch.ended && touch.start.distance(touch.position) < 8.0 {
+                if self.authoring && !self.playing {
+                    self.pick_at(size, touch.position);
+                }
+            } else if !touch.began && touch.delta != Vec2::ZERO {
+                self.yaw -= touch.delta.x * 0.008;
+                self.pitch = (self.pitch + touch.delta.y * 0.008).clamp(-MAX_PITCH, MAX_PITCH);
+                self.orbit_override = true;
+            }
         } else if input.mouse_down(MouseButton::Right) && input.mouse_delta != Vec2::ZERO {
             self.yaw -= input.mouse_delta.x * 0.008;
             self.pitch = (self.pitch + input.mouse_delta.y * 0.008).clamp(-MAX_PITCH, MAX_PITCH);
@@ -703,6 +781,13 @@ impl Player {
         if input.key_pressed(KeyCode::KeyF) {
             self.focus();
         }
+        if !input.control_down()
+            && input.key_pressed(KeyCode::KeyG)
+            && self.editor.selected().is_some()
+        {
+            self.drag = None;
+            self.error = self.drop_to_ground().err();
+        }
         if input.control_down() && input.key_pressed(KeyCode::KeyZ) {
             self.drag = None;
             if input.shift_down() {
@@ -727,6 +812,9 @@ impl Player {
             }
         }
 
+        if self.update_brush(ctx, size) {
+            return;
+        }
         if input.mouse_pressed(MouseButton::Left) {
             let scene = self.editor.scene();
             let world = scene.world_transforms(0.0, None);
@@ -749,37 +837,29 @@ impl Player {
                     parent_inverse,
                 });
             } else {
-                let picked = viewport::pick(
-                    vp,
-                    size,
-                    &evaluated,
-                    pointer,
-                    |id, origin, displacement| {
-                        self.models
-                            .get(id)
-                            .and_then(|model| model.picker.hit(origin, displacement))
-                    },
-                    |shape, origin, displacement| {
-                        self.viewport.shape_hit(shape, origin, displacement)
-                    },
-                );
-                let _ = self.editor.select(picked);
+                self.pick_at(size, pointer);
             }
         }
 
-        if let Some(drag) = &mut self.drag {
+        if let Some(mut drag) = self.drag.take() {
             let mut transform = drag.original;
             let step = (pointer - drag.start).dot(drag.handle.screen_axis);
             let axis = drag.handle.axis;
             match self.gizmo {
                 Gizmo::Move => {
-                    let delta = drag.parent_inverse.transform_vector3(
-                        drag.handle.world_axis
-                            * self
-                                .snapping
-                                .delta(Gizmo::Move, step / drag.handle.pixels_per_unit),
-                    );
-                    transform.position = (Vec3::from(transform.position) + delta).to_array();
+                    let distance = self
+                        .snapping
+                        .delta(Gizmo::Move, step / drag.handle.pixels_per_unit);
+                    let place = |distance: f32| {
+                        let delta = drag
+                            .parent_inverse
+                            .transform_vector3(drag.handle.world_axis * distance);
+                        let mut moved = drag.original;
+                        moved.position = (Vec3::from(moved.position) + delta).to_array();
+                        moved
+                    };
+                    let gap = self.snap_to_faces(drag.id, place(distance), drag.handle.world_axis);
+                    transform = place(distance + gap);
                 }
                 Gizmo::Rotate => {
                     transform.rotation[axis] += self.snapping.delta(Gizmo::Rotate, step * 0.9)
@@ -795,6 +875,7 @@ impl Player {
             if transform.validate().is_ok() {
                 drag.preview = transform;
             }
+            self.drag = Some(drag);
         }
         if input.mouse_released(MouseButton::Left) {
             if let Some(drag) = self.drag.take() {
@@ -807,6 +888,22 @@ impl Player {
                     .err();
             }
         }
+    }
+
+    fn pick_at(&mut self, size: Vec2, pointer: Vec2) {
+        let scene = self.editor.scene();
+        let world = scene.world_transforms(0.0, None);
+        let evaluated = self.editor.project().evaluate(scene, &world, 0.0);
+        let picked = viewport::pick(
+            self.camera(size, &evaluated).view_projection(),
+            size,
+            &evaluated,
+            pointer,
+            |id, origin, displacement| self.models.get(id)?.picker.hit(origin, displacement),
+            |shape, origin, displacement| self.viewport.shape_hit(shape, origin, displacement),
+            land::terrain_hit,
+        );
+        let _ = self.editor.select(picked);
     }
 
     #[cfg(target_arch = "wasm32")]
@@ -823,6 +920,14 @@ impl Player {
             }
         }
     }
+}
+
+/// Whether an edit leaves the running game in its scene.
+fn editable_in_play(command: &Value) -> bool {
+    !matches!(
+        command["op"].as_str(),
+        Some("add_scene" | "remove_scene" | "set_startup" | "remove_prefab")
+    )
 }
 
 /// Milliseconds since the Unix epoch, matching JavaScript's `Date.now()`.
@@ -851,6 +956,7 @@ fn look_rotation(direction: Vec3) -> [f32; 3] {
 
 fn apply_environment(renderer: &mut Renderer, environment: Option<Environment>) {
     let look = environment.unwrap_or_default();
+    renderer.set_cinematic(true);
     let background = environment.map_or(Color::rgb(0.105, 0.114, 0.128), |look| {
         viewport::linear(look.background)
     });
@@ -860,6 +966,13 @@ fn apply_environment(renderer: &mut Renderer, environment: Option<Environment>) 
     sky.enabled = look.sky;
     sky.zenith = [background.r, background.g, background.b];
     sky.horizon = [horizon.r, horizon.g, horizon.b];
+    sky.clouds = if look.sky { look.clouds } else { 0.0 };
+    sky.lights_scene = look.sky;
+    sky.backdrop = !look.sky;
+    if sky.backdrop {
+        let base = background;
+        sky.zenith = [base.r, base.g, base.b];
+    }
     renderer.set_sky_settings(sky);
     renderer.set_studio_lighting(look.ambient, look.exposure);
     renderer.post_fx.bloom_intensity = look.bloom;
@@ -874,6 +987,58 @@ fn apply_environment(renderer: &mut Renderer, environment: Option<Environment>) 
         background
     };
     renderer.set_fog3d(fog, look.fog);
+    renderer.set_screen_effects(ScreenEffects {
+        occlusion: look.occlusion,
+        reflections: look.reflections,
+        ..ScreenEffects::default()
+    });
+}
+
+/// Keeps motion smooth by drawing fewer pixels when frames take too long.
+struct Pace {
+    scale: f32,
+    average: f32,
+    /// Frames since the last change.
+    held: u32,
+    /// Frames to hold a scale before trying a sharper one.
+    patience: u32,
+}
+
+impl Default for Pace {
+    fn default() -> Self {
+        Self {
+            scale: 1.0,
+            average: 1.0 / 60.0,
+            held: 0,
+            patience: 240,
+        }
+    }
+}
+
+impl Pace {
+    fn frame(&mut self, seconds: f32, moving: bool) {
+        // Loading stalls and pauses between edits say nothing about speed.
+        if !moving || !(0.0..0.12).contains(&seconds) {
+            return;
+        }
+        self.average += (seconds - self.average) * 0.06;
+        self.held += 1;
+        if self.average > 0.0205 && self.held > 45 && self.scale > 0.5 {
+            if self.held < 200 {
+                // The last sharper attempt was too much; wait longer.
+                self.patience = (self.patience * 2).min(4000);
+            }
+            self.change((self.scale * 0.85).max(0.5));
+        } else if self.average < 0.0178 && self.held > self.patience && self.scale < 1.0 {
+            self.change((self.scale * 1.15).min(1.0));
+        }
+    }
+
+    fn change(&mut self, scale: f32) {
+        self.scale = scale;
+        self.held = 0;
+        self.average = 1.0 / 60.0;
+    }
 }
 
 impl Game for Player {
@@ -885,13 +1050,17 @@ impl Game for Player {
         self.viewport = Viewport::new(renderer);
         let mut shadow = renderer.shadow_settings();
         shadow.extent = SHADOW_EXTENT;
+        shadow.cascades = 3;
         renderer.set_shadow_settings(shadow);
         apply_environment(renderer, None);
         renderer.post_fx.chromatic = 0.0;
-        renderer.post_fx.vignette = 0.18;
+        renderer.post_fx.vignette = 0.12;
     }
 
     fn on_fixed_update(&mut self, ctx: &mut FrameCtx<'_>) {
+        if self.play.stage != Stage::Running {
+            return;
+        }
         if self.playing && !ctx.profile.accessibility.reduced_motion {
             self.time += ctx.time.fixed_dt;
         }
@@ -900,8 +1069,17 @@ impl Game for Player {
         }
     }
 
+    /// `Pace` lowers the resolution instead, which keeps the lighting intact.
+    fn adaptive_quality(&self) -> bool {
+        false
+    }
+
     fn continuous_redraw(&self) -> bool {
-        self.playing || self.drag.is_some() || self.profiling
+        self.playing
+            || self.sculpting.is_some()
+            || self.drag.is_some()
+            || self.profiling
+            || self.bots.as_ref().is_some_and(bots::Bots::running)
     }
 
     fn on_event(&mut self, event: &WindowEvent) -> bool {
@@ -920,17 +1098,19 @@ impl Game for Player {
                 self.error = Some(error);
             }
             self.model_revision = Some(self.editor.revision());
+            if self.playing && self.play.simulation.is_some() {
+                self.prepare_simulation();
+            }
         }
         if std::mem::take(&mut self.frame_import) {
             self.focus();
         }
         self.update_input(ctx);
+        self.update_bots();
         let shown = self.play.scene.filter(|_| self.playing);
+        self.view_size = ctx.renderer.camera.viewport();
         if self.playing && self.play.simulation.is_none() {
-            let scene = shown_scene(&self.editor, shown);
-            let world = scene.world_transforms(self.time, None);
-            let parts = self.editor.project().evaluate(scene, &world, self.time);
-            self.play.simulation = Some(Simulation::new(&parts, |id| self.models.triangles(id)));
+            self.prepare_simulation();
         }
         let scene = shown_scene(&self.editor, shown);
         let world = scene.world_transforms(
@@ -940,8 +1120,10 @@ impl Game for Player {
         let size = ctx.renderer.camera.viewport();
         let physical = ctx.renderer.size();
         self.surface = [physical.width, physical.height];
+        self.pace
+            .frame(ctx.time.wall_delta(), self.continuous_redraw());
         ctx.renderer
-            .set_render_scale(self.editor.project().render_scale);
+            .set_render_scale(self.editor.project().render_scale * self.pace.scale);
         let rendered = ctx.renderer.scene_size();
         self.rendered = [rendered.width, rendered.height];
         self.rays_active = ctx.renderer.stats().ray_shadows_active;
@@ -981,11 +1163,14 @@ impl Game for Player {
             ctx.renderer.set_directional_light(
                 matrix.transform_vector3(Vec3::NEG_Z),
                 viewport::linear(light.color),
-                light.intensity,
+                light.intensity * SUN_GAIN,
             );
         } else {
-            ctx.renderer
-                .set_directional_light(Vec3::new(-0.35, -0.8, -0.55), Color::WHITE, 2.5);
+            ctx.renderer.set_directional_light(
+                Vec3::new(-0.35, -0.8, -0.55),
+                Color::WHITE,
+                2.5 * SUN_GAIN,
+            );
         }
 
         let mut lights: Vec<_> = evaluated
@@ -997,6 +1182,7 @@ impl Game for Player {
                     color: viewport::linear(light.color),
                     intensity: light.intensity,
                     range: light.range,
+                    shadows: light.shadows,
                 })
             })
             .collect();
@@ -1012,26 +1198,49 @@ impl Game for Player {
                 .total_cmp(&b.position.distance_squared(focus))
         });
         ctx.renderer.set_point_lights3d(&lights);
+        ctx.renderer.set_wind_time(self.time);
         apply_environment(ctx.renderer, scene.environment);
 
+        let animation_step = if self.play.stage == Stage::Running {
+            ctx.time.delta.min(0.1)
+        } else {
+            0.0
+        };
         let show_overlays = self.authoring && !self.playing && self.overlays;
         if show_overlays {
             self.viewport.draw_grid(ctx.renderer);
         }
         for part in &evaluated {
-            if let Some(model) = part
-                .item
-                .components
-                .model
-                .and_then(|id| self.models.get(id))
-            {
-                for draw in &model.draws {
-                    ctx.renderer.queue_textured_mesh3d(
-                        draw.mesh,
-                        part.matrix,
-                        draw.material,
-                        draw.texture,
-                    );
+            if let Some(id) = part.item.components.model {
+                let key = (part.owner, part.item.id);
+                let posed = part
+                    .item
+                    .components
+                    .animator
+                    .as_ref()
+                    .filter(|_| self.playing)
+                    .and_then(|animator| {
+                        let gait = simulation.map_or(simulation::Gait::Idle, |sim| sim.gait(key));
+                        self.animations.pose(
+                            ctx.renderer,
+                            &self.models,
+                            key,
+                            id,
+                            animator,
+                            gait,
+                            animation_step,
+                        )
+                    });
+                let draws = self.models.get(id).map_or(&[][..], |model| &model.draws);
+                for (at, draw) in draws.iter().enumerate() {
+                    ctx.renderer.draw_mesh3d(MeshDraw3D {
+                        mesh: posed.map_or(draw.mesh, |(_, meshes)| meshes[at]),
+                        transform: part.matrix,
+                        material: draw.material,
+                        maps: draw.maps,
+                        surface: 0,
+                        casts_shadow: true,
+                    });
                 }
             }
             if let Some(mesh) = part.item.components.mesh {
@@ -1046,9 +1255,21 @@ impl Game for Player {
                         color.b * mesh.emission,
                     ),
                 };
-                self.viewport
-                    .draw_mesh(ctx.renderer, mesh.shape, part.matrix, material);
+                self.viewport.draw_mesh(
+                    ctx.renderer,
+                    mesh.shape,
+                    part.matrix,
+                    material,
+                    mesh.surface as u8,
+                );
             }
+            let preview = self
+                .sculpting
+                .as_ref()
+                .filter(|sculpting| sculpting.id == part.owner)
+                .map(|sculpting| &sculpting.terrain);
+            let terrain = preview.or(part.item.components.terrain.as_ref());
+            self.land.draw(ctx.renderer, part, terrain);
         }
         // Still scenes show a settled moment instead of an empty emitter.
         let seconds = if self.time > 0.0 { self.time } else { 60.0 };
@@ -1064,9 +1285,16 @@ impl Game for Player {
                 );
             }
         }
-        if self.playing {
-            self.draw_hud(ctx.renderer, size);
-        }
+        self.animations.sweep(ctx.renderer);
+        self.land.sweep(ctx.renderer);
+        let emitters: Vec<_> = evaluated
+            .iter()
+            .filter_map(|part| {
+                let sound = part.item.components.sound?;
+                let id = u64::from(part.owner) << 32 | u64::from(part.item.id);
+                Some((id, part.matrix.w_axis.truncate(), sound))
+            })
+            .collect();
         self.handles = [None; 3];
         if show_overlays {
             let vp = camera.view_projection();
@@ -1085,7 +1313,13 @@ impl Game for Player {
                 self.viewport
                     .draw_marker(ctx.renderer, vp, size, position, color);
             }
-            if let Some(item) = self.editor.selected().and_then(|id| scene.entity(id)) {
+            if let Some(bots) = self.bots.as_ref().filter(|bots| bots.visible) {
+                bots.draw(&self.viewport, ctx.renderer, vp, size);
+            }
+            self.draw_brush(ctx.renderer, camera.view_projection(), size);
+            let selected = self.editor.selected().and_then(|id| scene.entity(id));
+            // The brush needs the ground, not the handles in front of it.
+            if let Some(item) = selected.filter(|_| self.brush_target().is_none()) {
                 let matrix = world[&item.id];
                 let vp = camera.view_projection();
                 if let Some(mesh) = item.components.mesh {
@@ -1119,6 +1353,16 @@ impl Game for Player {
             }
         }
 
+        let forward = (camera.target - camera.position).normalize_or(Vec3::NEG_Z);
+        let volume = ctx
+            .audio
+            .mixer()
+            .effective_volume(aurora_engine::AudioChannel::Master);
+        self.sync_sounds(camera.position, forward, &emitters, volume);
+        if self.playing {
+            self.draw_hud(ctx.renderer, size, ctx.input, camera.view_projection());
+        }
+
         #[cfg(target_arch = "wasm32")]
         self.publish_document();
     }
@@ -1133,7 +1377,8 @@ impl Game for Player {
                 "surface": self.surface, "rendered": self.rendered, "ray_shadows_active": self.rays_active,
                 "spatial_antialiasing_active": self.antialiasing_active,
                 "overlays": self.overlays, "agent": self.agent, "play": self.play_state(),
-                "snapping": self.snapping, "profiling": self.profiling,
+                "bots": self.bots.as_ref().map(bots::Bots::report),
+                "snapping": self.snapping, "brush": self.brush, "profiling": self.profiling,
                 "view_target": self.target.to_array(), "view_angles": [self.yaw,self.pitch], "view_distance":self.distance,
             }),
         )
@@ -1319,10 +1564,7 @@ mod snap_tests {
         player.command("drive", &steps).unwrap();
         for _ in 0..120 {
             if player.play.simulation.is_none() {
-                let scene = shown_scene(&player.editor, player.play.scene);
-                let world = scene.world_transforms(0.0, None);
-                let parts = player.editor.project().evaluate(scene, &world, 0.0);
-                player.play.simulation = Some(Simulation::new(&parts, |_| None));
+                player.prepare_simulation();
             }
             player.advance(&input, 1.0 / 60.0);
         }

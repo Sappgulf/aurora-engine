@@ -200,6 +200,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     private func showEditor() {
         guard main == nil else { return }
         let configuration = WKWebViewConfiguration()
+        configuration.mediaTypesRequiringUserActionForPlayback = []
         configuration.preferences.inactiveSchedulingPolicy = .none
         configuration.preferences.javaScriptCanOpenWindowsAutomatically = true
         // WebKit slows a hidden page's timers to one per second, which would make
@@ -256,6 +257,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             command($0, "Import glTF…", "import", "i")
             command($0, "Export Mac App…", "export_native", "e")
             command($0, "Export for Web…", "export_web", "e", [.command, .shift])
+            command($0, "Export Single Web Page…", "export_page", "")
             $0.addItem(.separator())
             $0.addItem(withTitle: "Close Window", action: #selector(NSWindow.performClose(_:)), keyEquivalent: "w")
         }

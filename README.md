@@ -223,8 +223,9 @@ and the platformer.
 ### Scenes, lights, and motion
 
 Click a scene's name to edit its environment: sky, background, ambient light,
-exposure, bloom, and fog, with Studio, Daylight, Sunset, and Night looks.
-**Point light** adds a local light; the nearest 16 are drawn, without shadows.
+exposure, bloom, fog, clouds, contact shade, and reflections, with ready-made
+looks. **Point light** adds a local light; the nearest 16 are drawn, and up to
+four of them can cast shadows.
 **Motion** moves an object back and forth during Play. **Camera from view**, in
 the Add object menu, creates a scene camera that matches what you see. Press
 **?** for keyboard shortcuts.
@@ -232,8 +233,27 @@ the Add object menu, creates a scene camera that matches what you see. Press
 **Import glTF** accepts static triangle GLB or glTF. For glTF with sidecars,
 select the model and its local buffers and PNG/JPEG images together. Imported
 geometry, node transforms, base-color maps, and material factors travel in the
-project file. Animations, skinning, advanced material maps, and compressed mesh
-extensions are outside the current import subset.
+project file, as do skeletal animations, which play as the object idles, walks,
+or jumps. Advanced material maps and compressed mesh extensions are outside the
+current import subset.
+
+### Making a game
+
+**Add object** has a working Player, Enemy, Key, Locked door, Switch,
+Checkpoint, Goal, and more. **Rules** on any object say what happens when: for
+example, when the player presses Use, if `keys` is at least 1, slide the door
+up. They need no code. Objects can be edited while the game runs.
+
+**Landscape** adds terrain with sculpting and painting brushes, and plants that
+sway in the wind. **Sounds** are built in, or import WAV, MP3, OGG, or FLAC.
+Games have a title screen, pause menu, saved progress, and touch controls.
+
+**Library → Playtest** sends bots through the scene. They report whether it can
+be finished, what was never reached, and where players die, with a heatmap in
+the viewport. A scene bots cannot finish may still be possible for a person.
+
+**Export → Single web page** makes one `.html` file that contains the whole
+game. Send it to someone or put it on any web host; it needs a WebGPU browser.
 
 **Save selection** makes a prefab source from a subtree. **Instantiate**
 creates a live reference. **Edit source** opens its hierarchy, and changes
@@ -429,9 +449,13 @@ textures on UV0 and a built-in studio light probe.
 | Agent level-authoring loop (level-check --solve + MCP `aurora_level_author`) | ✅ |
 | MCP evidence gallery (12 tools total) | ✅ |
 | Live editor MCP: agents build, capture, play, save, and export the open project | ✅ |
-| 3D point lights (16, unshadowed), exponential fog, per-scene environment | ✅ `3d` feature |
+| 3D point lights (16, up to 4 with shadows), exponential fog, per-scene environment | ✅ `3d` feature |
 | Editor gameplay: rigid bodies, character controller, triggers, particles, in-game HUD | ✅ |
 | Agent playtests: `playtest` holds inputs in the live level and reports the outcome | ✅ |
+| Bot playtests with a completion report and heatmap | ✅ |
+| Rules, enemies, health, checkpoints, saves, sound, touch controls | ✅ |
+| Terrain, foliage, animated characters | ✅ |
+| Temporal anti-aliasing, cascaded and point-light shadows, screen-space reflections and occlusion | ✅ `3d` feature |
 | Raster shadows follow the view in large scenes | ✅ `3d` feature |
 | Self-contained Aurora Editor app for macOS | ✅ |
 

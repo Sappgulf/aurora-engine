@@ -64,6 +64,8 @@ pub(crate) struct PostUniforms {
     pub film_grain: f32,
     pub speed_streaks: f32,
     pub spatial_aa: f32,
+    /// x = film tone and wide bloom, y = sharpening.
+    pub film: [f32; 4],
     pub lights: [[f32; 4]; MAX_POINT_LIGHTS],
     pub light_colors: [[f32; 4]; MAX_POINT_LIGHTS],
 }
@@ -93,6 +95,7 @@ impl PostUniforms {
             film_grain: s.film_grain.clamp(0.0, 1.0),
             speed_streaks: s.speed_streaks.clamp(0.0, 1.0),
             spatial_aa: 0.0,
+            film: [0.0; 4],
             lights: [[0.0; 4]; MAX_POINT_LIGHTS],
             light_colors: [[0.0; 4]; MAX_POINT_LIGHTS],
         };
@@ -127,6 +130,7 @@ pub(crate) struct PostPipeline {
     pub uniform_buffer: wgpu::Buffer,
     pub pipeline: wgpu::RenderPipeline,
     pub format: wgpu::TextureFormat,
+    bloom: wgpu::TextureView,
 }
 
 impl PostPipeline {
@@ -177,8 +181,20 @@ impl PostPipeline {
                     },
                     count: None,
                 },
+                wgpu::BindGroupLayoutEntry {
+                    binding: 3,
+                    visibility: wgpu::ShaderStages::FRAGMENT,
+                    ty: wgpu::BindingType::Texture {
+                        multisampled: false,
+                        view_dimension: wgpu::TextureViewDimension::D2,
+                        sample_type: wgpu::TextureSampleType::Float { filterable: true },
+                    },
+                    count: None,
+                },
             ],
         });
+        // Black until a 3D scene supplies a real one.
+        let (_, bloom) = create_scene_target(device, 1, 1, format);
 
         let uniform_buffer = device.create_buffer(&wgpu::BufferDescriptor {
             label: Some("Post UB"),
@@ -193,6 +209,7 @@ impl PostPipeline {
             &scene_view,
             &scene_sampler,
             &uniform_buffer,
+            &bloom,
         );
 
         let pipeline = build_post_pipeline(
@@ -211,6 +228,7 @@ impl PostPipeline {
             uniform_buffer,
             pipeline,
             format,
+            bloom,
         }
     }
 
@@ -224,6 +242,21 @@ impl PostPipeline {
             &self.scene_view,
             &self.scene_sampler,
             &self.uniform_buffer,
+            &self.bloom,
+        );
+    }
+
+    /// Shows `bloom` over the scene when the film look is on.
+    #[cfg(feature = "3d")]
+    pub fn set_bloom(&mut self, device: &wgpu::Device, bloom: &wgpu::TextureView) {
+        self.bloom = bloom.clone();
+        self.bind_group = make_bind_group(
+            device,
+            &self.bind_group_layout,
+            &self.scene_view,
+            &self.scene_sampler,
+            &self.uniform_buffer,
+            &self.bloom,
         );
     }
 }
@@ -245,7 +278,10 @@ fn create_scene_target(
         sample_count: 1,
         dimension: wgpu::TextureDimension::D2,
         format,
-        usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::TEXTURE_BINDING,
+        usage: wgpu::TextureUsages::RENDER_ATTACHMENT
+            | wgpu::TextureUsages::TEXTURE_BINDING
+            | wgpu::TextureUsages::COPY_SRC
+            | wgpu::TextureUsages::COPY_DST,
         view_formats: &[],
     });
     let view = texture.create_view(&wgpu::TextureViewDescriptor::default());
@@ -307,6 +343,7 @@ fn make_bind_group(
     view: &wgpu::TextureView,
     sampler: &wgpu::Sampler,
     uniforms: &wgpu::Buffer,
+    bloom: &wgpu::TextureView,
 ) -> wgpu::BindGroup {
     device.create_bind_group(&wgpu::BindGroupDescriptor {
         label: Some("Post BG"),
@@ -323,6 +360,10 @@ fn make_bind_group(
             wgpu::BindGroupEntry {
                 binding: 2,
                 resource: uniforms.as_entire_binding(),
+            },
+            wgpu::BindGroupEntry {
+                binding: 3,
+                resource: wgpu::BindingResource::TextureView(bloom),
             },
         ],
     })

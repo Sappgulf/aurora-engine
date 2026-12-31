@@ -1,0 +1,614 @@
+//! Everything around a running game: controls, menus, sound, HUD, and saved
+//! progress. The simulation itself knows nothing about any of these.
+use super::*;
+use crate::simulation::Saved;
+use aurora_engine::save::{SaveEnvelope, SaveStore};
+use aurora_engine::soundscape::{hear, LoopVoice, Soundscape};
+use aurora_engine::TouchPoint;
+use aurora_project::{Sound, SoundKind};
+
+const TOAST_SECONDS: f32 = 2.5;
+const SAVE_VERSION: u32 = 1;
+/// Imported sounds are registered after the built-in ones.
+const FILE_SOUNDS: u64 = 1000;
+/// Thumb travel for full speed, in pixels.
+const STICK: f32 = 56.0;
+
+const PLAIN: Color = Color::rgb(0.9, 0.93, 0.96);
+const ACCENT: Color = Color::rgb(1.0, 0.82, 0.42);
+
+/// Input an agent queued for the player, held for `seconds`.
+#[derive(Clone, Copy, Debug, Default, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct Drive {
+    /// Right and forward, each -1..=1.
+    pub walk: [f32; 2],
+    pub jump: bool,
+    /// Use what is within reach.
+    pub interact: bool,
+    /// Degrees turned over the whole step. Positive turns right and looks up.
+    pub turn: [f32; 2],
+    pub seconds: f32,
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum Stage {
+    #[default]
+    Running,
+    Title,
+    Paused,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Choice {
+    Start,
+    Continue,
+    Resume,
+    Restart,
+    Pause,
+    Jump,
+    Use,
+}
+
+/// Everything that exists only while playing.
+#[derive(Default)]
+pub struct Play {
+    pub simulation: Option<Simulation>,
+    /// Scene reached through a goal, when it is not the edited one.
+    pub scene: Option<Id>,
+    pub script: VecDeque<Drive>,
+    /// Exact input of a play-test bot being shown.
+    pub replay: VecDeque<Controls>,
+    pub toast: Option<(String, f32)>,
+    pub finished: Option<String>,
+    pub seconds: f32,
+    pub stage: Stage,
+    /// Carried into the scene that is about to begin.
+    arriving: Option<simulation::Progress>,
+    resuming: Option<Saved>,
+    /// Buttons drawn in the latest frame, as centre and half size.
+    buttons: Vec<(Vec2, Vec2, Choice)>,
+    tapped: Vec<Choice>,
+}
+
+impl Play {
+    pub fn score(&self) -> u32 {
+        self.simulation.as_ref().map_or(0, |sim| sim.points)
+    }
+}
+
+#[derive(Serialize, Deserialize)]
+struct Progress {
+    scene: Id,
+    state: Saved,
+}
+
+fn hit(buttons: &[(Vec2, Vec2, Choice)], at: Vec2) -> Option<Choice> {
+    buttons
+        .iter()
+        .find(|(center, half, _)| (at - *center).abs().cmple(*half).all())
+        .map(|entry| entry.2)
+}
+
+impl Player {
+    pub fn queue_drive(&mut self, args: &Value) -> Result<(), String> {
+        let steps: Vec<Drive> =
+            serde_json::from_value(args.clone()).map_err(|error| error.to_string())?;
+        if !self.playing {
+            return Err("Start Play first".into());
+        }
+        let has_player = shown_scene(&self.editor, self.play.scene)
+            .entities
+            .iter()
+            .any(|item| item.components.player.is_some());
+        if !has_player {
+            return Err("The scene has no object with a player component".into());
+        }
+        let valid = steps.len() <= 64
+            && steps.iter().all(|step| {
+                (0.0..=20.0).contains(&step.seconds)
+                    && step.walk.iter().all(|v| (-1.0..=1.0).contains(v))
+                    && step.turn.iter().all(|v| (-720.0..=720.0).contains(v))
+            })
+            && steps.iter().map(|step| step.seconds).sum::<f32>() <= 30.0;
+        if !valid {
+            return Err("Input is out of range: up to 64 steps and 30 seconds in total".into());
+        }
+        self.play.script = steps.into();
+        self.play.stage = Stage::Running;
+        Ok(())
+    }
+
+    fn save_store(&self) -> SaveStore<Progress> {
+        SaveStore::new("aurora-scene", self.editor.project().name.clone())
+    }
+
+    /// Exported games open on a title; the editor's Play starts right away.
+    pub fn open_title(&mut self) {
+        let has_player = self
+            .editor
+            .scene()
+            .entities
+            .iter()
+            .any(|item| item.components.player.is_some());
+        if !self.authoring && has_player {
+            self.play.stage = Stage::Title;
+            self.saved = self.save_store().load().ok().flatten().is_some();
+        }
+    }
+
+    pub fn choose(&mut self, choice: Choice) {
+        match choice {
+            Choice::Start => self.play.stage = Stage::Running,
+            Choice::Resume => self.play.stage = Stage::Running,
+            Choice::Pause => self.play.stage = Stage::Paused,
+            Choice::Restart => self.reset_play(),
+            Choice::Continue => {
+                if let Ok(Some(save)) = self.save_store().load() {
+                    let Progress { scene, state } = save.payload;
+                    if self.editor.project().scene(scene).is_some() {
+                        self.play = Play {
+                            scene: Some(scene),
+                            resuming: Some(state),
+                            ..Play::default()
+                        };
+                    }
+                }
+                self.play.stage = Stage::Running;
+            }
+            Choice::Jump | Choice::Use => self.play.tapped.push(choice),
+        }
+    }
+
+    /// Menus and pause. Returns whether the game should ignore this input.
+    pub fn menu_input(&mut self, input: &Input) -> bool {
+        if self
+            .play
+            .simulation
+            .as_ref()
+            .is_none_or(|s| !s.has_player())
+        {
+            return false;
+        }
+        let mut choice = input
+            .touches()
+            .iter()
+            .filter(|touch| touch.began)
+            .find_map(|touch| hit(&self.play.buttons, touch.start));
+        if choice.is_none() && input.mouse_pressed(MouseButton::Left) {
+            choice = hit(&self.play.buttons, input.mouse_position);
+        }
+        let accept = input.key_pressed(KeyCode::Space) || input.key_pressed(KeyCode::Enter);
+        let pad = |button| {
+            input
+                .first_pad()
+                .is_some_and(|pad| input.pad_button_pressed(pad, button))
+        };
+        let pause = input.key_pressed(KeyCode::KeyP)
+            || (!self.authoring && input.key_pressed(KeyCode::Escape))
+            || pad(PadButton::Start);
+        choice = choice.or(match self.play.stage {
+            Stage::Title if self.saved && input.key_pressed(KeyCode::KeyC) => {
+                Some(Choice::Continue)
+            }
+            Stage::Title if accept || pad(PadButton::South) => Some(Choice::Start),
+            Stage::Paused if accept || pause => Some(Choice::Resume),
+            Stage::Running if pause && self.play.finished.is_none() => Some(Choice::Pause),
+            _ => None,
+        });
+        if input.key_pressed(KeyCode::KeyM) && !input.control_down() {
+            self.muted = !self.muted;
+        }
+        let held = self.play.stage != Stage::Running;
+        if let Some(choice) = choice {
+            self.choose(choice);
+        }
+        held || choice.is_some()
+    }
+
+    /// The thumb steering the player, if any.
+    fn stick<'a>(&self, input: &'a Input) -> Option<&'a TouchPoint> {
+        let width = self.view_size.x;
+        input.touches().iter().find(|touch| {
+            touch.start.x < width * 0.45 && hit(&self.play.buttons, touch.start).is_none()
+        })
+    }
+
+    /// What the person, or an agent's queued input, asks of the player.
+    fn controls(&mut self, input: &Input, dt: f32) -> Controls {
+        if let Some(controls) = self.play.replay.pop_front() {
+            return controls;
+        }
+        if let Some(step) = self.play.script.front_mut() {
+            let share = (dt / step.seconds.max(dt)).min(1.0);
+            let controls = Controls {
+                walk: Vec2::from(step.walk),
+                jump: std::mem::take(&mut step.jump),
+                interact: std::mem::take(&mut step.interact),
+            };
+            // `turn` and `seconds` shrink together, so the rate stays constant.
+            let turn = Vec2::from(step.turn) * share;
+            step.turn = (Vec2::from(step.turn) - turn).to_array();
+            step.seconds -= dt;
+            if step.seconds <= dt * 0.5 {
+                self.play.script.pop_front();
+            }
+            if let Some(simulation) = &mut self.play.simulation {
+                simulation.look(-turn.x.to_radians(), -turn.y.to_radians());
+            }
+            return controls;
+        }
+        let held =
+            |keys: [KeyCode; 2]| f32::from(u8::from(keys.iter().any(|&k| input.key_down(k))));
+        let mut walk = Vec2::new(
+            held([KeyCode::KeyD, KeyCode::ArrowRight]) - held([KeyCode::KeyA, KeyCode::ArrowLeft]),
+            held([KeyCode::KeyW, KeyCode::ArrowUp]) - held([KeyCode::KeyS, KeyCode::ArrowDown]),
+        );
+        let mut jump = input.key_pressed(KeyCode::Space);
+        let mut interact = input.key_pressed(KeyCode::KeyF);
+        let mut turn = held([KeyCode::KeyQ; 2]) - held([KeyCode::KeyE; 2]);
+        let mut tilt = 0.0;
+        if let Some(pad) = input.first_pad() {
+            walk += input.pad_left_stick(pad);
+            jump |= input.pad_button_pressed(pad, PadButton::South);
+            interact |= input.pad_button_pressed(pad, PadButton::West);
+            let look = input.pad_right_stick(pad);
+            turn -= look.x;
+            tilt -= look.y;
+        }
+        if input.control_down() {
+            walk = Vec2::ZERO;
+        }
+        if let Some(touch) = self.stick(input) {
+            let push = (touch.position - touch.start) / STICK;
+            walk += Vec2::new(push.x, -push.y);
+        }
+        for choice in std::mem::take(&mut self.play.tapped) {
+            jump |= choice == Choice::Jump;
+            interact |= choice == Choice::Use;
+        }
+        if let Some(simulation) = &mut self.play.simulation {
+            simulation.look(turn * 2.4 * dt, tilt * 1.8 * dt);
+        }
+        Controls {
+            walk,
+            jump,
+            interact,
+        }
+    }
+
+    pub fn look_around(&mut self, input: &Input) {
+        // A recording only works with the view it was made with.
+        if !self.play.replay.is_empty() {
+            return;
+        }
+        let mut moved = Vec2::ZERO;
+        // Browsers also report the first finger as a mouse.
+        if input.touches().is_empty()
+            && (input.mouse_down(MouseButton::Left) || input.mouse_down(MouseButton::Right))
+        {
+            moved = input.mouse_delta;
+        }
+        let stick = self.stick(input).map(|touch| touch.id);
+        for touch in input.touches() {
+            if Some(touch.id) != stick && hit(&self.play.buttons, touch.start).is_none() {
+                moved += touch.delta * 1.4;
+            }
+        }
+        if let Some(simulation) = &mut self.play.simulation {
+            simulation.look(-moved.x * 0.005, moved.y * 0.005);
+        }
+    }
+
+    /// Builds the simulation for the shown scene, continuing the current one
+    /// when only the document changed.
+    pub fn prepare_simulation(&mut self) {
+        let scene = shown_scene(&self.editor, self.play.scene);
+        let world = scene.world_transforms(self.time, None);
+        let parts = self.editor.project().evaluate(scene, &world, self.time);
+        let mut next = Simulation::new(&parts, |id| self.models.triangles(id));
+        if let Some(progress) = self.play.arriving.take() {
+            next.restore(progress);
+        }
+        if let Some(saved) = self.play.resuming.take() {
+            next.resume(saved);
+        }
+        if let Some(old) = &self.play.simulation {
+            next.continue_from(old);
+        }
+        self.play.simulation = Some(next);
+    }
+
+    pub fn advance(&mut self, input: &Input, dt: f32) {
+        self.play.seconds += dt;
+        let controls = self.controls(input, dt);
+        let scene = shown_scene(&self.editor, self.play.scene);
+        let world = scene.world_transforms(self.time, None);
+        let parts = self.editor.project().evaluate(scene, &world, self.time);
+        let Some(simulation) = &mut self.play.simulation else {
+            return;
+        };
+        // The world keeps going after the end, but nobody plays in it.
+        let controls = if self.play.finished.is_some() {
+            Controls::default()
+        } else {
+            controls
+        };
+        simulation.step(dt, &parts, controls);
+        if let Some(message) = simulation.message.take() {
+            self.play.toast = Some((message, TOAST_SECONDS));
+        }
+        if let Some((_, left)) = &mut self.play.toast {
+            *left -= dt;
+            if *left <= 0.0 {
+                self.play.toast = None;
+            }
+        }
+        let save = std::mem::take(&mut simulation.save).then(|| Progress {
+            scene: scene.id,
+            state: simulation.saved(),
+        });
+        let goal = simulation.goal.take();
+        if let Some(progress) = save.filter(|_| !self.authoring) {
+            let stored = self
+                .save_store()
+                .save(&SaveEnvelope::new(SAVE_VERSION, progress));
+            if let Err(error) = stored {
+                self.error = Some(format!("Progress was not saved: {error}"));
+            }
+        }
+        let Some(goal) = goal.filter(|_| self.play.finished.is_none()) else {
+            return;
+        };
+        let next = goal
+            .scene
+            .filter(|&id| self.editor.project().scene(id).is_some());
+        if let Some(next) = next {
+            let arriving = self.play.simulation.as_ref().map(Simulation::progress);
+            self.time = 0.0;
+            self.play = Play {
+                scene: Some(next),
+                arriving,
+                toast: (!goal.message.is_empty()).then_some((goal.message, TOAST_SECONDS)),
+                ..Play::default()
+            };
+        } else {
+            let default = if goal.lost { "Game over" } else { "Finished" };
+            self.play.finished = Some(if goal.message.is_empty() {
+                default.to_owned()
+            } else {
+                goal.message
+            });
+            if !self.authoring {
+                let _ = self.save_store().clear();
+            }
+        }
+    }
+
+    /// What happened so far in Play, for the editor and for agents.
+    pub fn play_state(&self) -> Option<Value> {
+        let simulation = self.play.simulation.as_ref().filter(|_| self.playing)?;
+        let player = simulation.player().map(|(position, grounded)| {
+            json!({ "position": position.to_array(), "grounded": grounded,
+                "yaw": -simulation.yaw.to_degrees() })
+        });
+        Some(json!({
+            "scene": shown_scene(&self.editor, self.play.scene).id,
+            "seconds": self.play.seconds, "score": self.play.score(),
+            "collected": simulation.collected(), "collectibles": simulation.collectibles,
+            "message": self.play.toast.as_ref().map(|(message, _)| message),
+            "finished": self.play.finished, "player": player,
+            "health": simulation.health.map(|(now, max)| [now, max]),
+            "variables": simulation.variables, "deaths": simulation.deaths.len(),
+            "enemies": simulation.enemies(), "can_use": simulation.prompt,
+            "paused": self.play.stage != Stage::Running,
+            "dynamic_bodies": simulation.dynamic_bodies(),
+            "driving": !self.play.script.is_empty() || !self.play.replay.is_empty(),
+        }))
+    }
+
+    /// Plays this frame's sounds and keeps looping ones in step with the view.
+    pub fn sync_sounds(
+        &mut self,
+        eye: Vec3,
+        forward: Vec3,
+        emitters: &[(u64, Vec3, Sound)],
+        volume: f32,
+    ) {
+        let cues = self
+            .play
+            .simulation
+            .as_mut()
+            .map(|simulation| std::mem::take(&mut simulation.cues))
+            .unwrap_or_default();
+        self.sounds.set_muted(self.muted);
+        let quiet = !self.playing || self.play.stage != Stage::Running;
+        if quiet {
+            self.sounds.set_loops(&[]);
+            return;
+        }
+        let right = forward.cross(Vec3::Y).normalize_or(Vec3::X);
+        for cue in cues {
+            let (gain, pan) = cue.at.map_or((1.0, 0.0), |at| hear(eye, right, at, 45.0));
+            prepare(&mut self.sounds, self.editor.project(), cue.sound, None);
+            self.sounds.play(cue.sound as u64, gain * volume * 0.8, pan);
+        }
+        let mut voices = Vec::new();
+        for &(id, at, sound) in emitters {
+            let (gain, pan) = hear(eye, right, at, sound.range);
+            if gain <= 0.0 || voices.len() >= 24 {
+                continue;
+            }
+            voices.push(LoopVoice {
+                id,
+                sound: prepare(
+                    &mut self.sounds,
+                    self.editor.project(),
+                    sound.kind,
+                    sound.file,
+                ),
+                gain: gain * sound.volume * volume,
+                pan,
+            });
+        }
+        self.sounds.set_loops(&voices);
+    }
+
+    fn button(
+        &mut self,
+        renderer: &mut Renderer,
+        text: &str,
+        at: Vec2,
+        pixel: f32,
+        choice: Choice,
+    ) {
+        self.viewport.draw_text(renderer, text, at, pixel, PLAIN);
+        let half = Vec2::new(text.chars().count() as f32 * 6.0, 7.0) * pixel * 0.5;
+        // Generous enough for a thumb.
+        let half = (half + Vec2::splat(pixel * 5.0)).max(Vec2::splat(24.0));
+        self.play.buttons.push((at, half, choice));
+    }
+
+    pub fn draw_hud(&mut self, renderer: &mut Renderer, size: Vec2, input: &Input, vp: Mat4) {
+        self.play.buttons.clear();
+        let Some(simulation) = self.play.simulation.as_ref().filter(|s| s.has_player()) else {
+            return;
+        };
+        let touch = input.uses_touch();
+        let pixel = if size.x < 700.0 { 2.0 } else { 3.0 };
+        let middle = Vec2::new(size.x * 0.5, size.y * 0.3);
+        let line = Vec2::Y * pixel * 22.0;
+        if self.play.stage == Stage::Title {
+            let name = self.editor.project().name.to_uppercase();
+            let fit = (size.x * 0.9 / (name.chars().count().max(1) as f32 * 6.0)).min(pixel * 2.2);
+            self.viewport
+                .draw_text(renderer, &name, middle, fit, ACCENT);
+            let start = if touch {
+                "TAP TO PLAY"
+            } else {
+                "SPACE TO PLAY"
+            };
+            self.button(renderer, start, middle + line * 2.2, pixel, Choice::Start);
+            if self.saved {
+                let text = if touch { "CONTINUE" } else { "C TO CONTINUE" };
+                self.button(renderer, text, middle + line * 3.4, pixel, Choice::Continue);
+            }
+            return;
+        }
+        let state = (simulation.collectibles > 0 || self.play.score() > 0).then(|| {
+            let (score, found, all) = (
+                self.play.score(),
+                simulation.collected(),
+                simulation.collectibles,
+            );
+            if all > 0 {
+                format!("SCORE {score}   {found}/{all}")
+            } else {
+                format!("SCORE {score}")
+            }
+        });
+        let health = simulation.health;
+        let prompt = simulation.prompt && self.play.finished.is_none();
+        let bars: Vec<_> = simulation.foes().collect();
+        for (at, share) in bars {
+            self.viewport.draw_bar(renderer, vp, size, at, share);
+        }
+        if let Some(text) = state {
+            let at = Vec2::new(size.x * 0.5, pixel * 15.0);
+            self.viewport.draw_text(renderer, &text, at, pixel, PLAIN);
+        }
+        if let Some((now, max)) = health {
+            let at = Vec2::new(pixel * 8.0, pixel * 11.0);
+            self.viewport.draw_health(renderer, at, pixel, now, max);
+        }
+        if self.play.stage == Stage::Paused {
+            self.viewport
+                .draw_text(renderer, "PAUSED", middle, pixel * 1.5, ACCENT);
+            self.button(
+                renderer,
+                "RESUME",
+                middle + line * 1.8,
+                pixel,
+                Choice::Resume,
+            );
+            self.button(
+                renderer,
+                "RESTART",
+                middle + line * 3.0,
+                pixel,
+                Choice::Restart,
+            );
+            return;
+        }
+        if let Some(message) = self.play.finished.clone() {
+            self.viewport
+                .draw_text(renderer, &message, middle, pixel * 1.5, ACCENT);
+            let text = if touch {
+                "PLAY AGAIN"
+            } else {
+                "PRESS R TO RESTART"
+            };
+            self.button(
+                renderer,
+                text,
+                middle + line * 1.5,
+                pixel * 0.8,
+                Choice::Restart,
+            );
+            return;
+        }
+        if let Some((message, _)) = &self.play.toast {
+            self.viewport
+                .draw_text(renderer, message, middle, pixel, ACCENT);
+        }
+        if touch {
+            let corner = Vec2::new(size.x - 62.0, size.y - 66.0);
+            self.button(renderer, "JUMP", corner, 3.0, Choice::Jump);
+            if prompt {
+                self.button(renderer, "USE", corner - Vec2::Y * 74.0, 3.0, Choice::Use);
+            }
+            let at = Vec2::new(size.x - 34.0, 24.0);
+            self.button(renderer, "II", at, 2.0, Choice::Pause);
+            let (base, thumb) = self
+                .stick(input)
+                .map_or((Vec2::new(82.0, size.y - 88.0), Vec2::ZERO), |touch| {
+                    (touch.start, touch.position - touch.start)
+                });
+            self.viewport
+                .draw_stick(renderer, base, thumb.clamp_length_max(STICK), STICK);
+        } else {
+            let bottom = Vec2::new(size.x * 0.5, size.y - pixel * 12.0);
+            if prompt {
+                self.viewport
+                    .draw_text(renderer, "F TO USE", bottom, pixel, ACCENT);
+            } else if self.play.seconds < 7.0 && self.play.scene.is_none() {
+                let hint = "WASD MOVE   SPACE JUMP   DRAG OR Q/E LOOK   P PAUSE";
+                let fit = (size.x * 0.94 / (hint.len() as f32 * 6.0)).min(pixel * 0.67);
+                self.viewport.draw_text(renderer, hint, bottom, fit, PLAIN);
+            }
+        }
+    }
+}
+
+/// Registers a sound the first time it is needed.
+fn prepare(sounds: &mut Soundscape, project: &Project, kind: SoundKind, file: Option<Id>) -> u64 {
+    let imported = file.and_then(|id| project.sounds.iter().find(|sound| sound.id == id));
+    let Some(asset) = imported else {
+        let key = kind as u64;
+        if !sounds.has(key) {
+            sounds.load_samples(key, &crate::sounds::synthesize(kind), crate::sounds::RATE);
+        }
+        return key;
+    };
+    let key = FILE_SOUNDS + u64::from(asset.id);
+    if !sounds.has(key) {
+        let loaded = base64::decode(&*asset.data)
+            .map_err(|error| error.to_string())
+            .and_then(|bytes| sounds.load_file(key, &bytes));
+        if loaded.is_err() {
+            // Registered as silence, so a bad file is reported once.
+            sounds.load_samples(key, &[0.0; 64], crate::sounds::RATE);
+        }
+    }
+    key
+}

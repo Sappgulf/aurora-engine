@@ -23,7 +23,7 @@ mkdir -p "$APP/Contents/MacOS" "$APP/Contents/Helpers" "$RESOURCES/editor/tools/
 cp "$SOURCE/Info.plist" "$APP/Contents/Info.plist"
 swiftc -O -swift-version 5 -target "$(uname -m)-apple-macos26.0" -o "$APP/Contents/MacOS/Aurora Editor" "$SOURCE/main.swift"
 cp "$NODE" "$APP/Contents/Helpers/node"
-cp "$ROOT"/tools/aurora-editor/{server,packaging,agent,agent-scene,mcp}.mjs "$RESOURCES/editor/tools/aurora-editor/"
+cp "$ROOT"/tools/aurora-editor/{server,packaging,page,agent,agent-scene,mcp}.mjs "$RESOURCES/editor/tools/aurora-editor/"
 cp -R "$EDITOR" "$RESOURCES/editor/dist/aurora-editor"
 
 ICONS="$(mktemp -d)"

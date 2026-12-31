@@ -79,7 +79,9 @@ test("an agent builds, inspects, captures, plays, saves and exports the open pro
     expect((await mcp.use("get_project")).playing).toBe(false);
 
     await mcp.use("set_playing", { playing: true });
-    expect(await mcp.refused("delete_objects", { ids: [byName.Arch] })).toMatch(/Stop play mode/);
+    // Objects can change while the game runs, but not which scene is open.
+    expect((await mcp.use("update_objects", { updates: [{ id: byName.Arch, name: "Archway" }] })).updated[0].name).toBe("Archway");
+    expect(await mcp.refused("manage_scene", { action: "add", name: "Later" })).toMatch(/Stop play/i);
     await mcp.use("set_playing", { playing: false });
     expect((await mcp.use("delete_objects", { ids: [byName.Lamp, byName.Bulb] })).deleted).toBe(3);
 
@@ -111,7 +113,7 @@ test("scene settings, new components and keyboard deletion", async ({ page }) =>
     state: JSON.parse(window.auroraState()), project: JSON.parse(window.auroraDocument) }));
   await page.locator(".scene-row").first().click();
   await page.getByLabel("Look").selectOption("Night");
-  await expect.poll(async () => (await read()).project.scenes[0].environment?.ambient).toBeCloseTo(.18);
+  await expect.poll(async () => (await read()).project.scenes[0].environment?.ambient).toBeCloseTo(1.4);
   await page.getByLabel("Look").selectOption("Studio");
   await expect.poll(async () => (await read()).project.scenes[0].environment).toBeUndefined();
   await page.getByRole("button", { name: "Add object", exact: true }).click();
@@ -152,13 +154,12 @@ test("an agent finishes the playable sample, and a person can build and play a l
   try {
     await mcp.use("new_project", { template: "playground" });
     const forward = (seconds) => ({ seconds, forward: 1 });
-    // Up the ramp, wait for the ferry, ride it, run onto the launch pad, land, and reach the beacon.
-    const outcome = await mcp.raw("playtest", { steps: [{ seconds: .5 }, forward(3.55), { seconds: 1.95 }, forward(.5), { seconds: 3.6 }, forward(3.25), { seconds: .5 }, forward(1)] });
+    const outcome = await mcp.raw("playtest", { steps: [{ seconds: .5 }, forward(1.6)] });
     expect(outcome.isError).toBeFalsy();
-    await writeFile(info.outputPath("goal.jpg"), Buffer.from(outcome.content[0].data, "base64"));
-    const result = JSON.parse(outcome.content[1].text);
-    expect(result).toMatchObject({ finished: "You reached the beacon!", collectibles: 5 });
-    expect(result.score).toBeGreaterThanOrEqual(10);
+    await writeFile(info.outputPath("start.jpg"), Buffer.from(outcome.content[0].data, "base64"));
+    expect(JSON.parse(outcome.content[1].text)).toMatchObject({ finished: null, collectibles: 6, score: 1 });
+    // Bots have to find the key, open the gate, and ride the ferry to the beacon.
+    expect(await mcp.use("run_bots", { minutes: 60 })).toMatchObject({ has_goal: true, finished: true, collectibles: 6 });
     expect((await read()).state).toMatchObject({ playing: false, play: null, can_undo: false });
     expect(await mcp.refused("playtest", { steps: [{ seconds: 25 }, { seconds: 25 }] })).toContain("30 seconds");
 
@@ -172,6 +173,9 @@ test("an agent finishes the playable sample, and a person can build and play a l
     await page.locator(".object-menu").getByRole("button", { name, exact: true }).click();
     await expect(page.locator(".tree").getByRole("button", { name, exact: true })).toBeVisible();
   }
+  // New objects line up instead of overlapping. Bring this one into the player's way.
+  await page.getByLabel("Position X", { exact: true }).fill("0");
+  await page.getByLabel("Position X", { exact: true }).press("Enter");
   await page.getByLabel("Position Z", { exact: true }).fill("-3");
   await page.getByLabel("Position Z", { exact: true }).press("Enter");
   await page.getByLabel("Message", { exact: true }).fill("Nice!");
@@ -199,4 +203,85 @@ test("an agent finishes the playable sample, and a person can build and play a l
   await page.keyboard.press("Escape");
   await expect(play).toBeVisible();
   expect((await read()).project.scenes[0].entities).toHaveLength(4);
+});
+
+test("an agent makes a landscape game with rules, sound and enemies, edits it live, and shares it as one page", async ({ page, context }, info) => {
+  await page.goto("/");
+  await expect(page.getByRole("button", { name: "Play", exact: true })).toBeEnabled({ timeout: 25000 });
+  const mcp = agent();
+  const wav = info.outputPath("beep.wav"), html = info.outputPath("game.html");
+  const samples = Buffer.alloc(1600);
+  for (let i = 0; i < 800; i++) samples.writeInt16LE(Math.round(Math.sin(i / 4) * 9000), i * 2);
+  const header = Buffer.alloc(44);
+  header.write("RIFF"); header.writeUInt32LE(36 + samples.length, 4); header.write("WAVEfmt ", 8); header.writeUInt32LE(16, 16);
+  header.writeUInt16LE(1, 20); header.writeUInt16LE(1, 22); header.writeUInt32LE(8000, 24); header.writeUInt32LE(16000, 28);
+  header.writeUInt16LE(2, 32); header.writeUInt16LE(16, 34); header.write("data", 36); header.writeUInt32LE(samples.length, 40);
+  await writeFile(wav, Buffer.concat([header, samples]));
+  try {
+    await mcp.use("new_project", { name: "Tiny <quest>" });
+    const { sounds } = await mcp.use("manage_sound", { action: "import", path: wav });
+    expect(sounds).toEqual([{ id: expect.any(Number), name: "beep", encoded_bytes: expect.any(Number) }]);
+    const { created: [land] } = await mcp.use("create_objects", { objects: [{ name: "Land", components: { terrain: { size: 40, resolution: 65 }, scatter: [{ plant: "grass" }] } }] });
+    await mcp.use("sculpt_terrain", { id: land.id, strokes: [{ at: [0, 0], radius: 30, tool: "hills", amount: 4 }, { at: [0, 0], radius: 12, tool: "flatten", height: 1 }] });
+    await mcp.use("add_character", { name: "Hero", position: [0, 1.92, 4], components: { player: {}, health: { max: 2 } } });
+    const { created: [box, gate, beep] } = await mcp.use("create_objects", { objects: [
+      { name: "Box", position: [3, 8, 0], components: { mesh: {} } },
+      { name: "Gate", position: [0, 2.5, 0], scale: [3, 3, .4], components: { mesh: {}, rules: [{ when: { event: "use" }, once: true, do: [{ action: "set", variable: "open", value: 1 }, { action: "hide" }] }] } },
+      { name: "Beep", components: { sound: { file: sounds[0].id } } },
+    ] });
+    expect(beep.name).toBe("Beep");
+    const { objects: [rested] } = await mcp.use("drop_to_ground", { ids: [box.id] });
+    expect(rested.position[1]).toBeCloseTo(1.5, 1);
+    expect((await mcp.use("get_scene")).objects.find((item) => item.id === land.id).terrain?.heights).toBeUndefined();
+    expect(await mcp.refused("update_objects", { updates: [{ id: gate.id, components: { rules: [{ when: { event: "sneeze" }, do: [] }] } }] })).toContain("sneeze");
+
+    const opened = await mcp.use("playtest", { keep_playing: true, steps: [{ seconds: .9, forward: 1 }, { seconds: .3, interact: true }] });
+    expect(opened.variables).toMatchObject({ open: 1 });
+    // The running game takes the edit and keeps its progress.
+    await mcp.use("create_objects", { objects: [{ name: "Finish", position: [0, 2, -4], scale: [3, 2, 2], components: { trigger: { action: "goal", message: "Home" } } }] });
+    const done = await mcp.use("playtest", { steps: [{ seconds: 2, forward: 1 }] });
+    expect(done).toMatchObject({ finished: "Home" });
+
+    await mcp.use("export_project", { platform: "page", path: html });
+  } finally { mcp.close(); }
+  // The page has to work from disk, without a server.
+  const game = await context.newPage();
+  await game.goto(`file://${html}`);
+  await expect(game).toHaveTitle("Tiny <quest>");
+  await expect.poll(() => game.evaluate(() => JSON.parse(window.auroraState?.() || "null")?.objects), { timeout: 30000 }).toBe(6);
+  await expect(game.locator("#status")).toBeHidden();
+  await game.waitForTimeout(1500);
+  await game.screenshot({ path: info.outputPath("page.png") });
+});
+
+test("landscape, brushes and bots from the panels", async ({ page }, info) => {
+  await page.goto("/");
+  await expect(page.getByRole("button", { name: "Play", exact: true })).toBeEnabled({ timeout: 25000 });
+  const read = () => page.frameLocator("iframe").locator("canvas").evaluate(() => ({
+    state: JSON.parse(window.auroraState()), project: JSON.parse(window.auroraDocument) }));
+  await page.getByRole("button", { name: "Add object", exact: true }).click();
+  await page.getByRole("button", { name: "Landscape", exact: true }).click();
+  await expect(page.locator(".tree").getByRole("button", { name: "Landscape", exact: true })).toBeVisible();
+  const heights = async () => (await read()).project.scenes[0].entities.find((item) => item.components.terrain).components.terrain.heights;
+  const before = await heights();
+  await page.getByRole("button", { name: "Raise", exact: true }).click();
+  await expect(page.locator(".brush-bar")).toBeVisible();
+  const box = await page.locator("iframe").boundingBox();
+  await page.mouse.move(box.x + box.width * .3, box.y + box.height * .7);
+  await page.mouse.down();
+  await page.mouse.move(box.x + box.width * .4, box.y + box.height * .72, { steps: 8 });
+  await page.mouse.up();
+  await expect.poll(heights).not.toBe(before);
+  await page.screenshot({ path: info.outputPath("brush.png") });
+  await page.locator(".brush-bar button").click();
+  await expect(page.locator(".brush-bar")).toBeHidden();
+  await page.getByRole("button", { name: "Undo", exact: true }).click();
+  await expect.poll(heights).toBe(before);
+
+  await page.getByRole("button", { name: "Playtest", exact: true }).click();
+  await expect(page.locator(".library, main").first()).toContainText("Add a Player to the scene");
+  await page.getByRole("button", { name: "Add object", exact: true }).click();
+  await page.locator(".object-menu").getByRole("button", { name: "Player", exact: true }).click();
+  await page.getByRole("button", { name: "Run bots" }).click();
+  await expect(page.locator(".playtest-report")).toContainText("Places explored", { timeout: 60000 });
 });

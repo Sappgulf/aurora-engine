@@ -51,7 +51,7 @@ const modifier = /Mac|iPhone|iPad/.test(navigator.platform) ? "⌘" : "Ctrl+";
 const shortcuts = [
   ["W / E / R", "Move, rotate, or scale"], ["F", "Frame the selection"], ["Delete", "Delete the selection"],
   [`${modifier}D`, "Duplicate with children"], [`${modifier}Z / ⇧${modifier}Z`, "Undo or redo"], [`${modifier}S`, "Save the project"],
-  ["Right-drag", "Orbit"], ["Middle-drag or ⇧ right-drag", "Pan"], ["Scroll", "Zoom"], ["Esc", "Cancel a drag, stop Play, or restore panels"], ["In Play: WASD, Space", "Move and jump"], ["In Play: drag or Q / E", "Look around"], ["In Play: R", "Restart"], ["?", "Show this list"],
+  ["Right-drag", "Orbit"], ["Middle-drag or ⇧ right-drag", "Pan"], ["Scroll", "Zoom"], ["Esc", "Cancel a drag, stop Play, or restore panels"], ["In Play: WASD, Space", "Move and jump"], ["In Play: F", "Use a switch or door"], ["In Play: P / M", "Pause, or mute"], ["In Play: drag or Q / E", "Look around"], ["In Play: R", "Restart"], ["?", "Show this list"],
 ];
 export function ShortcutsDialog({ close }) {
   return <Dialog title="Keyboard shortcuts" close={close}>

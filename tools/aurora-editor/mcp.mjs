@@ -66,6 +66,11 @@ function launch(program, args, options = {}) {
 
 async function openEditor() {
   let editor = await findEditor();
+  // A window that is just loading connects shortly; opening another would compete with it.
+  for (let i = 0; i < 10 && editor && !editor.connected; i++) {
+    await new Promise((next) => setTimeout(next, 200));
+    editor = await findEditor();
+  }
   if (!editor?.connected) {
     const bundled = here.match(/^(.*?\.app)\/Contents\//)?.[1];
     const app = [bundled, "/Applications/Aurora Editor.app", join(homedir(), "Applications/Aurora Editor.app")]
@@ -124,7 +129,7 @@ function overview({ state, project }, editor) {
     project: project.name, open_scene: state.scene, startup_scene: project.startup, selected_object: state.selection,
     playing: state.playing, can_undo: state.can_undo, can_redo: state.can_redo,
     scenes: list(project.scenes), prefabs: list(project.prefabs),
-    models: project.assets.map(({ id, name, encoded_bytes }) => ({ id, name, encoded_bytes })),
+    models: project.assets.map(({ id, name, encoded_bytes }) => ({ id, name, encoded_bytes })), sounds: project.sounds ?? [],
     render: { ray_shadows: project.ray_traced_shadows, antialiasing: project.spatial_antialiasing, scale: project.render_scale },
     view: { target: state.view_target, yaw: degrees(state.view_angles[0]), pitch: degrees(state.view_angles[1]), distance: state.view_distance },
     ...(editor && { url: editor.url }),
@@ -183,18 +188,36 @@ const tint = (description) => ({ description: `${description} "#rrggbb" or [r,g,
 const object = (properties, required = []) => ({ type: "object", properties, required, additionalProperties: false });
 const optional = (schema) => ({ anyOf: [schema, { type: "null" }] });
 
+const sounds = ["coin", "jump", "launch", "hurt", "hit", "door", "click", "win", "lose", "fire", "wind", "water", "hum", "calm_music", "adventure_music"];
+const grounds = ["natural", "grass", "dirt", "rock", "sand", "snow"];
+const rule = object({
+  when: { type: "object", required: ["event"], properties: {
+    event: text("enter/exit: the player touches or leaves this object. use: the player presses F near it. defeated: this enemy or the player loses all health.", { enum: ["start", "enter", "exit", "use", "timer", "signal", "defeated"] }),
+    seconds: number("Interval, for timer", .1, 3600), name: text("Signal name, for signal") } },
+  if: { type: "array", maxItems: 16, description: "All must hold", items: object({
+    variable: text("Any name (0 until set), or score, health, collected"), is: text("Comparison", { enum: ["equal", "not_equal", "at_least", "at_most"] }), value: { type: "number" },
+  }, ["variable", "is", "value"]) },
+  do: { type: "array", minItems: 1, maxItems: 16, items: { type: "object", required: ["action"], description: "Fields by action: set/add {variable, value}; message {text}; signal {name}; show/hide {target?}; move {target?, offset:[x,y,z], seconds}; teleport {target}; damage {amount, negative heals}; checkpoint {}; play_sound {sound}; win {text?, scene?}; lose {text?}. target is an object name; without it the action affects this object.", properties: {
+    action: text("What happens", { enum: ["set", "add", "message", "signal", "show", "hide", "move", "teleport", "damage", "checkpoint", "play_sound", "win", "lose"] }),
+    variable: text("Variable name"), value: { type: "number" }, text: text("Up to 80 characters"), name: text("Signal name"), target: text("Object name"),
+    offset: vector("From the authored place"), seconds: number("Duration", 0, 600), amount: { type: "number" }, sound: text("Sound", { enum: sounds }), scene: id("Scene to continue in"),
+  } } },
+  once: flag("Run at most once per play"),
+}, ["when", "do"]);
+
 const components = {
   type: "object", additionalProperties: false,
   description: "Omitted fields keep their current value, or a default for a new component. Set a component to null to remove it.",
   properties: {
     mesh: optional(object({
       shape: text("Each shape fits a 1-unit box centred on the origin. A ramp rises toward -Z.", { enum: ["cube", "sphere", "plane", "cylinder", "pylon", "cone", "torus", "capsule", "ramp"] }),
+      surface: text("Built-in detail on top of the color", { enum: ["plain", "bricks", "planks", "tiles", "stone", "metal", "grass", "checker"] }),
       color: tint("Base color."), roughness: number("Roughness", .04, 1), metallic: number("Metallic", 0, 1),
       emission: number("Glow. 2–5 blooms strongly.", 0, 8),
     })),
     model: optional(id("Imported model ID")),
     light: optional(object({ color: tint("Light color."), intensity: number("Sun strength; 3 is typical", 0, 12) })),
-    point_light: optional(object({ color: tint("Light color."), intensity: number("5–40 suits a room-sized range", 0, 500), range: number("Reach in units", .1, 200) })),
+    point_light: optional(object({ color: tint("Light color."), intensity: number("5–40 suits a room-sized range", 0, 500), range: number("Reach in units", .1, 200), shadows: flag("Cast shadows. Up to 4 nearby lights do.") })),
     camera: optional(object({ fov: number("Vertical field of view in degrees", 15, 100) })),
     spin: optional(object({ degrees_per_second: number("Turn rate about local Y", -720, 720) })),
     motion: optional(object({ offset: vector("Furthest travel each way from the authored position"), period: number("Seconds per cycle", .1, 600), phase: number("Start point in the cycle", 0, 1) })),
@@ -211,7 +234,29 @@ const components = {
       points: { type: "integer", minimum: 0, maximum: 1000000 }, height: number("Launch height in units", .1, 100),
       scene: optional(id("Scene a goal continues in")), message: text("Shown on screen, up to 80 characters", { maxLength: 80 }),
     })),
+    health: optional(object({ max: number("Player's health. Enemies and damage lower it; at zero the player dies and respawns.", .1, 10000) })),
+    enemy: optional(object({
+      speed: number("Chasing speed", 0, 50), sight: number("Distance at which it notices the player", 0, 500), damage: number("Health lost per hit", 0, 10000),
+      height: number("Body height; the position is its middle. Jumping on it defeats it.", .4, 20),
+    })),
+    sound: optional(object({
+      kind: text("Looping sounds during Play", { enum: sounds }), file: id("Imported sound ID, instead of kind"),
+      volume: number("Loudness", 0, 1), range: number("Distance at which it fades out; 0 plays everywhere, for music", 0, 1000),
+    })),
+    animator: optional(object({
+      idle: text("Clip name; empty matches by name"), walk: text("Clip name"), jump: text("Clip name"), speed: number("Playback speed", 0, 10),
+    })),
+    rules: optional({ type: "array", maxItems: 32, description: "Game logic. Replaces the object's whole list.", items: rule }),
+    terrain: optional(object({
+      size: number("Units along each side", 4, 1000), resolution: { type: "integer", minimum: 9, maximum: 257, description: "Grid points per side; default 129" },
+    })),
+    scatter: optional({ type: "array", maxItems: 8, description: "Plants and rocks grown over this object's terrain or top. Replaces the whole list.", items: object({
+      plant: text("What grows", { enum: ["grass", "flowers", "bush", "tree", "pine", "rock"] }),
+      density: number("Per 100 square units. Grass 45, flowers 5, trees 0.5–2. At most 6000 of each are placed.", 0, 1000),
+      scale: number("Size", .05, 20), seed: { type: "integer", minimum: 0 }, ground: text("Only on this ground", { enum: grounds }),
+    }, ["plant"]) }),
     particles: optional(object({
+      look: text("Appearance", { enum: ["glow", "fire", "smoke"] }),
       color: tint("Particle color."), glow: number("Brightness", 0, 8), rate: number("Per second. rate × lifetime may not exceed 500", .1, 400), lifetime: number("Seconds", .1, 20),
       speed: number("Units per second along local +Y", 0, 50), spread: number("Cone half-angle in degrees", 0, 180), size: number("Diameter", .01, 10), gravity: number("Downward pull; negative rises", -50, 50),
     })),
@@ -326,12 +371,13 @@ const tools = {
     },
   },
   set_environment: {
-    description: "Set the open scene's sky, background, ambient light, exposure, bloom, and fog. Only the fields you pass change.",
+    description: "Set the open scene's sky, clouds, ambient light, exposure, bloom, fog, and screen effects. With sky on, the sky and sun light the whole scene. Only the fields you pass change.",
     input: object({
-      reset: flag("Return to the neutral studio look"), sky: flag("Draw a gradient sky with a sun disc"),
+      reset: flag("Return to the neutral studio look"), sky: flag("Draw a sky with sun, clouds, and stars when it is dark"),
       background: tint("Background, or the top of the sky."), horizon: tint("Sky colour at the horizon."),
       ambient: number("Ambient light; 0.2 is night, 2 is bright studio", 0, 8), exposure: number("Exposure", .1, 8),
-      bloom: number("Glow around bright areas", 0, 3), fog: number("Fog density; 0.01–0.05 is typical", 0, .5),
+      bloom: number("Glow around bright areas", 0, 3), fog: number("Fog density; 0.003–0.02 is typical outdoors", 0, .5),
+      clouds: number("Cloud cover", 0, 1), occlusion: number("Darkening where surfaces meet; 0.7 is typical", 0, 2), reflections: flag("Mirror nearby objects in smooth surfaces"),
     }),
     run: async ({ reset, ...fields }) => {
       const { state, project } = await snapshot();
@@ -385,6 +431,56 @@ const tools = {
       return { models: overview(result).models, created: createdObjects(result) };
     },
   },
+  sculpt_terrain: {
+    description: "Shape or paint an object's terrain as one undo step. Coordinates are x, z in the terrain's own space, with 0, 0 in the middle. Strokes run in order, for example hills over everything, then flatten where the player starts and where buildings stand, then paint a path.",
+    input: object({ id: id("Object with a terrain component"), strokes: { type: "array", minItems: 1, maxItems: 512, items: object({
+      at: { type: "array", items: { type: "number" }, minItems: 2, maxItems: 2, description: "Middle, as x, z" }, radius: number("Reach; effects fade toward the edge", .1, 1500),
+      tool: text("Brush", { enum: ["raise", "smooth", "flatten", "hills", "paint"] }), amount: number("raise: height in the middle, negative digs. hills: greatest height.", -300, 300),
+      height: number("flatten: target height", -300, 300), strength: number("smooth and flatten: 0–1, default 1", 0, 1), scale: number("hills: distance between them, default 25", 1, 1000),
+      seed: { type: "integer", minimum: 0, description: "hills: variation" }, ground: text("paint: ground type. natural is grass that turns to rock on slopes.", { enum: grounds }),
+    }, ["at", "radius", "tool"]) } }, ["id", "strokes"]),
+    run: async ({ id: target, strokes }) => {
+      await openOwner(await snapshot(), [target]);
+      await command("edit", { op: "sculpt", id: target, strokes: strokes.map(({ at, radius, tool, amount, height, strength = 1, scale = 25, seed = 1, ground = "natural" }) => ({ at, radius, brush: {
+        raise: { tool, amount: amount ?? 1 }, smooth: { tool, strength }, flatten: { tool, height: height ?? 0, strength },
+        hills: { tool, amount: amount ?? 5, scale, seed }, paint: { tool, ground },
+      }[tool] })) });
+      return { sculpted: target, strokes: strokes.length };
+    },
+  },
+  add_character: {
+    description: "Add the built-in animated explorer, a ready-made robot that idles, walks, and jumps. Give it a player component to control it, or an enemy component to have it chase the player.",
+    input: object({ name: text("1–80 characters"), position: vector("Its middle; 0.92 above the floor"), components }, ["name"]),
+    run: async ({ name, position = [0, .92, 0], components: parts = { player: {} } }) => {
+      const result = await command("add_character", { name, position, components: applyComponents({}, parts) });
+      return { created: createdObjects(result) };
+    },
+  },
+  drop_to_ground: {
+    description: "Rest objects on whatever is below them: terrain, floors, or other objects.",
+    input: object({ ids: { type: "array", minItems: 1, items: { type: "integer" } } }, ["ids"]),
+    run: async ({ ids }) => {
+      await openOwner(await snapshot(), ids);
+      let result;
+      for (const target of ids) { await command("select", target); result = await command("drop"); }
+      return { objects: ids.map((target) => { const { entity } = findObject(result.project, target); return { id: target, position: entity.transform.position }; }) };
+    },
+  },
+  manage_sound: {
+    description: "import: bring in a local .wav, .mp3, .ogg, or .flac file up to 8 MiB; use it through components.sound.file. delete: remove an unused sound.",
+    input: object({ action: text("What to do", { enum: ["import", "delete"] }), path: text("Absolute path for import"), sound: id("Sound ID for delete") }, ["action"]),
+    run: async ({ action, path, sound }) => {
+      if (action === "delete") {
+        if (sound === undefined) throw new Error("Provide the sound ID.");
+        return { sounds: overview(await command("edit", { op: "remove_sound", sound })).sounds };
+      }
+      if (!path || !isAbsolute(path) || ![".wav", ".mp3", ".ogg", ".flac"].includes(extname(path).toLowerCase())) {
+        throw new Error("Provide an absolute path to a .wav, .mp3, .ogg, or .flac file.");
+      }
+      if ((await stat(path)).size > 8 * 1024 * 1024) throw new Error("The sound exceeds 8 MiB.");
+      return { sounds: overview(await call("import_sound", { name: basename(path), data: (await readFile(path)).toString("base64") })).sounds };
+    },
+  },
   select_object: {
     description: "Select an object for the person using the editor, opening its scene if needed, and frame it in the view.",
     input: object({ id: optional(id("Object ID, or null to clear the selection")) }, ["id"]),
@@ -424,7 +520,7 @@ const tools = {
     },
   },
   set_playing: {
-    description: "Start or stop Play, which runs animation, physics, and gameplay. Editing needs Play stopped. To test a level yourself, use playtest.",
+    description: "Start or stop Play, which runs animation, physics, and gameplay. Objects can be edited while it runs, and the game continues with the change. To test a level yourself, use playtest.",
     input: object({ playing: flag("true to play, false to stop") }, ["playing"]),
     run: async ({ playing }) => ({ playing: (await command("play", playing)).state.playing }),
   },
@@ -435,7 +531,7 @@ const tools = {
         type: "array", minItems: 1, maxItems: 64, description: "Run in order, 30 seconds in total. At the default speed of 5, one second of forward is 5 units.",
         items: object({
           seconds: number("How long to hold this input", 0, 20), forward: number("1 forward, -1 back", -1, 1), right: number("1 right, -1 left", -1, 1),
-          jump: flag("Jump as the step begins"), turn: number("Degrees to turn right over the step", -720, 720), look_up: number("Degrees to tilt up over the step", -180, 180),
+          jump: flag("Jump as the step begins"), interact: flag("Press Use as the step begins, for switches and doors"), turn: number("Degrees to turn right over the step", -720, 720), look_up: number("Degrees to tilt up over the step", -180, 180),
         }, ["seconds"]),
       },
       restart: flag("Begin from the start even if already playing"), keep_playing: flag("Leave Play running afterwards"),
@@ -445,7 +541,7 @@ const tools = {
       if (!before.playing) await command("play", true);
       else if (restart) await command("restart");
       try {
-        await command("drive", steps.map(({ seconds, forward = 0, right = 0, jump = false, turn = 0, look_up: up = 0 }) => ({ walk: [right, forward], jump, turn: [turn, up], seconds })));
+        await command("drive", steps.map(({ seconds, forward = 0, right = 0, jump = false, interact = false, turn = 0, look_up: up = 0 }) => ({ walk: [right, forward], jump, interact, turn: [turn, up], seconds })));
         const path = [];
         const deadline = Date.now() + 90_000;
         let play;
@@ -463,6 +559,21 @@ const tools = {
       }
     },
   },
+  run_bots: {
+    description: "Have bots explore the open scene to find out whether it can be finished, what is never reached, and where players die. Far more thorough than playing it yourself. Leaves a heatmap in the editor, shown in the returned picture. Uses the scene as it is now, so run it again after changes.",
+    input: object({ minutes: number("Simulated minutes to play, default 10. Use 30 or more for long levels.", .5, 60) }),
+    run: async ({ minutes = 10 }) => {
+      await command("bots", { minutes });
+      const deadline = Date.now() + 240_000;
+      let report;
+      do {
+        await new Promise((next) => setTimeout(next, 500));
+        report = (await snapshot()).state.bots;
+        if (!report) throw new Error("The scene changed during the test, so it was stopped.");
+      } while (report.running && Date.now() < deadline);
+      return { image: await call("screenshot", { max_width: 960 }), summary: report };
+    },
+  },
   history: {
     description: "Undo or redo edits, including edits made by the person using the editor.",
     input: object({ action: text("Direction", { enum: ["undo", "redo"] }), steps: { type: "integer", minimum: 1, maximum: 80 } }, ["action"]),
@@ -474,7 +585,7 @@ const tools = {
     },
   },
   new_project: {
-    description: "Replace the open project with a blank one, the Signal Station sample, or a small playable platformer. This clears undo history, so save_project first if the current work matters.",
+    description: "Replace the open project with a blank one, the Signal Station sample, or a small playable adventure. This clears undo history, so save_project first if the current work matters.",
     destructive: true, input: object({ template: text("Starting point", { enum: ["blank", "sample", "playground"] }), name: text("Project name") }),
     run: async ({ template = "blank", name }) => {
       let result = await command(template);
@@ -499,10 +610,11 @@ const tools = {
     },
   },
   export_project: {
-    description: "Package the project as a zip. native: an app for this computer. web: a WebGPU site.",
-    destructive: true, input: object({ platform: text("Target", { enum: ["native", "web"] }), path: text("Absolute path ending in .zip"), overwrite: flag("Replace an existing file") }, ["platform", "path"]),
+    description: "Package the project. page: one .html file that plays anywhere, easiest to share. web: a zipped WebGPU site. native: a zipped app for this computer.",
+    destructive: true, input: object({ platform: text("Target", { enum: ["page", "web", "native"] }), path: text("Absolute path ending in .html for page, otherwise .zip"), overwrite: flag("Replace an existing file") }, ["platform", "path"]),
     run: async ({ platform, path, overwrite }) => {
-      if (!path.endsWith(".zip")) throw new Error("The path must end in .zip.");
+      const ending = platform === "page" ? ".html" : ".zip";
+      if (!path.endsWith(ending)) throw new Error(`The path must end in ${ending}.`);
       const { project } = await call("snapshot", { full: true });
       const editor = await findEditor();
       const response = await request(editor, `/api/export/${platform}`, JSON.stringify(project));
@@ -526,11 +638,36 @@ Workflow: open_editor, then get_project and get_scene. Build with create_objects
 
 Conventions: +Y is up, units are metres, rotations are XYZ Euler degrees, child transforms are relative to the parent. Primitives are 1 unit across and centred, so a cube of scale [2,1,2] resting on the ground has position y = 0.5. A scene uses its first directional light and first camera. Cameras and directional lights point along their -Z axis; set look_at to aim them. Up to 16 point lights are drawn at once.
 
-Games: every mesh is solid in Play without any setup. Add one object with a player component, then triggers for pickups, launch pads, hazards, and goals, and body {kind:"dynamic"} for things that fall. A player jumps 1.4 units high and about 3.5 units far by default. Falling off the world returns the player to the start. Verify that a level can be finished with playtest.
+Games: every mesh is solid in Play without any setup. Add one object with a player component, then triggers for pickups, launch pads, hazards, and goals, and body {kind:"dynamic"} for things that fall. A player jumps 1.4 units high and about 3.5 units far by default. Falling off the world returns the player to the start. Game logic is rules on objects: when something happens, if conditions hold, do actions. Example, a door opened by a key: the key has rules [{when:{event:"enter"},once:true,do:[{action:"add",variable:"keys",value:1},{action:"hide"}]}] and the door has rules [{when:{event:"use"},if:[{variable:"keys",is:"at_least",value:1}],do:[{action:"move",offset:[0,3,0],seconds:1}]}]. Give the player health and add enemies for danger; add checkpoints in longer levels. Verify that a level can be finished with run_bots, and feel it out with playtest.
 
-Limits: 512 objects per scene, 32 scenes, 32 prefabs, 32 models. Prefab instances cannot be nested inside prefabs.
+Outdoors: create one object with terrain and scatter components, shape it with sculpt_terrain, then use set_environment with sky: true and a directional light for the sun. Use drop_to_ground to rest things on the land. Use add_character for the player. Good looks come from a low sun, mesh surfaces, a few shadowed point lights, and fire or smoke particles.
+
+Limits: 2048 objects per scene, 32 scenes, 32 prefabs, 32 models, 32 sounds, 32 rules per object. Prefab instances cannot be nested inside prefabs.
 
 A failed call changes nothing. Do not replace the open project with new_project or open_project unless the user asked for that or has nothing to keep.`;
+
+// ------------------------------------------------------------------- prompts
+
+const prompts = {
+  make_game: {
+    title: "Make a game", description: "Build a complete, playable game from an idea, and test that it can be finished.",
+    arguments: [{ name: "idea", description: "What the game is about", required: true }],
+    text: ({ idea }) => `Make a complete, playable game in Aurora Editor: ${idea}
+
+1. Call open_editor and get_project. If the open project has work in it, ask before replacing it, or add a scene instead.
+2. Plan the level in a few sentences: where the player starts, what they do, what is in the way, how they win, and about how long it takes.
+3. Build the world first (terrain or floors, sky, sun, lights), then the player, then the path, then goals, rules, enemies, sounds, and details. Create whole groups in one call.
+4. Take a clean screenshot from a few angles and fix what looks empty, floating, too dark, or out of scale.
+5. Call run_bots. If the bots cannot finish or never reach something, fix the level and run them again until they can.
+6. Use playtest for a short stretch to check how it feels, then stop Play and tell me how to play it.`,
+  },
+  improve_level: {
+    title: "Improve this level", description: "Test the open scene with bots, then fix what they find and make it look better.", arguments: [],
+    text: () => `Improve the scene that is open in Aurora Editor without changing its idea.
+
+Call get_scene and take a screenshot. Call run_bots and read the report: whether it can be finished, what is never reached, and where players die. Fix real problems with small edits, then run the bots again to confirm. Finally improve lighting, surfaces, and sound where they fall short, and summarize what you changed and why.`,
+  },
+};
 
 // ------------------------------------------------------------------ protocol
 
@@ -552,12 +689,20 @@ async function dispatch(method, params = {}) {
   switch (method) {
     case "initialize": return {
       protocolVersion: PROTOCOLS.includes(params.protocolVersion) ? params.protocolVersion : PROTOCOLS[0],
-      capabilities: { tools: {} }, serverInfo: { name: "aurora-editor", version: "1.0.0" }, instructions,
+      capabilities: { tools: {}, prompts: {} }, serverInfo: { name: "aurora-editor", version: "1.0.0" }, instructions,
     };
     case "ping": return {};
     case "tools/list": return { tools: Object.entries(tools).map(([name, { description, input, readOnly = false, destructive = false }]) => ({
       name, description, inputSchema: input, annotations: { readOnlyHint: readOnly, destructiveHint: destructive, openWorldHint: false },
     })) };
+    case "prompts/list": return { prompts: Object.entries(prompts).map(([name, { text: _, ...prompt }]) => ({ name, ...prompt })) };
+    case "prompts/get": {
+      if (!Object.hasOwn(prompts, params.name)) throw Object.assign(new Error(`Unknown prompt ${params.name}.`), { code: -32602 });
+      const prompt = prompts[params.name];
+      const missing = prompt.arguments.find((item) => item.required && !params.arguments?.[item.name]);
+      if (missing) throw Object.assign(new Error(`Missing argument "${missing.name}".`), { code: -32602 });
+      return { description: prompt.description, messages: [{ role: "user", content: { type: "text", text: prompt.text(params.arguments ?? {}) } }] };
+    }
     case "tools/call": return runTool(params);
     default: throw Object.assign(new Error(`Method not found: ${method}`), { code: -32601 });
   }

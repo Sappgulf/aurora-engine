@@ -48,6 +48,14 @@ pub enum Command {
     RemoveModel {
         asset: Id,
     },
+    RemoveSound {
+        sound: Id,
+    },
+    /// Shape or paint a terrain. All strokes are one undo step.
+    Sculpt {
+        id: Id,
+        strokes: Vec<Stroke>,
+    },
     AddModel {
         asset: Id,
     },
@@ -186,11 +194,43 @@ impl Editor {
         Ok(())
     }
 
-    pub fn import_model(&mut self, name: String, data: Arc<str>) -> Result<(), String> {
+    /// Adds a model and places it. `components` join it on the new object.
+    pub fn import_model(
+        &mut self,
+        name: String,
+        data: Arc<str>,
+        components: Components,
+    ) -> Result<(), String> {
         let mut candidate = self.current.clone();
         let id = candidate.project.allocate()?;
         candidate.project.assets.push(ModelAsset { id, name, data });
         candidate.edit(Command::AddModel { asset: id })?;
+        if let Some(placed) = candidate.selected {
+            candidate.entity_mut(placed)?.components = Components {
+                model: Some(id),
+                ..components
+            };
+        }
+        self.apply_snapshot(candidate)
+    }
+
+    /// Applies commands as part of the latest undo step.
+    pub fn amend(&mut self, commands: Vec<Command>) -> Result<(), String> {
+        let mut candidate = self.current.clone();
+        for command in commands {
+            candidate.edit(command)?;
+        }
+        candidate.project.validate()?;
+        self.current = candidate;
+        self.changed();
+        Ok(())
+    }
+
+    /// Adds a sound file and lets the selected object play it, when there is one.
+    pub fn import_sound(&mut self, name: String, data: Arc<str>) -> Result<(), String> {
+        let mut candidate = self.current.clone();
+        let id = candidate.project.allocate()?;
+        candidate.project.sounds.push(ModelAsset { id, name, data });
         self.apply_snapshot(candidate)
     }
 
@@ -435,6 +475,30 @@ impl Snapshot {
                     return Err("Model not found".into());
                 }
             }
+            Command::RemoveSound { sound } => {
+                let used = self
+                    .project
+                    .scenes
+                    .iter()
+                    .chain(&self.project.prefabs)
+                    .flat_map(|scene| &scene.entities)
+                    .any(|item| item.components.sound.is_some_and(|s| s.file == Some(sound)));
+                if used {
+                    return Err("Objects still play this sound".into());
+                }
+                let count = self.project.sounds.len();
+                self.project.sounds.retain(|item| item.id != sound);
+                if self.project.sounds.len() == count {
+                    return Err("Sound not found".into());
+                }
+            }
+            Command::Sculpt { id, strokes } => self
+                .entity_mut(id)?
+                .components
+                .terrain
+                .as_mut()
+                .ok_or("This object has no terrain")?
+                .sculpt(&strokes)?,
             Command::AddModel { asset } => {
                 let name = self
                     .project
@@ -496,7 +560,20 @@ impl Snapshot {
                 }
                 self.scene_mut().environment = environment;
             }
-            Command::Rename { id, name } => self.entity_mut(id)?.name = name,
+            Command::Rename { id, name } => {
+                let old = std::mem::replace(&mut self.entity_mut(id)?.name, name.clone());
+                let entities = &mut self.scene_mut().entities;
+                // Rules find objects by name, so they follow a rename.
+                if !entities.iter().any(|item| item.name == old) {
+                    entities
+                        .iter_mut()
+                        .flat_map(|item| &mut item.components.rules)
+                        .flat_map(|rule| &mut rule.actions)
+                        .filter_map(Action::target_mut)
+                        .filter(|target| **target == old)
+                        .for_each(|target| target.clone_from(&name));
+                }
+            }
             Command::Reparent { id, parent } => self.entity_mut(id)?.parent = parent,
             Command::SetTransform { id, transform } => self.entity_mut(id)?.transform = transform,
             Command::SetComponents { id, components } => {
@@ -522,7 +599,7 @@ impl Snapshot {
                 let scene = self.scene_mut();
                 let ids = scene.subtree_ids(id);
                 if scene.entities.len() + ids.len() > MAX_ENTITIES {
-                    return Err("Duplicating this subtree exceeds 512 authored objects".into());
+                    return Err("Duplicating this subtree exceeds 2048 authored objects".into());
                 }
                 let sources: Vec<_> = scene
                     .entities
@@ -823,15 +900,15 @@ mod tests {
         project.scenes[0]
             .entities
             .push(Entity::new(root, "Group".into()));
-        for _ in 0..256 {
+        for _ in 0..1024 {
             let mut child = Entity::new(project.allocate().unwrap(), "Child".into());
             child.parent = Some(root);
             project.scenes[0].entities.push(child);
         }
         let mut e = Editor::new(project).unwrap();
         assert!(e.apply(Command::Duplicate { id: root }).is_err());
-        assert_eq!(e.project().next_id, 259);
-        assert_eq!(e.scene().entities.len(), 257);
+        assert_eq!(e.project().next_id, 1027);
+        assert_eq!(e.scene().entities.len(), 1025);
         assert!(!e.can_undo());
     }
 
@@ -910,7 +987,8 @@ mod tests {
     #[test]
     fn reimport_preserves_references_and_selection_and_is_reversible() {
         let mut e = Editor::new(Project::blank()).unwrap();
-        e.import_model("Bench".into(), "YQ==".into()).unwrap();
+        e.import_model("Bench".into(), "YQ==".into(), Components::default())
+            .unwrap();
         let first = e.selected().unwrap();
         let id = e.project().assets[0].id;
         e.apply(Command::SavePrefab {
@@ -959,7 +1037,8 @@ mod tests {
     #[test]
     fn undo_asset_budget_counts_only_distinct_retired_buffers() {
         let mut e = Editor::new(Project::blank()).unwrap();
-        e.import_model("Model".into(), "aaaa".into()).unwrap();
+        e.import_model("Model".into(), "aaaa".into(), Components::default())
+            .unwrap();
         let id = e.project().assets[0].id;
         e.reimport_model(id, "bbbb".into()).unwrap();
         e.reimport_model(id, "cccc".into()).unwrap();
@@ -1020,5 +1099,76 @@ mod tests {
         assert_eq!(editor.project().startup, other);
         editor.undo();
         assert_eq!(editor.project().startup, 1);
+    }
+
+    #[test]
+    fn rules_follow_renamed_objects_and_sculpting_is_one_undo_step() {
+        let mut e = Editor::new(Project::blank()).unwrap();
+        let node = |name: &str, components: &str| {
+            format!(r#"{{"name":"{name}","components":{components}}}"#)
+        };
+        let nodes = [
+            node("Door", "{}"),
+            node(
+                "Plate",
+                r#"{"rules":[{"when":{"event":"enter"},"do":[{"action":"hide","target":"Door"}]}]}"#,
+            ),
+        ]
+        .join(",");
+        let add = format!(r#"{{"op":"add_tree","parent":null,"nodes":[{nodes}]}}"#);
+        e.apply(serde_json::from_str(&add).unwrap()).unwrap();
+        let [door, plate] = [0, 1].map(|at| e.scene().entities[at].id);
+        e.apply(Command::Rename {
+            id: door,
+            name: "Gate".into(),
+        })
+        .unwrap();
+        let rule = &e.scene().entity(plate).unwrap().components.rules[0];
+        assert_eq!(
+            rule.actions[0],
+            Action::Hide {
+                target: Some("Gate".into())
+            }
+        );
+
+        let components = Components {
+            terrain: Some(Terrain::flat(20.0, 21)),
+            ..Components::default()
+        };
+        e.apply(Command::SetComponents {
+            id: door,
+            components: components.into(),
+        })
+        .unwrap();
+        let stroke = |x: f32| Stroke {
+            at: [x, 0.0],
+            radius: 4.0,
+            brush: Brush::Raise { amount: 2.0 },
+        };
+        e.apply(Command::Sculpt {
+            id: door,
+            strokes: vec![stroke(-3.0), stroke(3.0)],
+        })
+        .unwrap();
+        let peak = |e: &Editor| {
+            let land = e
+                .scene()
+                .entity(door)
+                .unwrap()
+                .components
+                .terrain
+                .clone()
+                .unwrap();
+            land.surface(glam::Vec2::new(3.0, 0.0)).0
+        };
+        assert!(peak(&e) > 1.9);
+        e.undo();
+        assert_eq!(peak(&e), 0.0);
+        assert!(e
+            .apply(Command::Sculpt {
+                id: plate,
+                strokes: vec![stroke(0.0)]
+            })
+            .is_err());
     }
 }

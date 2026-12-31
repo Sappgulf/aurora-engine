@@ -11,6 +11,8 @@ struct PostUniforms {
     film_grain: f32,
     speed_streaks: f32,
     spatial_aa: f32,
+    // x = film tone and wide bloom, y = sharpening
+    film: vec4<f32>,
     lights: array<vec4<f32>, 16>,
     light_colors: array<vec4<f32>, 16>,
 }
@@ -21,6 +23,9 @@ var t_scene: texture_2d<f32>;
 var s_scene: sampler;
 @group(0) @binding(2)
 var<uniform> u: PostUniforms;
+
+@group(0) @binding(3)
+var t_bloom: texture_2d<f32>;
 
 struct VsOut {
     @builtin(position) pos: vec4<f32>,
@@ -49,6 +54,28 @@ fn tonemap_aces(c: vec3<f32>) -> vec3<f32> {
     let d = 0.59;
     let e = 0.14;
     return clamp((c * (a * c + b)) / (c * (cc * c + d) + e), vec3<f32>(0.0), vec3<f32>(1.0));
+}
+
+// AgX: bright colors fade to white the way film does, instead of clipping to
+// neon. Troy Sobotka's transform, with Benjamin Wrensch's curve fit.
+fn tonemap_agx(c: vec3<f32>) -> vec3<f32> {
+    let into = mat3x3<f32>(
+        0.842479062253094, 0.0423282422610123, 0.0423756549057051,
+        0.0784335999999992, 0.878468636469772, 0.0784336,
+        0.0792237451477643, 0.0791661274605434, 0.879142973793104);
+    let out_of = mat3x3<f32>(
+        1.19687900512017, -0.0528968517574562, -0.0529716355144438,
+        -0.0980208811401368, 1.15190312990417, -0.0980434501171241,
+        -0.0990297440797205, -0.0989611768448433, 1.15107367264116);
+    let x = clamp((log2(max(into * c, vec3<f32>(1e-10))) + 12.47393) / 16.5, vec3<f32>(0.0), vec3<f32>(1.0));
+    let x2 = x * x;
+    let x4 = x2 * x2;
+    var y = 15.5 * x4 * x2 - 40.14 * x4 * x + 31.96 * x4 - 6.868 * x2 * x + 0.4298 * x2 + 0.1191 * x - 0.00232;
+    // A little more contrast and color than the neutral base look.
+    y = pow(max(y, vec3<f32>(0.0)), vec3<f32>(1.4));
+    let gray = dot(y, vec3<f32>(0.2126, 0.7152, 0.0722));
+    y = gray + (y - gray) * 1.42;
+    return pow(clamp(out_of * y, vec3<f32>(0.0), vec3<f32>(1.0)), vec3<f32>(2.2));
 }
 
 fn hash_noise(seed: vec2<f32>) -> f32 {
@@ -114,6 +141,17 @@ fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
         color = max(color + vec3<f32>(r - sample.r, 0.0, b - sample.b), vec3<f32>(0.0));
     }
 
+    if u.film.y > 0.0 {
+        // Bring back the crispness that temporal averaging softens.
+        let n = textureSampleLevel(t_scene, s_scene, uv - vec2<f32>(0.0, texel.y), 0.0).rgb;
+        let s = textureSampleLevel(t_scene, s_scene, uv + vec2<f32>(0.0, texel.y), 0.0).rgb;
+        let e = textureSampleLevel(t_scene, s_scene, uv + vec2<f32>(texel.x, 0.0), 0.0).rgb;
+        let w = textureSampleLevel(t_scene, s_scene, uv - vec2<f32>(texel.x, 0.0), 0.0).rgb;
+        let low = min(color, min(min(n, s), min(e, w)));
+        let high = max(color, max(max(n, s), max(e, w)));
+        color = clamp(color + (color - (n + s + e + w) * 0.25) * u.film.y, low, high);
+    }
+
     // Analytic point lights are added in HDR space. Radius is expressed in
     // viewport-height UV units so circles remain circular on wide displays.
     let aspect = u.texel_y / u.texel_x;
@@ -129,8 +167,10 @@ fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
         color += u.light_colors[i].rgb * falloff * falloff * light.w;
     }
 
-    // Skip all nine taps when bloom has no contribution.
-    if abs(u.bloom_intensity) > 0.00001 {
+    if u.film.x > 0.5 {
+        let glow = textureSampleLevel(t_bloom, s_scene, uv, 0.0).rgb;
+        color = mix(color, glow, clamp(u.bloom_intensity * 0.12, 0.0, 0.5));
+    } else if abs(u.bloom_intensity) > 0.00001 {
         // Cheap bloom: threshold + multi-tap blur on bright areas
         var bloom = vec3<f32>(0.0);
         var wsum = 0.0;
@@ -165,9 +205,16 @@ fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
     color *= mix(1.0, vig, u.vignette_strength);
 
     // Subtle pulse
-    color *= 0.97 + 0.03 * sin(u.time * 1.5);
+    if u.film.x < 0.5 { color *= 0.97 + 0.03 * sin(u.time * 1.5); }
 
-    var tonemapped = tonemap_aces(color);
+    var tonemapped: vec3<f32>;
+    if u.film.x > 0.5 {
+        tonemapped = tonemap_agx(color * 1.55);
+        // Breaks up banding in smooth skies.
+        tonemapped += (hash_noise(uv * 917.0) - 0.5) / 255.0;
+    } else {
+        tonemapped = tonemap_aces(color);
+    }
 
     // Animated film grain, applied post-tonemap like a camera sensor overlay.
     if (u.film_grain > 0.001) {

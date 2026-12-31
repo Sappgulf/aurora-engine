@@ -1,40 +1,9 @@
-struct PointLight {
-    // xyz = world position, w = range
-    position_range: vec4<f32>,
-    // rgb = color multiplied by intensity
-    radiance: vec4<f32>,
-}
-
-struct Scene {
-    view_proj: mat4x4<f32>,
-    inv_view_proj: mat4x4<f32>,
-    light_view_proj: mat4x4<f32>,
-    camera_pos: vec4<f32>,
-    light_dir: vec4<f32>,
-    // rgb = color, a = intensity
-    light_color: vec4<f32>,
-    // rgb = zenith color, a = sun intensity
-    sky_zenith: vec4<f32>,
-    // rgb = horizon color
-    sky_horizon: vec4<f32>,
-    // x = shadows enabled, y = depth bias, z = shadow texel size
-    shadow_params: vec4<f32>,
-    // x = environment intensity, y = exposure, z = point light count
-    environment: vec4<f32>,
-    // rgb = linear fog color, a = density
-    fog: vec4<f32>,
-    point_lights: array<PointLight, 16>,
-}
-
-@group(0) @binding(0)
-var<uniform> scene: Scene;
-
 struct Object {
     model: mat4x4<f32>,
     normal_model: mat4x4<f32>,
     base_color: vec4<f32>,
     emissive: vec4<f32>,
-    // x = metallic, y = roughness
+    // x = metallic, y = roughness, z = built-in surface, w = has a normal map
     metallic_roughness: vec4<f32>,
 }
 
@@ -42,7 +11,7 @@ struct Object {
 var<uniform> object: Object;
 
 @group(2) @binding(0)
-var shadow_map: texture_depth_2d;
+var shadow_map: texture_depth_2d_array;
 
 @group(2) @binding(1)
 var shadow_sampler_cmp: sampler_comparison;
@@ -57,6 +26,15 @@ var ray_data: texture_2d<f32>;
 var base_color_map: texture_2d<f32>;
 @group(3) @binding(1)
 var base_color_sampler: sampler;
+@group(3) @binding(2)
+var normal_map: texture_2d<f32>;
+// g = roughness, b = metallic, as in glTF
+@group(3) @binding(3)
+var metallic_roughness_map: texture_2d<f32>;
+@group(3) @binding(4)
+var emissive_map: texture_2d<f32>;
+@group(2) @binding(2)
+var point_shadow_maps: texture_depth_cube_array;
 
 struct VertexInput {
     @location(0) position: vec3<f32>,
@@ -69,16 +47,34 @@ struct VertexOutput {
     @location(0) world_pos: vec3<f32>,
     @location(1) world_normal: vec3<f32>,
     @location(2) uv: vec2<f32>,
+    // Object space in world units, so built-in surfaces never stretch.
+    @location(3) local_pos: vec3<f32>,
+    @location(4) local_normal: vec3<f32>,
+}
+
+// Plants bend more the higher `reach` says they are above their root.
+fn wind(at: vec3<f32>, reach: f32) -> vec3<f32> {
+    let time = scene.camera_pos.w;
+    let bend = fract(reach * 8.0);
+    let gust = sin(time * 0.9 + at.x * 0.18 + at.z * 0.11) * 0.5 + 0.6;
+    let flutter = sin(time * 3.7 + at.x * 1.9 + at.z * 2.3);
+    return vec3<f32>(0.10 * gust + 0.03 * flutter, 0.0, 0.05 * gust - 0.03 * flutter) * bend * bend;
 }
 
 @vertex
 fn vs_main(in: VertexInput) -> VertexOutput {
     var out: VertexOutput;
-    let world = object.model * vec4<f32>(in.position, 1.0);
+    var world = object.model * vec4<f32>(in.position, 1.0);
+    if object.metallic_roughness.z > 8.5 {
+        world = vec4<f32>(world.xyz + wind(world.xyz, in.uv.x), 1.0);
+    }
     out.clip_position = scene.view_proj * world;
     out.world_pos = world.xyz;
     out.world_normal = (object.normal_model * vec4<f32>(in.normal, 0.0)).xyz;
     out.uv = in.uv;
+    let scale = vec3<f32>(length(object.model[0].xyz), length(object.model[1].xyz), length(object.model[2].xyz));
+    out.local_pos = in.position * scale;
+    out.local_normal = in.normal / scale;
     return out;
 }
 
@@ -111,31 +107,61 @@ fn fresnel_schlick(cos_theta: f32, f0: vec3<f32>) -> vec3<f32> {
     return f0 + (vec3<f32>(1.0) - f0) * pow(clamp(1.0 - cos_theta, 0.0, 1.0), 5.0);
 }
 
-fn shadow_factor(world_pos: vec3<f32>, n_dot_l: f32) -> f32 {
-    if (scene.shadow_params.x < 0.5) {
-        return 1.0;
+// Changes every frame while temporal anti-aliasing averages it away.
+fn dither(pixel: vec2<f32>) -> f32 {
+    let p = floor(pixel) + 5.588238 * scene.cascades.z;
+    return fract(52.9829189 * fract(dot(p, vec2<f32>(0.06711056, 0.00583715))));
+}
+
+fn cascade_light(cascade: i32, world_pos: vec3<f32>, n: vec3<f32>, n_dot_l: f32, spin: f32) -> f32 {
+    let extent = scene.cascades.y * pow(3.4, f32(cascade));
+    let texel = 2.0 * extent * scene.shadow_params.z;
+    // Moving along the normal avoids acne without detaching shadows.
+    let origin = world_pos + n * texel * (0.6 + 1.6 * (1.0 - n_dot_l));
+    let proj = (scene.light_view_proj[cascade] * vec4<f32>(origin, 1.0)).xyz;
+    let uv = proj.xy * vec2<f32>(0.5, -0.5) + 0.5;
+    let depth = proj.z - scene.shadow_params.y * 0.25;
+    let size = 1.0 / scene.shadow_params.z;
+    // How far away the blockers are decides how soft their edge is.
+    let search = 0.45 / (2.0 * extent);
+    var blockers = 0.0;
+    var found = 0.0;
+    for (var i = 0; i < 6; i += 1) {
+        let r = sqrt((f32(i) + 0.5) / 6.0);
+        let angle = spin * 6.2831853 + f32(i) * 2.3999632;
+        let at = vec2<i32>((uv + vec2<f32>(cos(angle), sin(angle)) * r * search) * size);
+        let blocker = textureLoad(shadow_map, clamp(at, vec2<i32>(0), vec2<i32>(i32(size) - 1)), cascade, 0);
+        if blocker < depth { blockers += blocker; found += 1.0; }
     }
-    let clip = scene.light_view_proj * vec4<f32>(world_pos, 1.0);
-    let proj = clip.xyz / clip.w;
-    if (abs(proj.x) > 1.0 || abs(proj.y) > 1.0 || proj.z < 0.0 || proj.z > 1.0) {
-        return 1.0;
-    }
-    let uv = proj.xy * vec2<f32>(0.5, -0.5) + vec2<f32>(0.5);
-    let bias = max(scene.shadow_params.y * (1.0 - n_dot_l), scene.shadow_params.y * 0.25);
-    let depth_ref = proj.z - bias;
+    if found < 0.5 { return 1.0; }
+    let gap = (depth - blockers / found) * extent * 4.0;
+    let spread = max(clamp(gap * 0.035, 0.012, 0.4) / (2.0 * extent), scene.shadow_params.z * 1.1);
     var light = 0.0;
-    for (var dy = -1; dy <= 1; dy = dy + 1) {
-        for (var dx = -1; dx <= 1; dx = dx + 1) {
-            let offset = vec2<f32>(f32(dx), f32(dy)) * scene.shadow_params.z;
-            light += textureSampleCompareLevel(
-                shadow_map,
-                shadow_sampler_cmp,
-                uv + offset,
-                depth_ref
-            );
-        }
+    for (var i = 0; i < 9; i += 1) {
+        let r = sqrt((f32(i) + 0.5) / 9.0);
+        let angle = spin * 6.2831853 + f32(i) * 2.3999632;
+        light += textureSampleCompareLevel(shadow_map, shadow_sampler_cmp,
+            uv + vec2<f32>(cos(angle), sin(angle)) * r * spread, cascade, depth);
     }
     return light / 9.0;
+}
+
+fn shadow_factor(world_pos: vec3<f32>, n: vec3<f32>, n_dot_l: f32, pixel: vec2<f32>) -> f32 {
+    if scene.shadow_params.x < 0.5 { return 1.0; }
+    let spin = dither(pixel);
+    let count = i32(scene.cascades.x);
+    for (var cascade = 0; cascade < count; cascade += 1) {
+        let proj = (scene.light_view_proj[cascade] * vec4<f32>(world_pos, 1.0)).xyz;
+        let edge = max(abs(proj.x), abs(proj.y));
+        if edge > 0.98 || proj.z < 0.0 || proj.z > 1.0 { continue; }
+        // Dissolve into the next region instead of showing a seam.
+        let last = cascade == count - 1;
+        let fade = smoothstep(0.86, 0.97, edge);
+        if !last && fade > spin { continue; }
+        let light = cascade_light(cascade, world_pos, n, n_dot_l, spin);
+        return select(light, mix(light, 1.0, fade), last);
+    }
+    return 1.0;
 }
 
 fn ray_texel(index: u32) -> vec4<f32> {
@@ -212,17 +238,195 @@ fn point_light(
     return (diffuse + specular) * light.radiance.rgb * n_dot_l * falloff;
 }
 
+// Visibility of a point light through its cube shadow map.
+fn point_visibility(light: PointLight, world_pos: vec3<f32>, n: vec3<f32>) -> f32 {
+    if light.radiance.a < 0.5 { return 1.0; }
+    let range = light.position_range.w;
+    let offset = world_pos + n * 0.035 - light.position_range.xyz;
+    let axis = max(abs(offset.x), max(abs(offset.y), abs(offset.z)));
+    let near = 0.05;
+    let depth = range / (range - near) - near * range / ((range - near) * max(axis - 0.02, near));
+    let side = normalize(cross(offset, select(vec3<f32>(0.0, 1.0, 0.0), vec3<f32>(1.0, 0.0, 0.0), abs(offset.y) > axis * 0.9)));
+    let up = normalize(cross(side, offset));
+    let spread = axis * 0.005;
+    let slot = i32(light.radiance.a) - 1;
+    var lit = 0.0;
+    for (var y = -1; y <= 1; y += 2) {
+        for (var x = -1; x <= 1; x += 2) {
+            let direction = offset + (side * f32(x) + up * f32(y)) * spread;
+            lit += textureSampleCompareLevel(point_shadow_maps, shadow_sampler_cmp, direction, slot, depth);
+        }
+    }
+    return lit * 0.25;
+}
+
+// Distance to the edge of the tile containing p, and a random value for it.
+fn tile(p: vec2<f32>, size: vec2<f32>) -> vec3<f32> {
+    let at = p / size;
+    let inside = fract(at) * size;
+    let edge = min(min(inside.x, size.x - inside.x), min(inside.y, size.y - inside.y));
+    return vec3<f32>(edge, hash2(floor(at)), 0.0);
+}
+
+// x = height in units, y = brightness, z = change in roughness
+fn surface_detail(kind: i32, p: vec2<f32>) -> vec3<f32> {
+    switch kind {
+        case 1: { // Bricks
+            let row = floor(p.y / 0.25);
+            let brick = tile(vec2<f32>(p.x + 0.3 * (row % 2.0), p.y), vec2<f32>(0.6, 0.25));
+            let face = smoothstep(0.004, 0.028, brick.x);
+            let grit = value_noise(p * 22.0);
+            return vec3<f32>(face * 0.02 + grit * 0.003, mix(0.62, 0.82 + 0.3 * brick.y, face) * (0.92 + 0.12 * grit), 0.1);
+        }
+        case 2: { // Planks
+            let row = floor(p.y / 0.32);
+            let plank = tile(vec2<f32>(p.x + hash2(vec2<f32>(row, 3.0)) * 2.0, p.y), vec2<f32>(2.0, 0.32));
+            let face = smoothstep(0.002, 0.014, plank.x);
+            let grain = value_noise(vec2<f32>(p.x * 2.5, p.y * 38.0) + plank.y * 50.0);
+            return vec3<f32>(face * 0.01 + grain * 0.0025, mix(0.4, 0.78 + 0.28 * plank.y, face) * (0.82 + 0.3 * grain), 0.0);
+        }
+        case 3: { // Tiles
+            let one = tile(p, vec2<f32>(0.5, 0.5));
+            let face = smoothstep(0.004, 0.018, one.x);
+            return vec3<f32>(face * 0.008, mix(0.55, 0.94 + 0.1 * one.y, face), mix(0.35, -0.25, face));
+        }
+        case 4: { // Stone
+            let rough = value_noise(p * 1.7) * 0.5 + value_noise(p * 4.1 + 5.0) * 0.3 + value_noise(p * 13.0) * 0.2;
+            let crack = smoothstep(0.0, 0.05, abs(value_noise(p * 1.3 + 31.0) - 0.5));
+            return vec3<f32>(rough * 0.05 * crack, (0.66 + 0.55 * rough) * mix(0.75, 1.0, crack), 0.12);
+        }
+        case 5: { // Metal
+            let panel = tile(p, vec2<f32>(1.0, 1.0));
+            let face = smoothstep(0.004, 0.012, panel.x);
+            let corner = abs(fract(p) - 0.5);
+            let bolt = smoothstep(0.022, 0.014, distance(corner, vec2<f32>(0.44)));
+            let brushed = value_noise(vec2<f32>(p.x * 4.0, p.y * 90.0));
+            return vec3<f32>(face * 0.008 + bolt * 0.008, mix(0.5, 0.93 + 0.08 * panel.y, face) * (0.95 + 0.08 * brushed), (brushed - 0.5) * 0.16);
+        }
+        case 6: { // Grass
+            let blades = value_noise(p * vec2<f32>(34.0, 27.0)) * 0.6 + value_noise(p * 9.0) * 0.4;
+            return vec3<f32>(blades * 0.018, (0.7 + 0.5 * blades) * (0.85 + 0.3 * value_noise(p * 0.6)), 0.15);
+        }
+        case 7: { // Checker
+            let odd = (floor(p.x) + floor(p.y)) % 2.0;
+            return vec3<f32>(0.0, select(0.62, 1.0, abs(odd) < 0.5), 0.0);
+        }
+        case 8: { // Ground, on top of a terrain's own colors
+            let clumps = fractal(p * 1.3, 3);
+            let grit = fractal(p * 9.0, 3);
+            return vec3<f32>(grit * 0.035 + clumps * 0.05, (0.62 + 0.5 * grit) * (0.75 + 0.5 * clumps), 0.0);
+        }
+        default: { return vec3<f32>(0.0, 1.0, 0.0); }
+    }
+}
+
+struct Detail {
+    normal: vec3<f32>,
+    brightness: f32,
+    roughness: f32,
+}
+
+// Projects a built-in surface along the axis its face looks at.
+fn built_in_surface(kind: i32, in: VertexOutput, n: vec3<f32>, footprint: f32) -> Detail {
+    let facing = abs(in.local_normal / max(length(in.local_normal), 1e-6));
+    var p: vec2<f32>;
+    var along: vec3<f32>;
+    var up: vec3<f32>;
+    if facing.y >= facing.x && facing.y >= facing.z {
+        p = in.local_pos.xz; along = object.model[0].xyz; up = object.model[2].xyz;
+    } else if facing.x >= facing.z {
+        p = in.local_pos.zy; along = object.model[2].xyz; up = object.model[1].xyz;
+    } else {
+        p = in.local_pos.xy; along = object.model[0].xyz; up = object.model[1].xyz;
+    }
+    let step = 0.004;
+    let here = surface_detail(kind, p);
+    // Detail finer than a pixel would shimmer.
+    let clarity = 1.0 - smoothstep(0.03, 0.16, footprint);
+    var slope = vec2<f32>(0.0);
+    if clarity > 0.0 {
+        slope = vec2<f32>(surface_detail(kind, p + vec2<f32>(step, 0.0)).x - here.x,
+            surface_detail(kind, p + vec2<f32>(0.0, step)).x - here.x) / step;
+    }
+    let bump = clamp(slope, vec2<f32>(-1.2), vec2<f32>(1.2)) * clarity;
+    var out: Detail;
+    out.normal = normalize(n - normalize(along) * bump.x - normalize(up) * bump.y);
+    out.brightness = mix(1.0, here.y, max(clarity, 0.25));
+    out.roughness = here.z;
+    return out;
+}
+
+// Tangent space from screen derivatives, so meshes need no tangents.
+fn mapped_normal(n: vec3<f32>, dp1: vec3<f32>, dp2: vec3<f32>, duv1: vec2<f32>, duv2: vec2<f32>, texel: vec3<f32>) -> vec3<f32> {
+    let across = cross(dp2, n);
+    let along = cross(n, dp1);
+    let tangent = across * duv1.x + along * duv2.x;
+    let bitangent = across * duv1.y + along * duv2.y;
+    let scale = inverseSqrt(max(max(dot(tangent, tangent), dot(bitangent, bitangent)), 1e-20));
+    let local = texel * 2.0 - 1.0;
+    return normalize(tangent * scale * local.x + bitangent * scale * local.y + n * local.z);
+}
+
+fn encode_normal(n: vec3<f32>) -> vec2<f32> {
+    let p = n.xy / (abs(n.x) + abs(n.y) + abs(n.z));
+    let folded = (1.0 - abs(p.yx)) * select(vec2<f32>(-1.0), vec2<f32>(1.0), p >= vec2<f32>(0.0));
+    return select(folded, p, n.z >= 0.0) * 0.5 + 0.5;
+}
+
+struct FragmentOutput {
+    @location(0) color: vec4<f32>,
+    // For ambient occlusion and reflections; see screen.wgsl.
+    @location(1) surface: vec4<f32>,
+}
+
+// Share of light from all around that a surface reflects (Karis 2014).
+fn specular_share(f0: vec3<f32>, roughness: f32, n_dot_v: f32) -> vec3<f32> {
+    let c0 = vec4<f32>(-1.0, -0.0275, -0.572, 0.022);
+    let c1 = vec4<f32>(1.0, 0.0425, 1.04, -0.04);
+    let r = roughness * c0 + c1;
+    let a = min(r.x * r.x, exp2(-9.28 * n_dot_v)) * r.x + r.y;
+    let scale = vec2<f32>(-1.04, 1.04) * a + r.zw;
+    return f0 * scale.x + scale.y;
+}
+
 @fragment
-fn fs_main(in: VertexOutput) -> @location(0) vec4<f32> {
-    let n = normalize(in.world_normal);
+fn fs_main(in: VertexOutput) -> FragmentOutput {
+    let texel_normal = textureSample(normal_map, base_color_sampler, in.uv).xyz;
+    let texel_surface = textureSample(metallic_roughness_map, base_color_sampler, in.uv);
+    let glow = textureSample(emissive_map, base_color_sampler, in.uv).rgb;
+    let dp1 = dpdx(in.world_pos);
+    let dp2 = dpdy(in.world_pos);
+    let duv1 = dpdx(in.uv);
+    let duv2 = dpdy(in.uv);
+    var n = normalize(in.world_normal);
     let v = normalize(scene.camera_pos.xyz - in.world_pos);
     let l = normalize(-scene.light_dir.xyz);
     let h = normalize(v + l);
 
-    let metallic = object.metallic_roughness.x;
-    let roughness = clamp(object.metallic_roughness.y, 0.04, 1.0);
+    if object.metallic_roughness.w > 0.5 {
+        n = mapped_normal(n, dp1, dp2, duv1, duv2, texel_normal);
+    }
+    let kind = i32(object.metallic_roughness.z);
+    var detail = Detail(n, 1.0, 0.0);
+    if kind > 0 && kind < 9 {
+        detail = built_in_surface(kind, in, n, max(length(dp1), length(dp2)));
+        n = detail.normal;
+    }
+    let metallic = object.metallic_roughness.x * texel_surface.b;
+    // Normals that vary within a pixel would sparkle, so they read as rougher.
+    let turn_x = dpdx(n);
+    let turn_y = dpdy(n);
+    let variance = min(0.5 * (dot(turn_x, turn_x) + dot(turn_y, turn_y)), 0.35);
+    let authored = clamp(object.metallic_roughness.y * texel_surface.g + detail.roughness, 0.04, 1.0);
+    let roughness = min(sqrt(authored * authored + variance), 1.0);
     let base = object.base_color * textureSample(base_color_map, base_color_sampler, in.uv);
-    let base_color = base.rgb;
+    var base_color = base.rgb * detail.brightness;
+    let leafy = kind == 9;
+    if kind == 8 {
+        // Drier and lusher patches, tens of meters across.
+        let patches = fractal(in.world_pos.xz * 0.045, 3);
+        base_color *= mix(vec3<f32>(1.22, 1.04, 0.74), vec3<f32>(0.80, 0.98, 0.92), smoothstep(0.3, 0.7, patches));
+    }
 
     let f0 = mix(vec3<f32>(0.04), base_color, metallic);
 
@@ -247,15 +451,38 @@ fn fs_main(in: VertexOutput) -> @location(0) vec4<f32> {
         if scene.shadow_params.w > 0.0 {
             shadow = ray_visibility(in.world_pos + n * 0.0025, l, u32(scene.shadow_params.w));
         } else {
-            shadow = shadow_factor(in.world_pos, n_dot_l);
+            shadow = shadow_factor(in.world_pos, normalize(in.world_normal), n_dot_l, in.clip_position.xy);
         }
     }
     var color = (diffuse + specular) * radiance * n_dot_l * shadow;
+    if leafy {
+        // Leaves glow when the sun is behind them.
+        let through = pow(max(dot(-v, l), 0.0), 3.0) * 0.9 + 0.22 * max(dot(-n, l), 0.0);
+        let behind = shadow_factor(in.world_pos, l, 1.0, in.clip_position.xy);
+        color += base_color * vec3<f32>(1.05, 1.1, 0.5) / PI * radiance * through * behind;
+    }
 
-    // Hemispheric ambient from the sky gradient so unlit faces read as dim,
-    // not pure black.
+    for (var i = 0u; i < min(u32(scene.environment.z), 16u); i += 1u) {
+        let light = scene.point_lights[i];
+        let arriving = point_light(light, in.world_pos, n, v, base_color, f0, metallic, roughness);
+        if any(arriving > vec3<f32>(0.0005)) {
+            color += arriving * point_visibility(light, in.world_pos, normalize(in.world_normal));
+        }
+    }
+    let direct = color;
+
+    // Everything that is not a light: sky, studio, and bounced light.
     let up = clamp(n.y * 0.5 + 0.5, 0.0, 1.0);
-    if scene.environment.x > 0.0 {
+    let reflected = specular_share(f0, roughness, n_dot_v);
+    if scene.environment.w > 0.5 {
+        let irradiance = environment_light(n, 1.0);
+        let mirrored = reflect(-v, n);
+        // Rays into the surface's own horizon see the surface, not the sky.
+        let horizon = clamp(1.0 + 1.4 * dot(mirrored, normalize(in.world_normal)), 0.0, 1.0);
+        let reflection = environment_light(mirrored, roughness) * horizon * horizon;
+        let ambient = irradiance * base_color * (1.0 - metallic) * (1.0 - reflected);
+        color += (ambient + reflection * reflected) * scene.environment.x * 0.6;
+    } else if scene.environment.x > 0.0 {
         let fresnel = fresnel_schlick(n_dot_v, f0);
         let irradiance = environment_sample(n, 4.0);
         let reflection = environment_sample(reflect(-v, n), roughness * 4.0);
@@ -264,15 +491,26 @@ fn fs_main(in: VertexOutput) -> @location(0) vec4<f32> {
     } else {
         color += mix(scene.sky_horizon.rgb, scene.sky_zenith.rgb, up) * base_color * 0.22;
     }
-    for (var i = 0u; i < min(u32(scene.environment.z), 16u); i += 1u) {
-        color += point_light(scene.point_lights[i], in.world_pos, n, v, base_color, f0, metallic, roughness);
-    }
-    color += object.emissive.rgb;
+    let luma = vec3<f32>(0.2126, 0.7152, 0.0722);
+    let ambient_share = dot(color - direct, luma) / max(dot(color, luma), 1e-4);
+    let emitted = object.emissive.rgb * glow;
+    let shine = dot(fresnel_schlick(n_dot_v, f0), luma) * pow(1.0 - roughness, 1.5);
+    var out: FragmentOutput;
+    out.surface = vec4<f32>(encode_normal(n), clamp(shine, 0.0, 1.0),
+        ambient_share * dot(color, luma) / max(dot(color + emitted, luma), 1e-4));
+    color += emitted;
     if scene.fog.a > 0.0 {
         let visibility = exp(-scene.fog.a * distance(scene.camera_pos.xyz, in.world_pos));
         // Fog matches the clear color, which is not exposure-scaled.
-        return vec4<f32>(mix(scene.fog.rgb, color * scene.environment.y, visibility), base.a);
+        var haze = scene.fog.rgb;
+        if scene.environment.w > 0.5 && scene.environment.w < 1.5 {
+            haze = haze_color(-v) * scene.environment.y;
+        }
+        out.color = vec4<f32>(mix(haze, color * scene.environment.y, visibility), base.a);
+        out.surface = vec4<f32>(out.surface.xy, out.surface.zw * visibility);
+        return out;
     }
 
-    return vec4<f32>(color * scene.environment.y, base.a);
+    out.color = vec4<f32>(color * scene.environment.y, base.a);
+    return out;
 }

@@ -80,6 +80,7 @@ fn spatial_aa_softens_diagonals_and_keeps_flat_horizontal_edges() {
         &source_view,
         &post.scene_sampler,
         &post.uniform_buffer,
+        &source_view,
     );
     let readback = device.create_buffer(&wgpu::BufferDescriptor {
         label: None,

@@ -181,6 +181,21 @@ impl FixedEdges {
     }
 }
 
+/// A finger on the screen, in logical pixels.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct TouchPoint {
+    pub id: u64,
+    /// Where it first touched.
+    pub start: Vec2,
+    pub position: Vec2,
+    /// Movement this frame.
+    pub delta: Vec2,
+    /// It touched down this frame.
+    pub began: bool,
+    /// It lifted this frame, and is gone in the next one.
+    pub ended: bool,
+}
+
 /// Per-frame input snapshot maintained by the engine.
 #[derive(Debug, Clone)]
 pub struct Input {
@@ -213,6 +228,8 @@ pub struct Input {
     scale_factor: f32,
     prev_mouse: Vec2,
     mouse_initialized: bool,
+    touches: Vec<TouchPoint>,
+    touched: bool,
     /// Fixed-step index for the current rendered frame. Edge-triggered input
     /// is visible to step zero and to the variable update callback, but not to
     /// catch-up steps that would otherwise replay the same key/click edge.
@@ -237,6 +254,8 @@ impl Default for Input {
             rumble_queue: RefCell::new(Vec::new()),
             mouse_position: Vec2::ZERO,
             mouse_delta: Vec2::ZERO,
+            touches: Vec::new(),
+            touched: false,
             scroll: 0.0,
             modifiers: ModifiersState::empty(),
             press_modifiers: ModifiersState::empty(),
@@ -266,6 +285,41 @@ impl Input {
     }
 
     /// Call at the start of each frame (clears edge-triggered state).
+    /// Fingers on the screen, including those that lifted this frame.
+    pub fn touches(&self) -> &[TouchPoint] {
+        &self.touches
+    }
+
+    /// Whether this device has been used by touch.
+    pub fn uses_touch(&self) -> bool {
+        self.touched
+    }
+
+    fn touch(&mut self, id: u64, phase: winit::event::TouchPhase, position: Vec2) {
+        use winit::event::TouchPhase;
+        self.touched = true;
+        let room = self.touches.len() < 16;
+        let known = self.touches.iter_mut().find(|t| t.id == id && !t.ended);
+        match (phase, known) {
+            (TouchPhase::Started, _) if room => {
+                self.touches.push(TouchPoint {
+                    id,
+                    start: position,
+                    position,
+                    delta: Vec2::ZERO,
+                    began: true,
+                    ended: false,
+                });
+            }
+            (TouchPhase::Moved, Some(touch)) => {
+                touch.delta += position - touch.position;
+                touch.position = position;
+            }
+            (TouchPhase::Ended | TouchPhase::Cancelled, Some(touch)) => touch.ended = true,
+            _ => {}
+        }
+    }
+
     pub fn begin_frame(&mut self) {
         self.fixed_edges.clear();
         self.clear_frame_edges();
@@ -304,6 +358,11 @@ impl Input {
             pad.buttons_pressed = [false; PAD_BUTTON_SLOTS];
         }
         self.mouse_delta = Vec2::ZERO;
+        self.touches.retain(|touch| !touch.ended);
+        for touch in &mut self.touches {
+            touch.delta = Vec2::ZERO;
+            touch.began = false;
+        }
         self.scroll = 0.0;
     }
 
@@ -373,6 +432,10 @@ impl Input {
                     return;
                 };
                 self.apply_key(code, event.state, event.repeat);
+            }
+            WindowEvent::Touch(touch) => {
+                let at = Vec2::new(touch.location.x as f32, touch.location.y as f32);
+                self.touch(touch.id, touch.phase, at / self.scale_factor);
             }
             WindowEvent::MouseInput { state, button, .. } => match state {
                 ElementState::Pressed => {
@@ -1248,5 +1311,23 @@ mod tests {
 
         input.rumble(0, 1.0, 1.0, 0.1);
         assert!(input.drain_rumbles().is_empty());
+    }
+
+    #[test]
+    fn fingers_are_tracked_separately_until_they_lift() {
+        use winit::event::TouchPhase;
+        let mut input = Input::default();
+        input.touch(1, TouchPhase::Started, Vec2::new(10.0, 10.0));
+        input.touch(2, TouchPhase::Started, Vec2::new(90.0, 10.0));
+        assert!(input.touches().iter().all(|touch| touch.began));
+        input.begin_frame();
+        input.touch(2, TouchPhase::Moved, Vec2::new(95.0, 14.0));
+        assert_eq!(input.touches()[1].delta, Vec2::new(5.0, 4.0));
+        assert_eq!(input.touches()[0].delta, Vec2::ZERO);
+        input.touch(1, TouchPhase::Ended, Vec2::new(10.0, 10.0));
+        assert!(input.touches()[0].ended);
+        input.begin_frame();
+        assert_eq!(input.touches().len(), 1);
+        assert!(input.uses_touch());
     }
 }

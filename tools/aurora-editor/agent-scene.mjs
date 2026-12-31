@@ -9,6 +9,10 @@ const defaults = {
   motion: { offset: [0, .5, 0], period: 3, phase: 0 },
   body: { kind: "dynamic", mass: 1, friction: .6, bounce: .1 },
   player: { view: "third", speed: 5, jump: 1.4, height: 1.8 },
+  health: { max: 3 },
+  enemy: { speed: 2.6, sight: 9, damage: 1, height: 1.4 },
+  sound: { kind: "fire", volume: .6, range: 12 },
+  animator: { speed: 1 },
   trigger: { action: "collect", points: 1, height: 4 },
   particles: { color: [1, .55, .2], glow: 3, rate: 40, lifetime: 1.4, speed: 1.6, spread: 18, size: .12, gravity: -.6 },
 };
@@ -20,11 +24,27 @@ export function color(value) {
   return hex.match(/../g).map((channel) => parseInt(channel, 16) / 255);
 }
 
+/** Flat ground of this size, or the current one when nothing about it changes. */
+function terrain({ size, resolution, ...rest }, current) {
+  const [unknown] = Object.keys(rest);
+  if (unknown) throw new Error(`terrain: unknown field "${unknown}". Shape it with sculpt_terrain.`);
+  const next = { size: size ?? current?.size ?? 100, resolution: resolution ?? current?.resolution ?? 129 };
+  if (current?.resolution === next.resolution) return { ...current, size: next.size };
+  const zeros = (bytes) => Buffer.alloc(bytes).toString("base64");
+  const points = next.resolution ** 2;
+  return { ...next, heights: zeros(points * 2), ground: zeros(points) };
+}
+
 export function applyComponents(current, changes = {}) {
   const next = { ...current };
   for (const [type, value] of Object.entries(changes)) {
-    if (type !== "model" && !defaults[type]) throw new Error(`Unknown component "${type}". Expected: model, ${Object.keys(defaults).join(", ")}.`);
+    if (!["model", "rules", "scatter", "terrain"].includes(type) && !defaults[type]) {
+      throw new Error(`Unknown component "${type}". Expected: model, rules, terrain, scatter, ${Object.keys(defaults).join(", ")}.`);
+    }
     if (value === null) delete next[type];
+    else if (type === "rules") next.rules = value;
+    else if (type === "scatter") next.scatter = value.map((layer, index) => ({ plant: "grass", density: 45, scale: 1, seed: index + 1, ...layer }));
+    else if (type === "terrain") next.terrain = terrain(value, next.terrain);
     else if (type === "model") next.model = value;
     else {
       next[type] = { ...defaults[type], ...next[type], ...value };
@@ -88,7 +108,9 @@ export function describeScene(scene) {
   return {
     id: scene.id, name: scene.name, ...(scene.environment && { environment: scene.environment }),
     objects: scene.entities.map(({ id, name, parent, transform, components, prefab }) => ({
-      id, name, parent, ...transform, components, ...(prefab && { prefab }),
+      id, name, parent, ...transform, ...(prefab && { prefab }),
+      // Packed heights mean nothing to a reader and would fill the reply.
+      components: components.terrain ? { ...components, terrain: { size: components.terrain.size, resolution: components.terrain.resolution } } : components,
     })),
   };
 }
