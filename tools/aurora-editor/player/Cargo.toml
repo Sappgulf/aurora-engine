@@ -1,0 +1,23 @@
+[package]
+name = "aurora-scene"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish = false
+
+[[bin]]
+name = "aurora-scene"
+path = "src/main.rs"
+
+[dependencies]
+aurora-engine = { workspace = true, features = ["3d"] }
+aurora-project = { path = "../../../crates/aurora-project" }
+glam.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+winit.workspace = true
+
+[target.'cfg(target_arch = "wasm32")'.dependencies]
+wasm-bindgen.workspace = true
+js-sys = "0.3"
+web-sys = { workspace = true, features = ["Location"] }

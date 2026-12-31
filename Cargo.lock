@@ -215,6 +215,30 @@ dependencies = [
 ]
 
 [[package]]
+name = "aurora-project"
+version = "0.3.0"
+dependencies = [
+ "glam",
+ "serde",
+ "serde_json",
+]
+
+[[package]]
+name = "aurora-scene"
+version = "0.3.0"
+dependencies = [
+ "aurora-engine",
+ "aurora-project",
+ "glam",
+ "js-sys",
+ "serde",
+ "serde_json",
+ "wasm-bindgen",
+ "web-sys",
+ "winit",
+]
+
+[[package]]
 name = "aurora_run"
 version = "0.3.0"
 dependencies = [

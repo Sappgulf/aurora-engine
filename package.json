@@ -5,10 +5,18 @@
     "test:browser": "playwright test",
     "deploy:vercel": "./scripts/deploy-vercel.sh",
     "preview:build": "./scripts/build-engine-preview.sh",
-    "test:engine-preview": "playwright test --config scripts/engine-preview.config.mjs"
+    "test:engine-preview": "playwright test --config scripts/engine-preview.config.mjs",
+    "editor:build": "./scripts/build-editor.sh",
+    "editor": "node tools/aurora-editor/server.mjs",
+    "test:editor": "playwright test --config scripts/editor.config.mjs"
   },
   "devDependencies": {
     "@playwright/test": "1.62.1",
-    "pngjs": "7.0.0"
+    "pngjs": "7.0.0",
+    "vite": "^8.4.6"
+  },
+  "dependencies": {
+    "react": "^19.3.1",
+    "react-dom": "^19.3.1"
   }
 }

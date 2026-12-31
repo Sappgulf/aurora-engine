@@ -2,6 +2,8 @@
 resolver = "2"
 members = [
     "crates/aurora-engine",
+    "crates/aurora-project",
+    "tools/aurora-editor/player",
     "games/aurora-run",
     "games/last-light",
     "demos/triangle",

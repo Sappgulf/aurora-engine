@@ -144,6 +144,43 @@ line.
 - [Campaign bible](docs/AURORA_LAST_LIGHT_CAMPAIGN.md)
 - [Asset production guide](docs/AURORA_LAST_LIGHT_ASSET_GUIDE.md)
 
+## Standalone Aurora Editor
+
+Aurora Editor is a local browser-based 3D authoring workspace. It edits
+versioned `.aurora.json` project files, previews them with Aurora's Rust/wgpu
+renderer, and exports the same authored startup scene to a native application
+or a WebGPU bundle.
+
+```bash
+npm ci
+rustup target add wasm32-unknown-unknown
+npm run editor:build
+npm run editor
+```
+
+Open `http://127.0.0.1:43128/` in a WebGPU browser. Use **W**, **E**, or **R**
+in the viewport for move, rotate, or scale. Drag a highlighted axis or ring,
+right-drag to orbit, scroll to zoom, and press **F** to frame a selection.
+The Inspector offers numeric transforms and editable Mesh, Directional light,
+Camera, and Spin components. Every object has a transform. The player uses the
+first authored camera and directional light in the active scene when present.
+
+**Save selection** copies an object and its children into the project's prefab
+library. Instantiating a prefab creates an independent copy with new object
+IDs. **Set startup** chooses the first scene in exports. **Play** runs the open
+scene without editing its project data. The editor saves working changes in
+browser storage and offers **Save project** for a portable project file.
+
+Native application exports target the operating system and architecture that
+built the local player. macOS exports contain an ad-hoc signed `.app` for
+local testing. Web exports contain `index.html`, the player, and `scene.json`.
+Unzip a web export and serve the folder over HTTP locally or HTTPS when hosted.
+The exports run without the editor server.
+
+`cargo test -p aurora-project -p aurora-scene` checks the shared data model and
+player math. After building, `npm run test:editor` exercises editing, history,
+prefabs, save/reopen, and launches both exported bundles.
+
 ## Other demos
 
 ```bash

@@ -23,7 +23,7 @@ graduates when a fresh Aurora project can use it through the public API or edito
 
 | Area | Next engine milestone | Acceptance check |
 | --- | --- | --- |
-| Project and editor | Project creation, scene hierarchy, inspectable components, prefab instances, gizmos, undo, and edit/play separation. | Create and export a new scene in the editor. Save and reload it with stable object IDs and undo an edit after a Play session. |
+| Project and editor | The standalone editor now supports project creation, hierarchy, built-in components, prefab copies, gizmos, undo, and native/web player exports. Next are linked prefab updates, asset import, and extensible component definitions. | Create and export a new scene. Reload the project with stable object IDs and undo an edit after a Play session. |
 | Rendering | A consistent linear PBR material model, common glTF maps, environment lighting, stable sun shadows, and reusable visibility and instancing. | Open the same imported scene on desktop and WebGPU. Compare material and shadow reference captures and per-pass timings on both. |
 | Physics | Preserve the kinematic character controller and add a shared query API, broadphase, collision layers and triggers. Evaluate a feature-gated rigid-body backend once the query contract is stable. | Run the same shape casts and contact fixtures headless and in the editor. Compare replay hashes across render rates and show candidate counts as the world grows. |
 | Content and export | Incremental import with stable asset IDs, dependency tracking and reload, followed by playable native and web exports from the same project. | Change one source material, confirm only dependent assets rebuild, and run both exports from a clean checkout. Record transfer size and first-frame time. |
