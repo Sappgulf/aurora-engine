@@ -42,7 +42,7 @@ export function Profiler({ childWindow, active, status, download, adaptive, setA
       try {
         const state = JSON.parse(child.auroraState() || "null");
         if (key !== null && (!state || key !== captureKey(state))) {
-          finish("Camera, scene or render settings changed. Capture stopped.");
+          finish("Camera, pose, scene or render settings changed. Capture stopped.");
           return;
         }
         const row = JSON.parse(child.auroraDiagnostics?.() || "null");
@@ -53,6 +53,7 @@ export function Profiler({ childWindow, active, status, download, adaptive, setA
             key ??= captureKey(state);
             current.current.push({ ...row, scene: state.play?.scene ?? state.scene, revision: state.revision,
               detail:state.detail, adaptive_detail:adaptive, view:cameraView(state),
+              clip_preview: state.clip_preview ?? null, overlays: state.overlays,
               playing: state.playing, shot_preview: state.shot_preview ?? null, surface: state.surface, rendered: state.rendered });
             if (current.current.length % 8 === 0) setRows([...current.current]);
             if (current.current.length >= LIMIT) { finish("Capture complete."); return; }

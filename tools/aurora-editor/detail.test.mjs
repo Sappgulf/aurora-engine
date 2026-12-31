@@ -27,3 +27,15 @@ test("avoid misleading deltas across different scenes, shot times, resolutions o
     assert.match(comparisonWarning(frame,{...frame,...patch}),/differs/);
   assert.equal(comparisonWarning(frame,{...frame,revision:5,adaptive_detail:true}),"");
 });
+
+test("captures and comparisons distinguish clip poses, overlays and viewport sizes", () => {
+  const frame = {scene:1, clip_preview:[4,2,0], overlays:true, surface:[1280,720]};
+  for (const patch of [{clip_preview:null}, {clip_preview:[5,2,0]}, {clip_preview:[4,1,0]},
+    {clip_preview:[4,2,.2]}, {overlays:false}, {surface:[1920,1080]}]) {
+    const changed = {...frame,...patch};
+    assert.notEqual(captureKey(frame),captureKey(changed));
+    assert.match(comparisonWarning(frame,changed),/differs/);
+  }
+  assert.equal(comparisonWarning(frame,structuredClone(frame)),"");
+  assert.equal(comparisonWarning({}, {clip_preview:null}),"");
+});

@@ -29,6 +29,9 @@ export function comparisonWarning(a,b) {
   if (!a || !b) return "";
   if (a.scene !== b.scene || a.playing !== b.playing) return "Scene or play mode differs from baseline.";
   if (a.shot_preview !== b.shot_preview) return "Camera preview time differs from baseline.";
+  if (JSON.stringify(a.clip_preview ?? null) !== JSON.stringify(b.clip_preview ?? null)) return "Animation preview differs from baseline.";
+  if (a.overlays !== b.overlays) return "Overlay visibility differs from baseline.";
+  if (JSON.stringify(a.surface) !== JSON.stringify(b.surface)) return "Viewport size differs from baseline.";
   if (JSON.stringify(a.view) !== JSON.stringify(b.view)) return "Orbit camera differs from baseline.";
   if (JSON.stringify(a.rendered) !== JSON.stringify(b.rendered)) return "Internal resolution differs from baseline.";
   return "";
@@ -53,7 +56,8 @@ export function summarize(rows) {
 // A change during warm-up is harmless. Once sampling starts, keep the
 // original render settings and document revision together in one run.
 export function captureKey(state) {
-  return JSON.stringify([state.scene, state.play?.scene, state.revision, state.playing, state.shot_preview, cameraView(state), state.surface, state.rendered,
+  return JSON.stringify([state.scene, state.play?.scene, state.revision, state.playing, state.shot_preview,
+    state.clip_preview, state.overlays, cameraView(state), state.surface, state.rendered,
     state.ray_shadows_active, state.spatial_antialiasing_active]);
 }
 
