@@ -774,6 +774,16 @@ test("camera track previews without changing the document and sequences in one U
   const revision = (await readState(page)).revision;
   await scrub.press("Shift+ArrowRight");
   await expect.poll(async () => (await readState(page)).shot_preview).toBe(1);
+  await scrub.evaluate(slider => {
+    for (let i = 0; i < 2; i++) {
+      slider.dispatchEvent(new KeyboardEvent("keydown", {key:"ArrowLeft", bubbles:true, cancelable:true}));
+    }
+  });
+  await expect.poll(async () => (await readState(page)).shot_preview).toBeCloseTo(.8);
+  await scrub.press("End");
+  await expect.poll(async () => (await readState(page)).shot_preview).toBe(4);
+  await scrub.press("Home");
+  await expect.poll(async () => (await readState(page)).shot_preview).toBe(0);
   await page.getByRole("button",{name:"Exit preview",exact:true}).click();
   await expect.poll(async () => (await readState(page)).shot_preview).toBeNull();
   expect((await readState(page)).revision).toBe(revision);
