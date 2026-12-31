@@ -812,6 +812,13 @@ test("character clip preview preserves the document and run assignment supports 
   await page.getByLabel("Preview clip", { exact: true }).selectOption({ label: "Run · 0.62 s" });
   await page.getByRole("button", { name: "Advance 1/30 second" }).click();
   await expect.poll(async () => (await readState(page)).clip_preview?.[2]).toBeCloseTo(1/30);
+  // Queue two steps before the next viewport poll can acknowledge the first.
+  await page.getByRole("button", { name: "Advance 1/30 second" }).evaluate(async button => {
+    button.click();
+    await Promise.resolve();
+    button.click();
+  });
+  await expect.poll(async () => (await readState(page)).clip_preview?.[2]).toBeCloseTo(3/30);
   await page.getByRole("button", { name: "Play clip" }).click();
   await expect.poll(async () => (await readState(page)).clip_preview?.[2]).toBeCloseTo(.62);
   await page.getByRole("button", { name: "Exit clip preview" }).click();

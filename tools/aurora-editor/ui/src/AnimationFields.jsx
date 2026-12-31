@@ -5,11 +5,20 @@ function ClipPreview({ id, clips, preview, send }) {
   const [running, setRunning] = useState(false);
   const active = preview?.[0] === id && Boolean(clips[preview[1]]);
   const index = active ? preview[1] : 0;
-  const seconds = active ? preview[2] : 0;
+  // Viewport polling can lag multiple inputs. Seed each new clip from the
+  // viewport, then step and resume from the latest local seek.
+  const [seconds, setSeconds] = useState(active ? preview[2] : 0);
+  useEffect(() => {
+    setSeconds(active ? preview[2] : 0);
+  }, [active, index, id]);
   const duration = clips[index][1];
-  const seek = time => send("clip_preview", [id, index, Math.min(duration, Math.max(0, time))]);
+  function seek(time) {
+    const next = Math.min(duration, Math.max(0, time));
+    setSeconds(next);
+    send("clip_preview", [id, index, next]);
+  }
 
-  // The viewport owns the playhead. Only start the clock on explicit playback.
+  // Capture the offset once per playback, without restarting on each seek.
   useEffect(() => {
     if (!running || !active) {
       setRunning(false);
