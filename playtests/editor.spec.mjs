@@ -388,6 +388,7 @@ test("sample preview never replaces a saved workspace", async ({page,context}) =
   await rename(showcase,"Signal Station","Disposable preview");
   await showcase.close();
   await page.reload();
+  await expect(page.getByRole("button",{name:"Play",exact:true})).toBeEnabled({timeout:25000});
   await expect.poll(async ()=>(await readProject(page)).name).toBe("Keep this workspace");
 });
 

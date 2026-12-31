@@ -5,6 +5,8 @@ use rapier3d::parry::query::distance;
 
 /// Rules can trigger each other through signals; this bounds one step's work.
 const MAX_CHAIN: usize = 256;
+/// Events handled in one step, whether or not a rule hears them.
+const MAX_HAPPENINGS: usize = 1024;
 /// How close counts as touching a solid object, and as within reach.
 const TOUCH: f32 = 0.08;
 const REACH: f32 = 1.3;
@@ -529,11 +531,11 @@ impl Simulation {
                 }
             }
         }
-        let mut ran = 0;
+        let (mut ran, mut heard) = (0, 0);
         loop {
             for at in std::mem::take(&mut ready) {
                 ran += 1;
-                if ran > MAX_CHAIN {
+                if ran > MAX_CHAIN || heard > MAX_HAPPENINGS {
                     self.happenings.clear();
                     self.message = Some("Too many rules set each other off".into());
                     return;
@@ -544,7 +546,13 @@ impl Simulation {
                 return;
             }
             for (part, happening) in std::mem::take(&mut self.happenings) {
-                ready.extend(self.scripts.iter().enumerate().filter_map(|(at, script)| {
+                heard += 1;
+                // Queue no more than it takes to notice the limit.
+                let room = (MAX_CHAIN + 1).saturating_sub(ran + ready.len());
+                if room == 0 || heard > MAX_HAPPENINGS {
+                    break;
+                }
+                let hearing = self.scripts.iter().enumerate().filter_map(|(at, script)| {
                     let hears = part.is_none_or(|part| part == script.part)
                         && match (&script.rule.when, &happening) {
                             (Event::Start, Happening::Start)
@@ -556,7 +564,8 @@ impl Simulation {
                             _ => false,
                         };
                     hears.then_some(at)
-                }));
+                });
+                ready.extend(hearing.take(room));
             }
         }
     }
@@ -1081,6 +1090,27 @@ mod tests {
         still(5.0, &mut run);
         let guard = run.place(8).unwrap();
         assert!(guard.y > 0.5 && guard.z < -5.5, "{guard}");
+    }
+
+    #[test]
+    fn rules_that_multiply_are_stopped() {
+        // Each signal sets off every rule, and each rule sends sixteen more.
+        let send = [r#"{"action":"signal","name":"a"}"#; 16].join(",");
+        let echo = format!(r#"{{"when":{{"event":"signal","name":"a"}},"do":[{send}]}}"#);
+        let begin = format!(r#"{{"when":{{"event":"start"}},"do":[{send}]}}"#);
+        let rules = ruled(&[vec![begin], vec![echo; 31]].concat().join(","));
+        let mut run = Run::new(&[
+            ground(),
+            hero([0.0, 1.0, 0.0]),
+            entity(4, "null", [5.0; 3], [1.0; 3], &rules),
+        ]);
+        still(STEP, &mut run);
+        assert!(run
+            .simulation
+            .message
+            .as_deref()
+            .is_some_and(|text| text.contains("Too many")));
+        assert!(run.simulation.happenings.is_empty());
     }
 
     #[test]

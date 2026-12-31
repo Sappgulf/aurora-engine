@@ -164,6 +164,19 @@ mod native {
         }
     }
 
+    /// Decoded samples kept for all clips together, 256 MiB. Small files can
+    /// expand to any length, so decoding stops here.
+    const MAX_SAMPLES: usize = 64 * 1024 * 1024;
+
+    /// Collects samples, or fails once there are more than `room`.
+    fn collect_within(samples: impl Iterator<Item = f32>, room: usize) -> Result<Vec<f32>, String> {
+        let samples: Vec<f32> = samples.take(room.saturating_add(1)).collect();
+        if samples.len() > room {
+            return Err("The project's sounds are too long to load".into());
+        }
+        Ok(samples)
+    }
+
     #[derive(Default)]
     pub struct Backend {
         clips: HashMap<u64, Clip>,
@@ -190,8 +203,11 @@ mod native {
             let decoder = rodio::Decoder::new(std::io::Cursor::new(bytes.to_vec()))
                 .map_err(|error| error.to_string())?;
             let (channels, rate) = (decoder.channels(), decoder.sample_rate());
+            let others = self.clips.iter().filter(|(&id, _)| id != sound);
+            let used: usize = others.map(|(_, clip)| clip.samples.len()).sum();
+            let room = MAX_SAMPLES.saturating_sub(used);
             let clip = Clip {
-                samples: decoder.convert_samples::<f32>().collect(),
+                samples: collect_within(decoder.convert_samples::<f32>(), room)?.into(),
                 channels: channels.max(1),
                 rate,
             };
@@ -251,6 +267,13 @@ mod native {
     #[cfg(test)]
     mod tests {
         use super::*;
+
+        #[test]
+        fn endless_sounds_are_refused() {
+            assert!(collect_within(std::iter::repeat(0.5), 1000).is_err());
+            let exact = collect_within(std::iter::repeat_n(0.5, 1000), 1000);
+            assert_eq!(exact.unwrap().len(), 1000);
+        }
 
         fn voice(repeat: bool, gain: f32, pan: f32) -> Voice {
             let mix = Arc::new(Mix::default());
