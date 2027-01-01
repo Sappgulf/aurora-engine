@@ -35,7 +35,7 @@ export function LayoutDialog({ scene, source, close, apply }) {
   const plan = existing ? arrange(source, siblings.filter(item => chosen.has(item.id)), mode, axis)
     : pattern(source, settings, 2048 - scene.entities.length, size);
   function field(key, title, choices) {
-    const props = { value:settings[key], onChange:event => setSettings({...settings, [key]:event.target.value}) };
+    const props = { "aria-label":title, value:settings[key], onChange:event => setSettings({...settings, [key]:event.target.value}) };
     const count = key === "columns" || key === "rows";
     return <label><span>{title}</span>{choices
       ? <select {...props}>{choices.map(choice => <option key={choice}>{choice}</option>)}</select>

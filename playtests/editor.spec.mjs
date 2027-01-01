@@ -842,3 +842,23 @@ test("character clip preview preserves the document and run assignment supports 
   await page.getByRole("button", { name: "Undo", exact: true }).click();
   await expect.poll(() => readProject(page)).toEqual(before);
 });
+
+test("prop library places a grouped light, restores it on redo and preserves the original scene", async ({page}) => {
+  await ready(page);
+  const before = await readProject(page);
+  await page.getByRole("button",{name:"Assets",exact:true}).click();
+  await page.getByRole("button",{name:/Prop library/}).click();
+  const library = page.getByRole("dialog",{name:"Prop library"});
+  await expect(library.getByRole("button",{name:/^Place /})).toHaveCount(9);
+  await library.getByRole("button",{name:"Place Harbor lamp"}).click();
+  await expect.poll(async () => (await readSelected(page))?.name).toBe("Harbor lamp");
+  const lamp = await readSelected(page);
+  const placed = await readProject(page);
+  const parts = placed.scenes.flatMap(s=>s.entities).filter(e=>e.parent===lamp.id);
+  expect(parts).toHaveLength(10);
+  expect(parts.filter(e=>e.components.point_light)).toHaveLength(1);
+  await page.getByRole("button",{name:"Undo",exact:true}).click();
+  await expect.poll(()=>readProject(page)).toEqual(before);
+  await page.getByRole("button",{name:"Redo",exact:true}).click();
+  await expect.poll(()=>readProject(page)).toEqual(placed);
+});

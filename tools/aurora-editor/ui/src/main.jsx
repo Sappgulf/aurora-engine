@@ -7,6 +7,8 @@ import { Dialog, AgentsDialog, AuditDialog, FindDialog, ShortcutsDialog, TourDia
 import { ColorField, Field, Toggle, VectorField } from "./fields.jsx";
 import { componentNames, defaults, gameplay, looks, shapeNames, studioLook } from "./catalog.js";
 import { BrushBar, ComponentFields, newLandscape } from "./components.jsx";
+import { PropLibrary } from "./PropLibrary.jsx";
+import { prefabSlot, propTree, props } from "./props.mjs";
 import { MaterialDialog } from "./materials.jsx";
 import { ShotTrack } from "./shots.jsx";
 import { LayoutDialog } from "./layout.jsx";
@@ -504,13 +506,15 @@ function EditorApp() {
     edit("add_tree", { parent, nodes: [{ name, transform: { position: [0,3,0], rotation, scale: [1,1,1] }, components: { [type]: defaults[type] } }] });
   }
   // New things appear where the view is looking, on the half-metre grid.
-  function ahead([x, y, z]) {
-    const [tx = 0, , tz = 0] = activePrefab ? [] : status?.view_target ?? [];
+  function ahead([x, y, z], spacing = 2, root = null) {
+    // Panning does not change the project revision or refresh React status.
+    const live = frame.current?.contentWindow?.auroraState?.();
+    const [tx = 0, , tz = 0] = activePrefab ? [] : (live && JSON.parse(live)?.view_target) || [];
     const near = (value) => Math.round(value * 2) / 2;
     const spot = [x + near(tx), y, z + near(tz)];
-    const taken = () => scene.entities.some(({ parent, components, transform: { position } }) => parent === null
+    const taken = () => scene.entities.some(({ parent, components, transform: { position } }) => (parent ?? null) === root
       && !components.terrain && Math.hypot(...position.map((value, axis) => value - spot[axis])) < 1.2);
-    while (taken()) spot[0] += 2;
+    while (taken()) spot[0] += spacing;
     return spot;
   }
   function addLandscape() {
@@ -739,8 +743,7 @@ function EditorApp() {
               ? project.prefabs.map((prefab) => <div className="prefab-tile" key={prefab.id}>
                 <button type="button" disabled={editingDisabled || Boolean(activePrefab)} aria-label={`Instantiate ${prefab.name}`}
                   onClick={() => {
-                    const matches = scene.entities.filter((item) => item.prefab === prefab.id).length;
-                    edit("spawn_prefab", { prefab: prefab.id, parent: null, offset: [Math.min(matches + 1, 7) * 2.6, 0, 0] });
+                    edit("spawn_prefab", { prefab: prefab.id, parent: null, offset: prefabSlot(scene.entities) });
                   }}><span className="prefab-glyph"><Icon name="cube" size={22}/></span><span className="prefab-title">{prefab.name}<small>Prefab</small></span></button>
                 <button type="button" className="prefab-edit" aria-label={`Edit prefab ${prefab.name}`} disabled={editingDisabled}
                   onClick={() => send("prefab", prefab.id)}><Icon name="pencil" size={13}/></button>
@@ -749,6 +752,8 @@ function EditorApp() {
               </div>)
               : <p className="empty">Save a selection to reuse it in any scene.</p>}
           </div> : shelf === "assets" ? <div className="asset-shelf">
+            <button type="button" className="prop-open" disabled={editingDisabled || viewBlocked}
+              onClick={()=>setDialog("props")}><Icon name="cube" size={18}/>Prop library… <small>{props.length} built in</small></button>
             {project && !project.assets.length && !project.sounds.length && <p className="empty">Import a GLB, a glTF with its local buffers and textures, or a sound file.</p>}
             {project && [...project.assets, ...project.sounds].map((asset, index) => {
               const sound = index >= project.assets.length;
@@ -856,6 +861,15 @@ function EditorApp() {
         else { send("scene", id); setCompactPanel("hierarchy"); }
       }}
       assets={() => { setDialog(null); setWideView(false); setShelf("assets"); setCompactPanel("library"); }} />}
+    {dialog === "props" && <PropLibrary close={()=>setDialog(null)} disabled={editingDisabled || viewBlocked}
+      place={prop=>{
+        const parent = activePrefab?.entities.find(item=>item.parent == null)?.id ?? null;
+        const position = ahead([0,0,0],3.2,parent);
+        setDialog(null);
+        setQuery("");
+        edit("add_tree",{parent,nodes:[propTree(prop,position)]});
+        setCompactPanel("hierarchy");
+      }}/>}
     {dialog === "agents" && <AgentsDialog state={agents} close={() => setDialog(null)} />}
     {dialog === "shortcuts" && <ShortcutsDialog close={() => setDialog(null)} />}
   </div>;

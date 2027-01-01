@@ -58,6 +58,17 @@ reflector, machined mount, pad, crate and cabinet), not a generated background
 image. Its deterministic source generator is
 `tools/aurora-editor/player/signal-station.generate.py`.
 
+### Place a built-in prop
+
+Open **Library → Assets → Prop library** and pick a thumbnail. The editor
+selects the new group. Press **F** to frame it, expand the group to edit
+individual meshes, or use **Prefabs → Save selection** to reuse your changes.
+One Undo removes the entire placement. The harbor lamp includes a point light.
+
+Scene placement uses the current view center on the Y = 0 plane. In a prefab
+the parts are grouped under its root in local space. Placement checks nearby
+object origins only. Inspect clearance around large meshes and uneven terrain.
+
 ### Inspect a character
 
 In Lost Beacon select Explorer, then expand Animation. Choose a source clip
