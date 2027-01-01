@@ -44,7 +44,7 @@ fn test_visibility() {
     let shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
         label: Some("Production ray visibility probe"),
         source: wgpu::ShaderSource::Wgsl(
-            format!("{}\n{probe}", include_str!("../../shaders/mesh3d.wgsl")).into(),
+            format!("{}\n{probe}", crate::renderer::MESH_SHADER).into(),
         ),
     });
     let layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {

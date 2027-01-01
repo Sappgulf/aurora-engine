@@ -21,11 +21,40 @@ struct Actor {
     fade: f32,
     moving: bool,
     previewing: bool,
+    uploaded: Option<PoseKey>,
     used: bool,
 }
 
 #[derive(Default)]
-pub struct Animations(BTreeMap<(Id, Id), Actor>);
+pub struct Animations {
+    actors: BTreeMap<(Id, Id), Actor>,
+    pub stats: PoseStats,
+}
+
+#[derive(Default, serde::Serialize)]
+pub struct PoseStats {
+    updated: usize,
+    reused: usize,
+}
+
+#[derive(Clone, Copy, PartialEq)]
+struct PoseKey {
+    from: Option<ClipTime>,
+    to: ClipTime,
+    blend: f32,
+}
+
+impl PoseStats {
+    fn needs_upload(&mut self, previous: Option<PoseKey>, next: PoseKey) -> bool {
+        if previous == Some(next) {
+            self.reused += 1;
+            false
+        } else {
+            self.updated += 1;
+            true
+        }
+    }
+}
 
 /// Which clip suits a movement, and how fast to play it.
 fn choose(rig: &GltfRig, animator: &Animator, gait: Gait) -> Option<(usize, f32)> {
@@ -92,13 +121,13 @@ impl Animations {
             None => choose(rig, animator, gait)?,
         };
         if self
-            .0
+            .actors
             .get(&key)
             .is_some_and(|actor| !Arc::ptr_eq(&actor.source, &model.source))
         {
             self.release(renderer, key);
         }
-        let actor = self.0.entry(key).or_insert_with(|| Actor {
+        let actor = self.actors.entry(key).or_insert_with(|| Actor {
             source: model.source.clone(),
             meshes: model
                 .parts
@@ -110,6 +139,7 @@ impl Animations {
             fade: 1.0,
             moving: false,
             previewing: false,
+            uploaded: None,
             used: true,
         });
         actor.used = true;
@@ -155,18 +185,29 @@ impl Animations {
             0.0
         };
         let smooth = actor.fade * actor.fade * (3.0 - 2.0 * actor.fade);
+        // Moving meshes belong to this actor and model source. World transforms
+        // are submitted separately, so an unchanged local pose needs no skinning.
+        let key = PoseKey {
+            from: actor.before,
+            to: actor.now,
+            blend: smooth,
+        };
+        if !self.stats.needs_upload(actor.uploaded, key) {
+            return Some((&model.draws, &actor.meshes));
+        }
         let pose = rig.pose(actor.before, Some(actor.now), smooth);
         let mut vertices: Vec<MeshVertex> = Vec::new();
         for (part, &mesh) in actor.meshes.iter().enumerate() {
             rig.vertices(part, &pose, &mut vertices);
             renderer.update_mesh3d(mesh, &vertices);
         }
+        actor.uploaded = Some(key);
         Some((&model.draws, &actor.meshes))
     }
 
     fn release(&mut self, renderer: &mut Renderer, key: (Id, Id)) {
         for mesh in self
-            .0
+            .actors
             .remove(&key)
             .into_iter()
             .flat_map(|actor| actor.meshes)
@@ -178,7 +219,7 @@ impl Animations {
     /// Frees objects that were not drawn since the last call.
     pub fn sweep(&mut self, renderer: &mut Renderer) {
         let unused: Vec<_> = self
-            .0
+            .actors
             .iter_mut()
             .filter_map(|(key, actor)| (!std::mem::take(&mut actor.used)).then_some(*key))
             .collect();
@@ -191,6 +232,40 @@ impl Animations {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn frozen_poses_reuse_meshes_but_fades_and_seeks_update_them() {
+        let mut stats = PoseStats::default();
+        let at = ClipTime {
+            clip: 1,
+            seconds: 0.5,
+        };
+        let pose = PoseKey {
+            from: None,
+            to: at,
+            blend: 1.0,
+        };
+        assert!(stats.needs_upload(None, pose));
+        assert!(!stats.needs_upload(Some(pose), pose));
+        for next in [
+            PoseKey {
+                from: Some(at),
+                ..pose
+            },
+            PoseKey { blend: 0.3, ..pose },
+            PoseKey {
+                to: ClipTime { seconds: 0.2, ..at },
+                ..pose
+            },
+            PoseKey {
+                to: ClipTime { clip: 2, ..at },
+                ..pose
+            },
+        ] {
+            assert!(stats.needs_upload(Some(pose), next));
+        }
+        assert_eq!((stats.updated, stats.reused), (5, 1));
+    }
 
     #[test]
     fn custom_walk_keeps_legacy_override_until_a_run_is_assigned() {

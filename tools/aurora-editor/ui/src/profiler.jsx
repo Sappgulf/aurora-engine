@@ -58,6 +58,7 @@ export function Profiler({ childWindow, active, status, download, adaptive, setA
           if (warm++ >= 6) {
             key ??= captureKey(state);
             current.current.push({ ...row, scene: state.play?.scene ?? state.scene, revision: state.revision,
+              lights:state.lights, poses:state.poses,
               detail:state.detail, adaptive_detail:adaptive, view:cameraView(state),
               clip_preview: state.clip_preview ?? null, overlays: state.overlays,
               playing: state.playing, shot_preview: state.shot_preview ?? null, surface: state.surface, rendered: state.rendered });
@@ -144,7 +145,7 @@ export function Profiler({ childWindow, active, status, download, adaptive, setA
         <div><dt>Over 16.7 ms</dt><dd>{summary ? `${summary.overBudget} / ${rows.length}` : "—"}</dd></div>
       </dl>
       {warning && <p role="status" className="profile-warning">{warning} Match the baseline to compare timings.</p>}
-      {detail && last?.detail && <section className="detail-report" aria-label="Primitive detail">
+      {detail && last?.detail && <section className="detail-report geometry-report" aria-label="Primitive detail">
         <strong>Curved primitives · {last.adaptive_detail ? "Adaptive" : "Full detail"}</strong>
         {detail.full ? <>
           <span>{detail.submitted.toLocaleString()} / {detail.full.toLocaleString()} triangles per frame · {detail.savedPercent.toFixed(1)}% saved</span>
@@ -152,6 +153,14 @@ export function Profiler({ childWindow, active, status, download, adaptive, setA
           <small>Last frame · {last.detail.levels[0]} full · {last.detail.levels[1]} medium · {last.detail.levels[2]} low</small>
           <small>Average before visibility culling. Frame time also depends on lighting, shadows and other draws.</small>
         </> : <small>No eligible primitives in this capture.</small>}
+      </section>}
+      {last?.lights && <section className="detail-report light-report" aria-label="Local lights and animation">
+        <strong>Point lights · {last.lights.submitted} / {last.lights.limit} slots</strong>
+        <span>Last frame · {last.lights.total} in scene · {last.lights.outside} outside view · {last.lights.inactive} inactive</span>
+        {summary.costs.limitedFrames > 0 && <span className="profile-warning">
+          Light limit reached in {summary.costs.limitedFrames} frames. Up to {summary.costs.peakDropped} lights skipped per frame.
+        </span>}
+        <small>Character poses in capture · {summary.costs.updated} updated · {summary.costs.reused} reused</small>
       </section>}
       <dl aria-label="Renderer diagnostics">
         <div><dt>Mesh draws / culled</dt><dd>{last ? `${last.mesh_draw_calls} / ${last.culled_meshes}` : "—"}</dd></div>

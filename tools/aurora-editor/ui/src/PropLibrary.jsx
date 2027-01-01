@@ -1,40 +1,79 @@
-import React from "react";
+import React, {useState,useRef,useEffect} from "react";
+import { importModel } from "./assets.js";
 import { Dialog } from "./dialogs.jsx";
-import { props } from "./props.mjs";
+import { findProps, objectCount, previewPath } from "./props.mjs";
 
-// Orthographic thumbnails use the actual boxes and material colors of each prop.
-function Thumbnail({parts}) {
-  const faces = [];
-  for (const {transform,components} of parts) {
-    const corners = Array.from({length:8},(_,i)=>{
-      const [x,y,z] = transform.position.map((v,k)=>v + transform.scale[k]*(i & (1<<k) ? .5 : -.5));
-      return [x-.62*z, .22*x+.36*z-y, .62*x+.5*y+z];
-    });
-    for (const [indices,light] of [[[1,3,7,5],.65],[[4,5,7,6],1],[[2,3,7,6],1.25]]) {
-      const points = indices.map(i=>corners[i]);
-      const color = components.mesh.color.map(v=>Math.min(255,Math.round(v*255*light)));
-      faces.push({points,depth:points.reduce((sum,p)=>sum+p[2],0),fill:'rgb('+color.join(',')+')'});
+const categories = ["All","Sets","Town","Nature","Industrial","Lighting"];
+
+export function PropLibrary({place,close,disabled,remaining,inPrefab}) {
+  const [query,setQuery] = useState("");
+  const [category,setCategory] = useState("All");
+  const [style,setStyle] = useState("Stylized");
+  const [loading,setLoading] = useState("");
+  const [error,setError] = useState("");
+  const request = useRef(null);
+  useEffect(()=>()=>request.current?.abort(),[]);
+  const results = findProps(query,category,style);
+  const locked = disabled || Boolean(loading);
+  async function choose(prop) {
+    if (request.current || disabled) return;
+    if (!prop.file) return place(prop);
+    const controller = new AbortController();
+    request.current = controller;
+    setLoading(prop.name);
+    setError("");
+    try {
+      const response = await fetch("/"+previewPath(prop)+".glb",{signal:controller.signal});
+      if (!response.ok) throw new Error("Model unavailable. Try again or reinstall the editor.");
+      const model = await importModel([new File([await response.blob()],prop.name+".glb")]);
+      if (!controller.signal.aborted) place(prop,model);
+    } catch (e) {
+      if (!controller.signal.aborted) setError(e.message);
+    } finally {
+      request.current = null;
+      if (!controller.signal.aborted) setLoading("");
     }
   }
-  const all = faces.flatMap(face=>face.points);
-  const xs = all.map(p=>p[0]), ys = all.map(p=>p[1]);
-  const left = Math.min(...xs), top = Math.min(...ys);
-  return <svg aria-hidden="true" viewBox={[left-.1,top-.1,Math.max(...xs)-left+.2,Math.max(...ys)-top+.2].join(" ")}>
-    {faces.sort((a,b)=>a.depth-b.depth).map(({points,fill},i)=>
-      <polygon key={i} fill={fill} points={points.map(([x,y])=>[x,y].join(",")).join(" ")}/>)}
-  </svg>;
-}
-
-export function PropLibrary({place,close,disabled}) {
   return <Dialog title="Prop library" close={close}>
-    <p>Choose a prop to place it on the ground near the view center. Edit its parts in the hierarchy or save the group as a prefab.</p>
-    <div className="prop-grid">
-      {props.map(prop=><button type="button" key={prop.name} disabled={disabled}
-        aria-label={`Place ${prop.name}`} onClick={()=>place(prop)}>
-        <Thumbnail parts={prop.parts}/>
-        <strong>{prop.name}</strong>
-        <small>{prop.parts.length} parts{prop.parts.some(p=>p.components.point_light) && " · Lit"}</small>
-      </button>)}
+    <div className="prop-styles" role="group" aria-label="Art style">
+      {["Stylized","Workshop","Realistic"].map(label=><button type="button" key={label} aria-pressed={style===label}
+        disabled={locked} onClick={()=>{setStyle(label);setQuery("");setCategory("All");setError("");}}>{label}</button>)}
+    </div>
+    <div className="prop-tools">
+      <input data-initial-focus type="search" aria-label="Search props" placeholder="Search props and sets…"
+        value={query} onChange={e=>setQuery(e.target.value)}
+        onKeyDown={event=>{
+          if (event.key !== "Enter" || event.repeat || event.nativeEvent.isComposing || locked) return;
+          if (results.length === 1 && objectCount(results[0]) <= remaining) {
+            event.preventDefault();
+            choose(results[0]);
+          }
+        }}/>
+      {style==="Stylized" ? <select aria-label="Prop category" value={category} onChange={e=>setCategory(e.target.value)}>
+        {categories.map(name=><option key={name}>{name}</option>)}
+      </select> : style==="Workshop" ? <small>Aurora<br/>Originals</small> : <small>Poly Haven · CC0<br/>1K textures</small>}
+    </div>
+    {error && <div role="alert">{error}</div>}
+    <div className="prop-summary">
+      <span role="status">{results.length} {results.length===1?"result":"results"}
+        {results.length===1 && !locked && objectCount(results[0])<=remaining && " · Enter to place"}{loading && " · Loading "+loading+"…"}</span>
+      <span>{inPrefab?"Places under prefab root":style!=="Stylized"?"New models import at origin":"Places near view center"} · {remaining} object slots free</span>
+    </div>
+    {!results.length && <button className="object-action" type="button" onClick={()=>{setCategory("All");setQuery("");}}>
+      Clear search and filters
+    </button>}
+    <div className="prop-grid" key={category+":"+query}>
+      {results.map(prop=>{
+        const count = objectCount(prop);
+        return <button type="button" key={prop.name} disabled={locked || count>remaining}
+          aria-label={`Place ${prop.name}`} onClick={()=>choose(prop)}>
+          <img alt="" src={"/"+previewPath(prop)+".jpg"}/>
+          <strong>{prop.name}</strong>
+          <small>{count>remaining ? `Needs ${count} slots` :
+            prop.file ? "Textured GLB" : prop.members ? `Set · ${prop.members.length} props` :
+            prop.parts.length+" parts"+(prop.parts.some(p=>p.components.point_light) ? " · Lit" : "")}</small>
+        </button>;
+      })}
     </div>
   </Dialog>;
 }

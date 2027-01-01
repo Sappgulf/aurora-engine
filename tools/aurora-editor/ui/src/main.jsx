@@ -8,7 +8,7 @@ import { ColorField, Field, Toggle, VectorField } from "./fields.jsx";
 import { componentNames, defaults, gameplay, looks, shapeNames, studioLook } from "./catalog.js";
 import { BrushBar, ComponentFields, newLandscape } from "./components.jsx";
 import { PropLibrary } from "./PropLibrary.jsx";
-import { prefabSlot, propTree, props } from "./props.mjs";
+import { kits, prefabSlot, propTree, props, realistic, workshop } from "./props.mjs";
 import { MaterialDialog } from "./materials.jsx";
 import { ShotTrack } from "./shots.jsx";
 import { LayoutDialog } from "./layout.jsx";
@@ -753,7 +753,7 @@ function EditorApp() {
               : <p className="empty">Save a selection to reuse it in any scene.</p>}
           </div> : shelf === "assets" ? <div className="asset-shelf">
             <button type="button" className="prop-open" disabled={editingDisabled || viewBlocked}
-              onClick={()=>setDialog("props")}><Icon name="cube" size={18}/>Prop library… <small>{props.length} built in</small></button>
+              onClick={()=>setDialog("props")}><Icon name="cube" size={18}/>Prop library… <small>{props.length+realistic.length+workshop.length} props · {kits.length} sets</small></button>
             {project && !project.assets.length && !project.sounds.length && <p className="empty">Import a GLB, a glTF with its local buffers and textures, or a sound file.</p>}
             {project && [...project.assets, ...project.sounds].map((asset, index) => {
               const sound = index >= project.assets.length;
@@ -861,13 +861,23 @@ function EditorApp() {
         else { send("scene", id); setCompactPanel("hierarchy"); }
       }}
       assets={() => { setDialog(null); setWideView(false); setShelf("assets"); setCompactPanel("library"); }} />}
-    {dialog === "props" && <PropLibrary close={()=>setDialog(null)} disabled={editingDisabled || viewBlocked}
-      place={prop=>{
+    {dialog === "props" && scene && <PropLibrary remaining={2048-scene.entities.length} inPrefab={Boolean(activePrefab)} close={()=>setDialog(null)} disabled={editingDisabled || viewBlocked}
+      place={(prop,model)=>{
         const parent = activePrefab?.entities.find(item=>item.parent == null)?.id ?? null;
-        const position = ahead([0,0,0],3.2,parent);
+        const position = ahead([0,0,0],prop.members ? 6.5 : 3.2,parent);
+        const child = frame.current.contentWindow;
+        if (model) checkImport(JSON.parse(child.auroraState()),status.revision,"model");
         setDialog(null);
         setQuery("");
-        edit("add_tree",{parent,nodes:[propTree(prop,position)]});
+        // The inspector strips binary payloads. Only read the full document
+        // on model placement, and never reuse an asset on its name alone.
+        const existing = model && JSON.parse(child.auroraDocument).assets?.find(a=>a.data===model.data);
+        if (model && !existing) send("import",model);
+        else {
+          const node = existing ? {name:prop.name,components:{model:existing.id},
+            transform:{position,rotation:[0,0,0],scale:[1,1,1]}} : propTree(prop,position);
+          edit("add_tree",{parent,nodes:[node]});
+        }
         setCompactPanel("hierarchy");
       }}/>}
     {dialog === "agents" && <AgentsDialog state={agents} close={() => setDialog(null)} />}

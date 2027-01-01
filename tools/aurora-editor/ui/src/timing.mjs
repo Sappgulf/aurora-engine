@@ -37,12 +37,27 @@ export function comparisonWarning(a,b) {
   return "";
 }
 
+// A busy frame can drop lights even when the final frame is below budget.
+export function sceneCosts(rows) {
+  let peakDropped = 0, limitedFrames = 0, updated = 0, reused = 0;
+  for (const {lights,poses} of rows) {
+    if (lights?.over_budget > 0) {
+      limitedFrames++;
+      peakDropped = Math.max(peakDropped,lights.over_budget);
+    }
+    updated += poses?.updated ?? 0;
+    reused += poses?.reused ?? 0;
+  }
+  return {peakDropped,limitedFrames,updated,reused};
+}
+
 export function summarize(rows) {
   if (!rows.length) return null;
   const times = rows.map(row => row.frame_ms).sort((a, b) => a - b);
   const middle = Math.floor(times.length / 2);
   return {
     detail: detailSummary(rows),
+    costs: sceneCosts(rows),
     median: times.length % 2 ? times[middle] : (times[middle - 1] + times[middle]) / 2,
     p95: times[Math.ceil(times.length * .95) - 1],
     p99: times[Math.ceil(times.length * .99) - 1],

@@ -168,7 +168,7 @@ pub struct Mesh3DHandle(pub(crate) usize);
 
 /// Shaders that share the scene's sky and lighting.
 #[cfg(feature = "3d")]
-const MESH_SHADER: &str = concat!(
+pub(crate) const MESH_SHADER: &str = concat!(
     include_str!("../shaders/sky_light.wgsl"),
     include_str!("../shaders/mesh3d.wgsl")
 );

@@ -39,3 +39,9 @@ test("captures and comparisons distinguish clip poses, overlays and viewport siz
   assert.equal(comparisonWarning(frame,structuredClone(frame)),"");
   assert.equal(comparisonWarning({}, {clip_preview:null}),"");
 });
+
+test("capture reports transient local light pressure and exact pose totals",()=>{
+  const frames = [3,1,0].map((over_budget,i)=>({frame_ms:10,lights:{over_budget},poses:{updated:i,reused:2-i}}));
+  assert.deepEqual(timingReport(frames,[]).current.summary.costs,
+    {peakDropped:3,limitedFrames:2,updated:3,reused:3});
+});

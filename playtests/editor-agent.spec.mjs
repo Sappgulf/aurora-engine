@@ -136,6 +136,7 @@ test("scene settings, new components and keyboard deletion", async ({ page }) =>
   await expect.poll(async () => (await read()).project.scenes[0].entities.length).toBe(before);
   await expect(page.getByText("Saved locally", { exact: true })).toBeVisible();
   await page.reload();
+  await expect(page.getByRole("button", { name: "Play", exact: true })).toBeEnabled({ timeout: 25000 });
   await expect.poll(async () => (await read()).project.scenes[0].entities.length, { timeout: 25000 }).toBe(before);
 
   await page.getByRole("button", { name: "Agents", exact: true }).click();

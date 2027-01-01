@@ -60,8 +60,30 @@ image. Its deterministic source generator is
 
 ### Place a built-in prop
 
-Open **Library → Assets → Prop library** and pick a thumbnail. The editor
-selects the new group. Press **F** to frame it, expand the group to edit
+Open **Library → Assets → Prop library** and choose a style. The previews
+are captured in the Aurora player. Search by name or keyword and press
+Enter to place the only matching result.
+
+- **Workshop** contains six original textured models, including a brass-trimmed
+  clock and a ribbon microphone.
+- **Realistic** contains eight [CC0 models from Poly Haven](PROP_SOURCES.md).
+- **Stylized** contains editable assemblies. Use the category menu to filter
+  by setting or find sets.
+
+Workshop and Realistic models load from the installed library. The first
+placement imports the model at the origin and frames it. Move it with the
+transform tools. Further placements reuse identical embedded data and look
+for a free position near the view center. Each imported model is a single
+object. Save and export include its mesh and textures. The project budget is
+27 MiB of encoded model and sound data, so use instances for repeated props.
+
+#### Stylized groups and sets
+
+**Sets** places a furnished area in one action. Each prop is an editable
+subgroup and one Undo removes the entire set. A search for a prop also finds
+sets containing it. The library checks the object limit before placement.
+
+The editor selects the new group. Press **F** to frame it, expand the group to edit
 individual meshes, or use **Prefabs → Save selection** to reuse your changes.
 One Undo removes the entire placement. The harbor lamp includes a point light.
 
@@ -87,6 +109,18 @@ Use distinct clip names up to 80 characters for assignments. Preview uses
 the clip index so duplicate names can still be inspected individually.
 
 ## 3. Set a rendering budget
+
+The player checks each point light's range against the camera view before
+selecting the nearest 16 candidates. A light just outside the view can still
+illuminate a visible surface. The Profiler reports inactive and off-screen
+lights separately and flags frames that exceeded the limit. Move lights
+apart or reduce their range if the same view repeatedly hits the limit.
+
+Pose counts in the profiler cover the entire capture. A paused pose can reuse
+its uploaded meshes as the camera moves. Seeking, blending or replacing the
+model causes fresh skinning when its local pose or model source changes.
+These are counts of characters, independent of mesh part count.
+
 
 Ray shadows are an optional GPU triangle visibility pass, not a hardware RTX
 pipeline or full path tracer. If the supported scene limits are exceeded it

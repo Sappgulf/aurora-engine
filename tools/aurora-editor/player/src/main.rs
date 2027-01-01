@@ -5,6 +5,7 @@ mod bots;
 mod brush;
 mod detail;
 mod land;
+mod lighting;
 mod models;
 mod play;
 mod shots;
@@ -146,6 +147,7 @@ struct Player {
     bots: Option<bots::Bots>,
     sounds: aurora_engine::soundscape::Soundscape,
     animations: anim::Animations,
+    lights: lighting::LightStats,
     muted: bool,
     /// Whether the title can offer to continue.
     saved: bool,
@@ -206,6 +208,7 @@ impl Player {
             bots: None,
             sounds: aurora_engine::soundscape::Soundscape::default(),
             animations: anim::Animations::default(),
+            lights: lighting::LightStats::default(),
             muted: false,
             saved: false,
             view_size: Vec2::ONE,
@@ -1247,11 +1250,8 @@ impl Game for Player {
         } else {
             self.target
         };
-        lights.sort_by(|a, b| {
-            a.position
-                .distance_squared(focus)
-                .total_cmp(&b.position.distance_squared(focus))
-        });
+        self.lights = lighting::select(&mut lights, &camera, focus);
+        self.animations.stats = Default::default();
         ctx.renderer.set_point_lights3d(&lights);
         ctx.renderer.set_wind_time(self.time);
         apply_environment(ctx.renderer, scene.environment);
@@ -1451,7 +1451,7 @@ impl Game for Player {
                 "can_undo": self.editor.can_undo(), "can_redo": self.editor.can_redo(),
                 "clips": clips, "clip_preview": self.clip_preview,
                 "shot_preview": self.shot_preview, "dragging": self.drag.is_some(), "time": self.time, "error": self.error,
-                "detail": self.viewport.detail.stats,
+                "detail": self.viewport.detail.stats, "lights":self.lights, "poses":self.animations.stats,
                 "objects": self.editor.scene().entities.len(), "handles": self.handles,
                 "surface": self.surface, "rendered": self.rendered, "ray_shadows_active": self.rays_active,
                 "spatial_antialiasing_active": self.antialiasing_active,

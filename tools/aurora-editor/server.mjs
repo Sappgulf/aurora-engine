@@ -22,6 +22,7 @@ const maxBytes = 32 * 1024 * 1024;
 const maxAgentBytes = 48 * 1024 * 1024;
 const relay = new AgentRelay();
 const mimes = {
+  ".jpg": "image/jpeg", ".glb": "model/gltf-binary",
   ".html": "text/html; charset=utf-8", ".js": "text/javascript; charset=utf-8",
   ".css": "text/css; charset=utf-8", ".json": "application/json", ".wasm": "application/wasm",
 };
