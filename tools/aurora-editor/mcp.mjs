@@ -218,7 +218,7 @@ const components = {
     model: optional(id("Imported model ID")),
     light: optional(object({ color: tint("Light color."), intensity: number("Sun strength; 3 is typical", 0, 12) })),
     point_light: optional(object({ color: tint("Light color."), intensity: number("5–40 suits a room-sized range", 0, 500), range: number("Reach in units", .1, 200), shadows: flag("Cast shadows. Up to 4 nearby lights do.") })),
-    camera: optional(object({ fov: number("Vertical field of view in degrees", 15, 100) })),
+    camera: optional(object({ fov: number("Vertical field of view in degrees", 15, 100), shot: optional(object({at:number("Cue time in seconds",0,3600),blend:number("Incoming blend duration in seconds",0,3600)}, ["at","blend"])) })),
     spin: optional(object({ degrees_per_second: number("Turn rate about local Y", -720, 720) })),
     motion: optional(object({ offset: vector("Furthest travel each way from the authored position"), period: number("Seconds per cycle", .1, 600), phase: number("Start point in the cycle", 0, 1) })),
     body: optional(object({
@@ -390,6 +390,19 @@ const tools = {
       return { environment: result.project.scenes.find((scene) => scene.id === state.scene).environment ?? "neutral studio" };
     },
   },
+  set_intro: {
+    description: "Configure the open playable scene's timed camera introduction. Requires a player and at least one camera cue; all cues must fit within the duration. Stop Play before editing. Pass null to remove the introduction.",
+    input: object({seconds: optional(number("Intro duration (seconds)", .1, 60))}, ["seconds"]),
+    run: async ({seconds}) => {
+      const result = await command("edit", {op:"set_intro",seconds});
+      return {intro_seconds: result.project.scenes.find(scene => scene.id === result.state.scene)?.intro_seconds ?? null};
+    },
+  },
+  skip_intro: {
+    description: "Skip the currently running camera introduction and hand control to gameplay without firing jump or use. Does not affect the authored project.",
+    input: object({}),
+    run: async () => ({intro: (await command("skip_intro", null)).state.play?.intro ?? null}),
+  },
   set_render_settings: {
     description: "Change project-wide render quality. These settings are saved in exports.",
     input: object({ ray_shadows: flag("Trace sun shadows against triangles"), antialiasing: flag("Smooth geometric edges"), render_scale: { type: "number", enum: [.5, .75, 1] } }),
@@ -537,12 +550,17 @@ const tools = {
         }, ["seconds"]),
       },
       restart: flag("Begin from the start even if already playing"), keep_playing: flag("Leave Play running afterwards"),
+      skip_intro: flag("Explicitly skip an active authored cinematic before applying gameplay inputs"),
     }, ["steps"]),
-    run: async ({ steps, restart = false, keep_playing: keep = false }) => {
+    run: async ({ steps, restart = false, keep_playing: keep = false, skip_intro = false }) => {
       const { state: before } = await snapshot();
       if (!before.playing) await command("play", true);
       else if (restart) await command("restart");
       try {
+        if ((await snapshot()).state.play?.intro) {
+          if (!skip_intro) throw new Error("Intro running. Wait for gameplay or set skip_intro explicitly.");
+          await command("skip_intro", null);
+        }
         await command("drive", steps.map(({ seconds, forward = 0, right = 0, jump = false, interact = false, turn = 0, look_up: up = 0 }) => ({ walk: [right, forward], jump, interact, turn: [turn, up], seconds })));
         const path = [];
         const deadline = Date.now() + 90_000;

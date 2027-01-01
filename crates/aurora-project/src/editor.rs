@@ -79,6 +79,10 @@ pub enum Command {
     SetEnvironment {
         environment: Option<Environment>,
     },
+    /// A timed intro on an authored playable scene; None disables it.
+    SetIntro {
+        seconds: Option<f32>,
+    },
     Rename {
         id: Id,
         name: String,
@@ -457,6 +461,7 @@ impl Snapshot {
                     name,
                     entities: Vec::new(),
                     environment: None,
+                    intro_seconds: None,
                 });
                 self.scene = id;
                 self.selected = None;
@@ -585,6 +590,12 @@ impl Snapshot {
                 }
                 self.scene_mut().environment = environment;
             }
+            Command::SetIntro { seconds } => {
+                if self.project.scene(self.scene).is_none() {
+                    return Err("Return to a scene before changing its gameplay intro".into());
+                }
+                self.scene_mut().intro_seconds = seconds;
+            }
             Command::Rename { id, name } => {
                 let old = std::mem::replace(&mut self.entity_mut(id)?.name, name.clone());
                 let entities = &mut self.scene_mut().entities;
@@ -701,6 +712,7 @@ impl Snapshot {
                     name,
                     entities,
                     environment: None,
+                    intro_seconds: None,
                 });
             }
             Command::SpawnPrefab {

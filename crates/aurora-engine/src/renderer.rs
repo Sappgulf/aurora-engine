@@ -86,6 +86,12 @@ pub struct RenderStats {
     /// CPU time staging sprite buffer writes into the GPU queue.
     pub sprite_upload_cpu_ms: f32,
     pub gpu_passes: Option<GpuPassTimings>,
+    /// Application frame that produced the last completed GPU timing sample.
+    pub gpu_frame: Option<u64>,
+    pub gpu_timestamp_supported: bool,
+    pub gpu_sample_pending: bool,
+    /// This frame actually submitted timestamp queries (not just a readback).
+    pub gpu_sample_submitted: bool,
     pub mesh_draw_calls: usize,
     /// Objects conservatively skipped in the camera pass (they can still cast shadows).
     pub culled_meshes: usize,
@@ -2879,6 +2885,15 @@ impl Renderer {
     }
 
     pub fn render(&mut self, elapsed: f32) -> Result<(), wgpu::SurfaceError> {
+        self.render_at_frame(elapsed, self.frames_rendered.wrapping_add(1))
+    }
+
+    /// Render with the runtime's exact frame identity for asynchronous telemetry.
+    pub(crate) fn render_at_frame(
+        &mut self,
+        elapsed: f32,
+        frame: u64,
+    ) -> Result<(), wgpu::SurfaceError> {
         let frame_started = InstantCompat::now();
         self.frames_rendered = self.frames_rendered.wrapping_add(1);
         if let Some(timer) = self.gpu_timer.as_mut() {
@@ -3183,7 +3198,22 @@ impl Renderer {
             dropped_lights: self.dropped_lights,
             cpu_frame_ms: 0.0,
             sprite_upload_cpu_ms: 0.0,
-            gpu_passes: self.gpu_timer.as_ref().and_then(GpuTimer::latest),
+            gpu_passes: self
+                .gpu_timer
+                .as_ref()
+                .and_then(GpuTimer::latest)
+                .map(|sample| sample.timings),
+            gpu_frame: self
+                .gpu_timer
+                .as_ref()
+                .and_then(GpuTimer::latest)
+                .map(|sample| sample.frame),
+            gpu_timestamp_supported: self.gpu_timer.is_some(),
+            gpu_sample_pending: self
+                .gpu_timer
+                .as_ref()
+                .is_some_and(|timer| !timer.available()),
+            gpu_sample_submitted: false,
             mesh_draw_calls: 0,
             culled_meshes,
             shadow_draw_calls: 0,
@@ -3680,7 +3710,9 @@ impl Renderer {
             self.gpu_timer
                 .as_mut()
                 .expect("sample requires GPU timer")
-                .read(first_gpu_pass);
+                .read(first_gpu_pass, frame);
+            self.stats.gpu_sample_submitted = true;
+            self.stats.gpu_sample_pending = true;
         }
         output.present();
         self.stats.cpu_frame_ms = frame_started.elapsed_ms();

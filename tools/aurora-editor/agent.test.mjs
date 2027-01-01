@@ -73,6 +73,15 @@ test("MCP server speaks the protocol and explains a missing editor", async (t) =
   assert.match(hello.result.instructions, /\+Y is up/);
   const { tools } = (await ask(2, "tools/list")).result;
   assert.ok(tools.length >= 20);
+  const intro = tools.find(tool => tool.name === "set_intro");
+  const skip = tools.find(tool => tool.name === "skip_intro");
+  assert.ok(intro && skip, "agent API exposes explicit authoring and skip commands");
+  assert.deepEqual(intro.inputSchema.required,["seconds"]);
+  assert.deepEqual(skip.inputSchema.properties,{});
+  assert.equal(tools.find(tool=>tool.name==="playtest").inputSchema.properties.skip_intro.type,"boolean");
+  const camera = tools.find(tool=>tool.name==="update_objects").inputSchema.properties.updates.items.properties.components.properties.camera.anyOf[0];
+  assert.ok(camera.properties.shot,"agents need to author or remove a camera cue");
+
   for (const tool of tools) {
     assert.equal(tool.inputSchema.type, "object");
     assert.ok(tool.description.length > 20);

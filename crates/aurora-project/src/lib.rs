@@ -65,6 +65,9 @@ pub struct Scene {
     pub entities: Vec<Entity>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub environment: Option<Environment>,
+    /// Optional timed camera track before a playable scene begins simulation.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub intro_seconds: Option<f32>,
 }
 
 pub type Prefab = Scene;
@@ -712,6 +715,25 @@ impl Project {
             if expanded > 8 * MAX_ENTITIES {
                 return Err("Expanded scene exceeds 16384 objects".into());
             }
+            if let Some(seconds) = scene.intro_seconds {
+                if !(0.1..=60.0).contains(&seconds) {
+                    return Err("Gameplay intro must be between 0.1 and 60 seconds".into());
+                }
+                if !self.scene_has_player(scene) {
+                    return Err("Gameplay intro requires a playable character".into());
+                }
+                let last = scene
+                    .entities
+                    .iter()
+                    .filter_map(|item| item.components.camera.and_then(|camera| camera.shot))
+                    .map(|shot| shot.at)
+                    .reduce(f32::max);
+                if last.is_none_or(|end| end > seconds) {
+                    return Err(
+                        "Gameplay intro requires authored camera cues within its duration".into(),
+                    );
+                }
+            }
         }
         for prefab in &self.prefabs {
             claim_id(&mut ids, prefab.id)?;
@@ -725,6 +747,9 @@ impl Project {
             }
             if prefab.environment.is_some() {
                 return Err("Prefabs do not have an environment".into());
+            }
+            if prefab.intro_seconds.is_some() {
+                return Err("Prefabs do not have a gameplay intro".into());
             }
             if prefab
                 .entities
@@ -744,6 +769,23 @@ impl Project {
 
     pub fn scene(&self, id: Id) -> Option<&Scene> {
         self.scenes.iter().find(|scene| scene.id == id)
+    }
+
+    /// Includes players in linked prefab instances, matching the runtime's
+    /// single-level expansion contract.
+    pub fn scene_has_player(&self, scene: &Scene) -> bool {
+        scene.entities.iter().any(|item| {
+            item.components.player.is_some()
+                || item
+                    .prefab
+                    .and_then(|id| self.prefab(id))
+                    .is_some_and(|source| {
+                        source
+                            .entities
+                            .iter()
+                            .any(|part| part.components.player.is_some())
+                    })
+        })
     }
 
     pub fn prefab(&self, id: Id) -> Option<&Prefab> {
@@ -805,6 +847,7 @@ impl Project {
                 name: "Main".to_owned(),
                 entities: Vec::new(),
                 environment: None,
+                intro_seconds: None,
             }],
             prefabs: Vec::new(),
             assets: Vec::new(),
@@ -939,6 +982,7 @@ fn validate_entities(entities: &[Entity], claimed: &mut BTreeSet<Id>) -> Result<
         name: String::new(),
         entities: entities.to_vec(),
         environment: None,
+        intro_seconds: None,
     }
     .world_transforms(0.0, None);
     for matrix in world.values() {

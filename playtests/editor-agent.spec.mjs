@@ -174,11 +174,24 @@ test("an agent finishes the playable sample, and a person can build and play a l
     await page.locator(".object-menu").getByRole("button", { name, exact: true }).click();
     await expect(page.locator(".tree").getByRole("button", { name, exact: true })).toBeVisible();
   }
-  // New objects line up instead of overlapping. Bring this one into the player's way.
+  // The preset crate starts at height 4, and the editor's 3D spacing can
+  // put it directly above the player's spawn. Keep that dynamic body in the
+  // scene, but out of the deliberately straight jump/collect test route.
+  const object = async (name) => (await read()).project.scenes[0].entities.find(item => item.name === name);
+  await page.locator(".tree").getByRole("button", {name:"Crate",exact:true}).click();
+  await expect(page.locator(".inspector .object-identity strong")).toHaveText("Crate");
+  await page.getByLabel("Position X", {exact:true}).fill("4");
+  await page.getByLabel("Position X", {exact:true}).press("Enter");
+  await expect.poll(async () => (await object("Crate")).transform.position).toEqual([4,4,0]);
+  // Put the pickup directly into the player's route; stay strict about its geometry.
+  await page.locator(".tree").getByRole("button", {name:"Pickup",exact:true}).click();
+  await expect(page.locator(".inspector .object-identity strong")).toHaveText("Pickup");
   await page.getByLabel("Position X", { exact: true }).fill("0");
   await page.getByLabel("Position X", { exact: true }).press("Enter");
   await page.getByLabel("Position Z", { exact: true }).fill("-3");
   await page.getByLabel("Position Z", { exact: true }).press("Enter");
+  await expect.poll(async () => (await object("Pickup")).transform.position).toEqual([0,1,-3]);
+  await expect.poll(async () => {const [x,,z] = (await object("Player")).transform.position; return [x,z];}).toEqual([0,0]);
   await page.getByLabel("Message", { exact: true }).fill("Nice!");
   await page.getByLabel("Message", { exact: true }).press("Enter");
   const pickup = async () => (await read()).project.scenes[0].entities.find((item) => item.name === "Pickup");
@@ -285,4 +298,25 @@ test("landscape, brushes and bots from the panels", async ({ page }, info) => {
   await page.locator(".object-menu").getByRole("button", { name: "Player", exact: true }).click();
   await page.getByRole("button", { name: "Run bots" }).click();
   await expect(page.locator(".playtest-report")).toContainText("Places explored", { timeout: 60000 });
+});
+
+test("an agent authors camera cues and explicitly skips an intro before gameplay", async ({page}) => {
+  await page.goto("/");
+  await expect(page.getByRole("button",{name:"Play",exact:true})).toBeEnabled({timeout:25000});
+  const mcp = agent();
+  try {
+    await mcp.use("new_project",{template:"playground"});
+    const result = await mcp.use("create_objects",{objects:[{name:"Arrival camera",position:[4,2,8],components:{camera:{fov:50,shot:{at:0,blend:0}}}}]});
+    expect(result.created).toHaveLength(1);
+    expect((await mcp.use("set_intro",{seconds:12})).intro_seconds).toBe(12);
+    await mcp.use("set_playing",{playing:true});
+    const read = () => page.frameLocator("iframe").locator("canvas").evaluate(() => JSON.parse(window.auroraState()));
+    await expect.poll(async()=>Boolean((await read()).play?.intro)).toBe(true);
+    expect(await mcp.refused("playtest",{steps:[{seconds:1,forward:1}],keep_playing:true})).toMatch(/intro/i);
+    const after = await mcp.raw("playtest",{steps:[{seconds:0.5}],keep_playing:true,skip_intro:true});
+    expect(after.isError).toBeFalsy();
+    expect((await read()).play?.intro).toBeNull();
+    await mcp.use("set_playing",{playing:false});
+    expect((await mcp.use("set_intro",{seconds:null})).intro_seconds).toBeNull();
+  } finally {mcp.close();}
 });

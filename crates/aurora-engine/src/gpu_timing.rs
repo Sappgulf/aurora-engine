@@ -15,12 +15,29 @@ pub struct GpuPassTimings {
     pub post_ms: Option<f32>,
 }
 
+/// Producer identity is captured when the render is submitted, not when the
+/// asynchronous readback completes.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(crate) struct GpuTimingSample {
+    pub(crate) frame: u64,
+    pub(crate) timings: GpuPassTimings,
+}
+
+impl GpuTimingSample {
+    fn decode(frame: u64, bytes: &[u8], first_pass: usize, period: f32) -> Self {
+        Self {
+            frame,
+            timings: decode_passes(bytes, first_pass, period),
+        }
+    }
+}
+
 pub(crate) struct GpuTimer {
     queries: wgpu::QuerySet,
     resolve: wgpu::Buffer,
     readback: wgpu::Buffer,
-    pending: Option<Receiver<Option<GpuPassTimings>>>,
-    latest: Option<GpuPassTimings>,
+    pending: Option<Receiver<Option<GpuTimingSample>>>,
+    latest: Option<GpuTimingSample>,
     period: f32,
 }
 
@@ -67,6 +84,7 @@ impl GpuTimer {
                     self.pending = None;
                 }
                 Err(TryRecvError::Disconnected) => {
+                    self.latest = None;
                     self.pending = None;
                 }
                 Err(TryRecvError::Empty) => {}
@@ -74,7 +92,7 @@ impl GpuTimer {
         }
     }
 
-    pub(crate) fn latest(&self) -> Option<GpuPassTimings> {
+    pub(crate) fn latest(&self) -> Option<GpuTimingSample> {
         self.latest
     }
 
@@ -101,7 +119,7 @@ impl GpuTimer {
         );
     }
 
-    pub(crate) fn read(&mut self, first_pass: u32) {
+    pub(crate) fn read(&mut self, first_pass: u32, frame: u64) {
         let (send, receive) = mpsc::channel();
         let size = Self::byte_len(first_pass);
         let buffer = self.readback.clone();
@@ -112,10 +130,10 @@ impl GpuTimer {
             .map_async(wgpu::MapMode::Read, move |result| {
                 let sample = if result.is_ok() {
                     let data = buffer.slice(..size).get_mapped_range();
-                    let timings = decode_passes(&data, first_pass as usize, period);
+                    let sample = GpuTimingSample::decode(frame, &data, first_pass as usize, period);
                     drop(data);
                     buffer.unmap();
-                    Some(timings)
+                    Some(sample)
                 } else {
                     None
                 };
@@ -138,7 +156,8 @@ fn decode_passes(bytes: &[u8], first_pass: usize, period: f32) -> GpuPassTimings
         let end = u64::from_le_bytes(pair[8..].try_into().expect("eight bytes"));
         *slot = end
             .checked_sub(start)
-            .map(|ticks| ticks as f32 * period / 1_000_000.0);
+            .map(|ticks| ticks as f32 * period / 1_000_000.0)
+            .filter(|ms| period.is_finite() && period > 0.0 && ms.is_finite() && *ms >= 0.0);
     }
     let [shadow_ms, mesh_ms, sprites_ms, post_ms] = durations;
     GpuPassTimings {
@@ -152,6 +171,22 @@ fn decode_passes(bytes: &[u8], first_pass: usize, period: f32) -> GpuPassTimings
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn round15_gpu_decode_preserves_exact_producer_identity_and_missing_values() {
+        let bytes: Vec<_> = [2_000_000_u64, 4_000_000, 500, 10]
+            .into_iter()
+            .flat_map(u64::to_le_bytes)
+            .collect();
+        let sample = GpuTimingSample::decode(93, &bytes, 2, 0.5);
+        assert_eq!(sample.frame, 93);
+        assert_eq!(sample.timings.sprites_ms, Some(1.0));
+        assert_eq!(sample.timings.mesh_ms, None);
+        assert_eq!(sample.timings.post_ms, None);
+        let invalid = GpuTimingSample::decode(95, &bytes, 2, f32::NAN);
+        assert_eq!(invalid.frame, 95);
+        assert_eq!(invalid.timings, GpuPassTimings::default());
+    }
 
     #[test]
     fn missing_passes_and_invalid_intervals_stay_unavailable() {

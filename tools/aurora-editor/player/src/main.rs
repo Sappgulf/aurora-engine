@@ -236,12 +236,35 @@ impl Player {
                 self.yaw.cos() * self.pitch.cos(),
             ) * self.distance
                 * fit;
-        if self.shot_preview.is_some() || (self.playing && !self.orbit_override) {
+        if self.shot_preview.is_some()
+            || (self.playing && (!self.orbit_override || self.play.intro.is_some()))
+        {
             shots::frame(
                 &mut camera,
                 evaluated,
-                self.shot_preview.unwrap_or(self.time),
+                self.shot_preview
+                    .or(self.play.intro.map(|intro| intro.elapsed as f32))
+                    .unwrap_or(self.time),
             );
+        }
+        camera
+    }
+
+    /// The actual camera submitted to the renderer; authored shots only prevail
+    /// for a playable scene while its intro is active.
+    fn resolved_camera(&self, size: Vec2, evaluated: &[Evaluated<'_>], alpha: f32) -> Camera3D {
+        let mut camera = self.camera(size, evaluated);
+        if let Some((eye, forward)) = self
+            .play
+            .simulation
+            .as_ref()
+            .filter(|_| self.playing && self.play.intro.is_none())
+            .and_then(|sim| sim.view(alpha))
+        {
+            camera.position = eye;
+            camera.target = eye + forward;
+            camera.up = Vec3::Y;
+            camera.vertical_fov_radians = 60.0_f32.to_radians();
         }
         camera
     }
@@ -290,6 +313,7 @@ impl Player {
                 return Ok(());
             }
             "drive" => return self.queue_drive(args),
+            "skip_intro" if self.playing => return self.skip_intro(),
             "bots" if self.authoring => return self.command_bots(args),
             "restart" if self.playing => {
                 self.reset_play();
@@ -981,7 +1005,7 @@ impl Player {
 fn editable_in_play(command: &Value) -> bool {
     !matches!(
         command["op"].as_str(),
-        Some("add_scene" | "remove_scene" | "set_startup" | "remove_prefab")
+        Some("add_scene" | "remove_scene" | "set_startup" | "remove_prefab" | "set_intro")
     )
 }
 
@@ -1116,6 +1140,22 @@ impl Game for Player {
         if self.play.stage != Stage::Running {
             return;
         }
+        if self.playing && self.play.intro.is_some() {
+            if ctx.profile.accessibility.reduced_motion {
+                let _ = self.skip_intro();
+            } else {
+                self.advance(ctx.input, ctx.time.fixed_dt);
+            }
+            return;
+        }
+        if self.playing
+            && self.play.simulation.is_none()
+            && shown_scene(&self.editor, self.play.scene)
+                .intro_seconds
+                .is_some()
+        {
+            return;
+        }
         if self.playing && !ctx.profile.accessibility.reduced_motion {
             self.time += ctx.time.fixed_dt;
         }
@@ -1167,6 +1207,13 @@ impl Game for Player {
         if self.playing && self.play.simulation.is_none() {
             self.prepare_simulation();
         }
+        if self.playing
+            && self.play.stage == Stage::Running
+            && ctx.profile.accessibility.reduced_motion
+            && self.play.intro.is_some()
+        {
+            let _ = self.skip_intro();
+        }
         let scene = shown_scene(&self.editor, shown);
         let scene_time = self.shot_preview.unwrap_or(self.time);
         let world = scene.world_transforms(
@@ -1193,19 +1240,18 @@ impl Game for Player {
         if let Some(simulation) = simulation {
             simulation.apply(&mut evaluated, ctx.time.alpha);
         }
-        let mut camera = self.camera(size, &evaluated);
-        if let Some((eye, forward)) = simulation.and_then(|sim| sim.view(ctx.time.alpha)) {
-            camera.position = eye;
-            camera.target = eye + forward;
-            camera.up = Vec3::Y;
-            camera.vertical_fov_radians = 60.0_f32.to_radians();
-        }
+        let camera = self.resolved_camera(size, &evaluated, ctx.time.alpha);
         ctx.renderer.set_camera3d(&camera);
         // Shadows follow what is being looked at instead of the world origin.
-        let player = simulation.and_then(|simulation| simulation.player());
+        let player = simulation
+            .filter(|_| self.play.intro.is_none())
+            .and_then(|simulation| simulation.player());
         let shadow_center = match player {
             Some((position, _)) => position,
-            None if self.shot_preview.is_none() && (!self.playing || self.orbit_override) => {
+            None if self.shot_preview.is_none()
+                && self.play.intro.is_none()
+                && (!self.playing || self.orbit_override) =>
+            {
                 self.target
             }
             None => {
@@ -1622,6 +1668,7 @@ mod snap_tests {
             name: "Character".into(),
             entities: vec![hero],
             environment: None,
+            intro_seconds: None,
         });
         let mut instance = aurora_project::Entity::new(4, "Spawn".into());
         instance.prefab = Some(2);
@@ -1642,6 +1689,7 @@ mod snap_tests {
             name: "Next".into(),
             entities: Vec::new(),
             environment: None,
+            intro_seconds: None,
         });
         project.next_id = 3;
         let mut player = Player::new(project, true);

@@ -31,3 +31,16 @@ export function setShot(item,shot) {
 export function initialSequence(cameras) {
   return cameras.map((item,i) => setShot(item,{at:4*i,blend:i ? 2 : 0}));
 }
+
+// The shared Rust project validator is authoritative. Mirror its basic authoring
+// preconditions so users can see why an intro cannot be enabled yet.
+export function introSettings(scene, hasPlayer) {
+  const {cues} = cameraTrack(scene);
+  const end = cues.at(-1)?.at ?? 0;
+  const max = 60, min = Math.max(0.1, end);
+  const reason = !hasPlayer ? "Add a player before enabling an intro."
+    : !cues.length ? "Add at least one timed camera cue."
+    : end > max ? "The last camera cue must be within 60 seconds." : "";
+  return {enabled: scene.intro_seconds != null, available: !reason,
+    min: Math.min(max,min), max, suggested: Math.min(max, Math.max(2,end+1)), reason};
+}

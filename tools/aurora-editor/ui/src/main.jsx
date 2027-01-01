@@ -1,6 +1,6 @@
 import React, { useEffect, useMemo, useRef, useState } from "react";
 import { createRoot } from "react-dom/client";
-import { connectAgents } from "./agent.js";
+import { connectAgents, editViewport } from "./agent.js";
 import { importModel, importSound, keepUnreadableDraft, loadDraft, saveDraft } from "./assets.js";
 import { assetReferences, inspectScene, checkImport } from "./audit.mjs";
 import { Dialog, AgentsDialog, AuditDialog, FindDialog, ShortcutsDialog, TourDialog } from "./dialogs.jsx";
@@ -11,11 +11,12 @@ import { PropLibrary } from "./PropLibrary.jsx";
 import { kits, prefabSlot, propTree, props, realistic, workshop } from "./props.mjs";
 import { MaterialDialog } from "./materials.jsx";
 import { ShotTrack } from "./shots.jsx";
+import { introSettings } from "./shots.mjs";
 import { LayoutDialog } from "./layout.jsx";
 import { Icon } from "./icons.jsx";
 import { Playtest } from "./playtest.jsx";
 import { Profiler } from "./profiler.jsx";
-import { applyTransform, scaleTogether } from "./transform.mjs";
+import { applyTransform, createTransformAxisQueue } from "./transform.mjs";
 import "./style.css";
 
 const maxFileBytes = 32 * 1024 * 1024;
@@ -43,7 +44,8 @@ function PaneTitle({ children, icon, count, action, title, onAction, disabled })
     {action && <button type="button" className="icon-button" title={title} aria-label={title} onClick={onAction} disabled={disabled}>{action === "+" ? <Icon name="plus" size={15}/> : action}</button>}
   </div>;
 }
-function SceneSettings({ scene, edit, disabled }) {
+function SceneSettings({ scene, edit, disabled, hasPlayer, playing }) {
+  const intro = introSettings(scene,hasPlayer);
   const look = { ...studioLook, ...scene.environment };
   const toggle = (field, name) => <label className="field"><span>{name}</span><Toggle value={look[field]} disabled={disabled} change={change(field)} /></label>;
   const change = (field) => (value) => edit("set_environment", { environment: { ...look, [field]: value } });
@@ -55,7 +57,7 @@ function SceneSettings({ scene, edit, disabled }) {
     <PaneTitle icon="tune">Scene settings</PaneTitle>
     <div className="inspector-content" key={scene.id}>
       <div className="object-identity"><span className="identity-icon"><Icon size={23} name="scene"/></span>
-        <div><strong>{scene.name}</strong><small>Environment</small></div></div>
+        <div><strong>{scene.name}</strong><small>Environment · Cinematic intro</small></div></div>
       <div className="fields">
         <label className="field"><span>Look</span><select value={current ?? ""} disabled={disabled}
           onChange={(event) => edit("set_environment", { environment: looks[event.target.value] })}>
@@ -73,6 +75,15 @@ function SceneSettings({ scene, edit, disabled }) {
         {number("occlusion", "Contact shade", 0, 2, .1)}
         {toggle("reflections", "Reflections")}
       </div>
+      <fieldset className="shot-track intro-settings">
+      <legend>Gameplay intro</legend>
+      <label className="field"><span>Play camera track first</span><Toggle value={intro.enabled}
+        disabled={disabled || playing || (!intro.enabled && !intro.available)}
+        change={enabled => edit("set_intro", {seconds: enabled ? intro.suggested : null})}/></label>
+      {intro.enabled && <Field name="Intro duration (seconds)" type="number" min={intro.min} max={intro.max} step={.1}
+        value={scene.intro_seconds} disabled={disabled || playing} change={seconds => edit("set_intro", {seconds})}/>}
+      <p>{intro.reason || "Plays the authored camera cues before gameplay. Enter, gamepad Y / Triangle or the Skip intro button returns control to the player."}</p>
+      </fieldset>
       <p className="empty">Select an object to edit it.</p>
     </div>
   </aside>;
@@ -137,13 +148,11 @@ function SceneTree({ objects, selected, choose, disabled, query = "" }) {
   return <ul className="tree">{branch(null, 0)}</ul>;
 }
 
-function Inspector({ animation, preview, hasPlayer, openMaterial, openLayout, entity, scene, scenes, edit, send, brush, disabled, assets, sounds, prefabs, openPrefab, duplicable, viewingPrefab, playing }) {
+function Inspector({ animation, preview, hasPlayer, openMaterial, openLayout, entity, scene, scenes, edit, editAxis, send, brush, disabled, assets, sounds, prefabs, openPrefab, duplicable, viewingPrefab, playing }) {
   const [copied, setCopied] = useState(null);
   const [part, setPart] = useState("all");
   const [linked, setLinked] = useState(false);
-  const [scaleError, setScaleError] = useState("");
-  useEffect(() => setScaleError(""), [scene?.id, entity?.id, entity?.transform]);
-  if (!entity && scene && !viewingPrefab) return <SceneSettings scene={scene} edit={edit} disabled={disabled} />;
+  if (!entity && scene && !viewingPrefab) return <SceneSettings scene={scene} edit={edit} disabled={disabled} hasPlayer={hasPlayer} playing={playing} />;
   if (!entity) return <aside className="inspector"><PaneTitle icon="tune">Inspector</PaneTitle><p className="empty">Select an object in the hierarchy or viewport.</p></aside>;
   const set = (op, data) => edit(op, { id: entity.id, ...data });
   const transform = entity.transform;
@@ -190,16 +199,8 @@ function Inspector({ animation, preview, hasPlayer, openMaterial, openLayout, en
               action={property === "scale" && <button type="button" className="link-scale" aria-pressed={linked}
                 disabled={disabled} onClick={() => setLinked(!linked)} title="Keep scale proportions when editing an axis">
                 <Icon name="linked" size={12}/>Link axes</button>}
-              change={(vector, axis) => {
-                if (linked && property === "scale") vector = scaleTogether(transform.scale, axis, vector[axis]);
-                if (!vector) {
-                  setScaleError("Every scale axis must stay between 0.01 and 1,000.");
-                  return false;
-                }
-                set("set_transform", { transform: { ...transform, [property]: vector } });
-              }} />;
+              change={(vector, axis) => editAxis({scene:scene.id,id:entity.id,property,axis,value:vector[axis],linked})} />;
           })}
-          {scaleError && <small role="alert">{scaleError}</small>}
           <div className="transform-tools">
             <select aria-label="Transform channels" value={part} disabled={disabled} onChange={event => setPart(event.target.value)}>
               <option value="all">All</option>
@@ -259,6 +260,20 @@ function Inspector({ animation, preview, hasPlayer, openMaterial, openLayout, en
 
 function EditorApp() {
   const frame = useRef(null);
+  const axisEdits = useRef(null);
+  if (axisEdits.current === null) axisEdits.current = createTransformAxisQueue(includeTransform => {
+    const child = frame.current?.contentWindow;
+    if (typeof child?.auroraGame !== "function") return null;
+    const state = JSON.parse(child.auroraState() || "null");
+    if (!state) return null;
+    const snapshot = {child,generation:child.auroraGame,scene:state.scene,selection:state.selection,revision:state.revision};
+    if (includeTransform) {
+      const doc = JSON.parse(child.auroraDocument || "null");
+      const shown = [...(doc?.scenes ?? []),...(doc?.prefabs ?? [])].find(item=>item.id===state.scene);
+      snapshot.transform = shown?.entities.find(item=>item.id===state.selection)?.transform;
+    }
+    return snapshot;
+  }, (origin,task)=>editViewport(origin.child,task));
   const fileInput = useRef(null);
   const assetInput = useRef(null);
   const soundInput = useRef(null);
@@ -303,6 +318,7 @@ function EditorApp() {
   function send(action, args = null) {
     const child = frame.current?.contentWindow;
     if (typeof child?.auroraGame !== "function") return;
+    axisEdits.current.invalidate();
     // Old inspector inputs must not accept edits while the child viewport
     // changes scene or prefab. The new authoritative selection unlocks them.
     if (action === "scene" || action === "prefab") setPendingView({ scene:args });
@@ -321,6 +337,13 @@ function EditorApp() {
   function edit(op, data = {}) {
     if (op === "duplicate") setQuery("");
     send("edit", { op, ...data });
+  }
+  async function editAxis(intent) {
+    try { return await axisEdits.current.submit(intent); }
+    catch (error) {
+      setNotice(error.message || "Transform edit failed.");
+      return false;
+    }
   }
   useEffect(() => {
 
@@ -720,7 +743,7 @@ function EditorApp() {
               aria-pressed={snapping.faces} disabled={editingDisabled} onClick={() => send("snap", {...snapping, faces: !snapping.faces})}><Icon name="cube" size={15}/></button>}
           </div>}
           {status?.brush && !status.playing && selected?.components.terrain && <BrushBar brush={status.brush} send={send} />}
-          {status?.shot_preview == null && <div className="viewport-hint"><span className="view-mode-dot"/> {status?.play?.player ? <>Playing <span className="hint-separator">/</span> WASD move · Space jump · F use · Drag look · R restart · Esc stop · Edits apply live</> : <>{status?.playing?"Scene camera":"Perspective"} <span className="hint-separator">/</span> RMB orbit · MMB pan · Scroll zoom</>}</div>}
+          {status?.shot_preview == null && <div className="viewport-hint"><span className="view-mode-dot"/> {status?.play?.intro ? <>Cinematic intro <span className="hint-separator">/</span> {status.play.intro.remaining.toFixed(1)}s · Enter or Skip intro to play</> : status?.play?.intro_handoff ? <>Release intro controls to play</> : status?.play?.player ? <>Playing <span className="hint-separator">/</span> WASD move · Space jump · F use · Drag look · R restart · Esc stop · Edits apply live</> : <>{status?.playing?"Scene camera":"Perspective"} <span className="hint-separator">/</span> RMB orbit · MMB pan · Scroll zoom</>}</div>}
         </div>
         <section className="prefabs" aria-label="Project library">
           <div className="pane-title">
@@ -794,7 +817,7 @@ function EditorApp() {
         </section>
       </main>
 
-      <Inspector animation={{id:selected?.id, clips:status?.clips, preview:status?.clip_preview, playing:status?.playing}} preview={status?.shot_preview} hasPlayer={hasPlayer} openLayout={() => openPreview("layout")} openMaterial={() => openPreview("material")} entity={viewBlocked ? null : selected} scene={scene} scenes={project?.scenes} edit={edit} send={send} brush={status?.brush} playing={status?.playing} disabled={locked} sounds={project?.sounds}
+      <Inspector animation={{id:selected?.id, clips:status?.clips, preview:status?.clip_preview, playing:status?.playing}} preview={status?.shot_preview} hasPlayer={hasPlayer} openLayout={() => openPreview("layout")} openMaterial={() => openPreview("material")} entity={viewBlocked ? null : selected} scene={scene} scenes={project?.scenes} edit={edit} editAxis={editAxis} send={send} brush={status?.brush} playing={status?.playing} disabled={locked} sounds={project?.sounds}
         assets={project?.assets} prefabs={project?.prefabs} openPrefab={(id) => send("prefab", id)} duplicable={duplicable} viewingPrefab={Boolean(activePrefab) || pendingView !== null} />
     </div>
     <footer className="statusbar">

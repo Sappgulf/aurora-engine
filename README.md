@@ -202,10 +202,17 @@ flags ties and blends longer than the gap between cues.
 Scrub **Preview time** to inspect camera position, rotation, lens and authored
 transforms without running physics. Left and right move 0.1 seconds, or one
 second with Shift. **Exit preview** restores the orbit view. Play or export
-a scene without a player for automatic playback. A player camera takes
-priority, reduced motion holds scene time at zero, and prefab instances
-cannot insert track cues. Older builds cannot read the optional shot field.
-Keep a separate copy before sharing projects with older editors.
+a scene without a player for automatic playback. For playable scenes, click
+its scene name and enable **Gameplay intro → Play camera track first** in
+Scene settings. Set 0.1–60 seconds to include every authored cue. During that
+intro physics, game rules, score and player input have not started; the camera
+track runs, then hands control to the player. Press Enter, gamepad Y/Triangle,
+or the **Skip intro** button to start playing sooner. Release held controls
+before gameplay takes over. Pausing stops the introduction, restarting replays
+it, and continuing a saved game or replaying bots bypasses it. Reduced motion
+bypasses an authored intro. Disable the intro before removing its last cue or
+player. Prefab instances cannot insert track cues. Older builds cannot read
+the optional shot or intro fields; keep a separate copy before sharing.
 
 ### Mac app
 
@@ -309,10 +316,15 @@ choose **Set baseline**, change a setting, and capture again. The dotted line
 shows the baseline. Negative median, P95 or P99 differences mean shorter
 frame times. Keep the camera and viewport size consistent. Changing the scene,
 project revision, shot preview time or render resolution during sampling ends
-the capture. The slowest frame includes CPU phase timings. Where GPU timestamp
-queries are available the panel shows the latest shadow, mesh, sprite and
-post-processing measurements. Readbacks can lag the displayed frame.
-**Save JSON** includes the observed frames and any baseline. Partial captures
+the capture. The slowest frame includes CPU phase timings. Where GPU timestamp queries are
+available, a completed readback is tagged with its originating application
+frame. The capture matches it to that frame, not the frame that later receives
+it. It ignores repeated, conflicting or unobserved samples and reports
+matched-frame coverage plus median/p95 and measurement counts for each pass.
+The timer samples every twelfth render when no readback is outstanding; missing
+passes aren't measured zeros. A matched baseline pass delta is shown only with
+at least three unique valid samples in both complete captures. **Save JSON**
+includes the observed frames, originating GPU IDs, matched CPU/GPU rows and any baseline. Partial captures
 can be saved but cannot become a baseline. Captures stay in the editor window
 when switching panels and disappear when the window reloads.
 

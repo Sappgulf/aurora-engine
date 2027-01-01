@@ -139,9 +139,36 @@ Record device, render dimensions, scene complexity, frame-time percentiles and
 ray/raster mode together rather than comparing bare FPS numbers. The on-demand Profiler captures up to
 120 fresh observed frames, dropping the initial warm-up. It shows median and
 p95 frame interval, over-budget frames, internal render resolution, CPU submit,
-mesh draws, culling, shadow-cache and upload counters. GPU pass timings are
-shown only when the adapter supports them. Capture ends or stops when hidden;
-the idle editing viewport does not render continuously.
+mesh draws, culling, shadow-cache and upload counters. Where timestamp queries
+are supported, the renderer samples every twelfth submitted frame when its
+single readback slot is free. The asynchronous result carries the application
+frame ID from submission. The capture joins it to an observed originating
+CPU frame, counts each sample once, excludes contradictory or unobserved
+readbacks, and shows the number of available samples and median/p95 per pass.
+The JSON report contains producer/arrival frame IDs, queue state, matched CPU
+and GPU timing records, and explicit unavailable values. Sparse/missing data
+is not treated as zero and does not support a precise throughput claim.
+Capture ends or stops when hidden; the idle editing viewport does not render
+continuously.
+
+### Author a playable cinematic opening
+
+Add a playable character and at least one **Camera track** cue, then click the
+scene header, enable **Play camera track first**, and set an intro duration
+between 0.1 and 60 seconds that contains the cue sequence. Native and WebGPU
+players share the same document setting. The camera blends follow the authored
+track while game physics, timer rules and movement remain at the beginning.
+Use Enter, Y/Triangle on a gamepad, or **Skip intro** to hand control to the
+player. Inputs held through the handoff must be released before they become
+gameplay controls. Restart replays the opening, pause holds the intro clock,
+continuing saved progress or watching a bot's controls begins with gameplay,
+and reduced motion bypasses it. Editing or undoing the setting is reversible;
+disable it before deleting the last camera cue or playable character.
+
+Agents can set camera `shot: {at, blend}` through object creation/update, use
+`set_intro` with a duration or null, and explicitly use `skip_intro` (or
+`playtest` with `skip_intro: true`) before scripted inputs. Do not silently
+consume a cinematics skip as an action.
 
 ## 4. Program reusable runtime behavior
 
@@ -174,3 +201,9 @@ engine-first release gate. The CI workflow adds native compile/tests on
 Windows, macOS and Linux plus browser-target and editor UI compilation.
 Actual gameplay, native window and GPU behavior on each target still requires
 real hardware/driver testing.
+
+Transform inspector inputs are serialized by the viewport's own acknowledgement.
+Rapid edits to different axes retain each acknowledged value (including linked
+scale); an edit queued against a replaced scene, different selection, rejected
+write or unrelated document revision is cancelled rather than writing to the
+wrong object. Each accepted axis remains independently undoable.

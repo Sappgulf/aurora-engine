@@ -5,11 +5,12 @@ import { importModel, importSound } from "./assets.js";
 
 const FRAME_TIMEOUT = 12_000;
 let nextRequest = 1;
+const viewportQueues = new WeakMap();
 
 const parse = (text) => JSON.parse(text || "null");
 
 /** Runs one viewport action and resolves in the same frame that rendered it. */
-async function perform(child, action, args = null, onFrame = () => undefined) {
+async function performNow(child, action, args = null, onFrame = () => undefined) {
   if (typeof child?.auroraGame !== "function") throw new Error("The viewport is still starting.");
   const id = nextRequest++;
   child.auroraGame("agent", JSON.stringify({ id, action, args, expires: Date.now() + FRAME_TIMEOUT }));
@@ -19,6 +20,29 @@ async function perform(child, action, args = null, onFrame = () => undefined) {
     if (state.agent.error) throw new Error(state.agent.error);
     return { state, created: state.agent.created, frame: onFrame() };
   }, FRAME_TIMEOUT + 250);
+}
+
+// There is one acknowledgement mailbox per viewport. An inspector edit and
+// MCP request must not overwrite one another's receipt before it is observed.
+function serializeViewport(child, task) {
+  if (!child || typeof child.auroraGame !== "function") return Promise.reject(new Error("The viewport is still starting."));
+  const result = (viewportQueues.get(child) ?? Promise.resolve()).then(task);
+  viewportQueues.set(child,result.catch(()=>{}));
+  return result;
+}
+
+function perform(child, action, args = null, onFrame = () => undefined) {
+  return serializeViewport(child,()=>performNow(child,action,args,onFrame));
+}
+
+// The read/merge must occur inside the same serialization boundary as commit.
+export function editViewport(child, task) {
+  return serializeViewport(child,async()=>{
+    // Direct toolbar/selection commands may already be queued for this frame.
+    // A correlated no-op fences them before reading the authoritative document.
+    await performNow(child,"noop");
+    return task(args=>performNow(child,"edit",args));
+  });
 }
 
 function documentOf(child, full) {

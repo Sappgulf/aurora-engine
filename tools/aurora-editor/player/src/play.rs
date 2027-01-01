@@ -48,6 +48,18 @@ pub enum Choice {
     Pause,
     Jump,
     Use,
+    SkipIntro,
+}
+
+#[derive(Clone, Copy, Debug)]
+pub struct Intro {
+    pub elapsed: f64,
+    duration: f64,
+}
+impl Intro {
+    fn remaining(self) -> f64 {
+        (self.duration - self.elapsed).max(0.0)
+    }
 }
 
 /// Everything that exists only while playing.
@@ -63,6 +75,9 @@ pub struct Play {
     pub finished: Option<String>,
     pub seconds: f32,
     pub stage: Stage,
+    pub intro: Option<Intro>,
+    /// Hold gameplay controls neutral until intro/skip inputs are released.
+    pub intro_handoff: bool,
     /// Carried into the scene that is about to begin.
     arriving: Option<simulation::Progress>,
     resuming: Option<Saved>,
@@ -93,18 +108,7 @@ fn hit(buttons: &[(Vec2, Vec2, Choice)], at: Vec2) -> Option<Choice> {
 // Input and the exported title screen must see the same linked characters
 // as the simulation. Project validation rules out nested prefab instances.
 fn has_player(project: &Project, scene: &Scene) -> bool {
-    scene.entities.iter().any(|item| {
-        item.components.player.is_some()
-            || item
-                .prefab
-                .and_then(|id| project.prefab(id))
-                .is_some_and(|source| {
-                    source
-                        .entities
-                        .iter()
-                        .any(|part| part.components.player.is_some())
-                })
-    })
+    project.scene_has_player(scene)
 }
 
 impl Player {
@@ -118,6 +122,13 @@ impl Player {
         if !has_player(self.editor.project(), scene) {
             return Err("The scene has no object with a player component".into());
         }
+        if self.play.intro.is_some()
+            || (self.play.simulation.is_none()
+                && scene.intro_seconds.is_some()
+                && self.play.resuming.is_none())
+        {
+            return Err("Gameplay intro is pending. Finish or explicitly skip it first".into());
+        }
         let valid = steps.len() <= 64
             && steps.iter().all(|step| {
                 (0.0..=20.0).contains(&step.seconds)
@@ -129,6 +140,7 @@ impl Player {
             return Err("Input is out of range: up to 64 steps and 30 seconds in total".into());
         }
         self.play.script = steps.into();
+        self.play.intro_handoff = false;
         self.play.stage = Stage::Running;
         Ok(())
     }
@@ -143,6 +155,18 @@ impl Player {
             self.play.stage = Stage::Title;
             self.saved = self.save_store().load().ok().flatten().is_some();
         }
+    }
+
+    /// Explicit skip has no effect when a scene is paused, at its title or
+    /// already controlling the player. The fixture and agent path share this.
+    pub fn skip_intro(&mut self) -> Result<(), String> {
+        if self.play.stage != Stage::Running || self.play.intro.is_none() {
+            return Err("No running gameplay intro to skip".into());
+        }
+        self.play.intro = None;
+        self.play.intro_handoff = true;
+        self.play.tapped.clear();
+        Ok(())
     }
 
     pub fn choose(&mut self, choice: Choice) {
@@ -164,7 +188,13 @@ impl Player {
                 }
                 self.play.stage = Stage::Running;
             }
-            Choice::Jump | Choice::Use => self.play.tapped.push(choice),
+            Choice::Jump | Choice::Use if self.play.intro.is_none() && !self.play.intro_handoff => {
+                self.play.tapped.push(choice)
+            }
+            Choice::SkipIntro => {
+                let _ = self.skip_intro();
+            }
+            Choice::Jump | Choice::Use => (),
         }
     }
 
@@ -195,6 +225,13 @@ impl Player {
         let pause = input.key_pressed(KeyCode::KeyP)
             || (!self.authoring && input.key_pressed(KeyCode::Escape))
             || pad(PadButton::Start);
+        let in_intro = self.play.intro.is_some() && self.play.stage == Stage::Running;
+        if in_intro && (input.key_pressed(KeyCode::Enter) || pad(PadButton::North)) {
+            choice = Some(Choice::SkipIntro);
+        }
+        if in_intro && matches!(choice, Some(Choice::Jump | Choice::Use)) {
+            choice = None;
+        }
         choice = choice.or(match self.play.stage {
             Stage::Title if self.saved && input.key_pressed(KeyCode::KeyC) => {
                 Some(Choice::Continue)
@@ -211,7 +248,7 @@ impl Player {
         if let Some(choice) = choice {
             self.choose(choice);
         }
-        held || choice.is_some()
+        held || choice.is_some() || in_intro || self.play.intro_handoff
     }
 
     /// The thumb steering the player, if any.
@@ -222,8 +259,56 @@ impl Player {
         })
     }
 
+    /// A held skip/touch/jump/steering control must be released before gameplay
+    /// can use it. This also covers an intro ending during a multi-step frame.
+    fn intro_input_idle(input: &Input) -> bool {
+        let keys = [
+            KeyCode::Enter,
+            KeyCode::Space,
+            KeyCode::KeyF,
+            KeyCode::KeyW,
+            KeyCode::KeyA,
+            KeyCode::KeyS,
+            KeyCode::KeyD,
+            KeyCode::KeyQ,
+            KeyCode::KeyE,
+            KeyCode::ArrowUp,
+            KeyCode::ArrowDown,
+            KeyCode::ArrowLeft,
+            KeyCode::ArrowRight,
+        ];
+        if keys
+            .into_iter()
+            .any(|key| input.key_down(key) || input.key_pressed(key))
+            || input.mouse_down(MouseButton::Left)
+            || input.mouse_down(MouseButton::Right)
+            || !input.touches().is_empty()
+        {
+            return false;
+        }
+        if let Some(pad) = input.first_pad() {
+            if [PadButton::North, PadButton::South, PadButton::West]
+                .into_iter()
+                .any(|button| {
+                    input.pad_button_down(pad, button) || input.pad_button_pressed(pad, button)
+                })
+                || input.pad_left_stick(pad).length_squared() > 0.01
+                || input.pad_right_stick(pad).length_squared() > 0.01
+            {
+                return false;
+            }
+        }
+        true
+    }
+
     /// What the person, or an agent's queued input, asks of the player.
-    fn controls(&mut self, input: &Input, dt: f32) -> Controls {
+    pub(super) fn controls(&mut self, input: &Input, dt: f32) -> Controls {
+        if self.play.intro_handoff {
+            if Self::intro_input_idle(input) {
+                self.play.intro_handoff = false;
+            }
+            return Controls::default();
+        }
         if let Some(controls) = self.play.replay.pop_front() {
             return controls;
         }
@@ -287,7 +372,7 @@ impl Player {
 
     pub fn look_around(&mut self, input: &Input) {
         // A recording only works with the view it was made with.
-        if !self.play.replay.is_empty() {
+        if self.play.intro.is_some() || self.play.intro_handoff || !self.play.replay.is_empty() {
             return;
         }
         let mut moved = Vec2::ZERO;
@@ -315,6 +400,28 @@ impl Player {
         let world = scene.world_transforms(self.time, None);
         let parts = self.editor.project().evaluate(scene, &world, self.time);
         let mut next = Simulation::new(&parts, |id| self.models.triangles(id));
+        // Runs once on entering a new authored scene, not on ordinary live
+        // edits. Continuing a save or replaying bot controls skips the intro.
+        if self.play.simulation.is_none()
+            && self.play.resuming.is_none()
+            && self.play.replay.is_empty()
+        {
+            self.play.intro = scene.intro_seconds.map(|duration| Intro {
+                elapsed: 0.0,
+                duration: f64::from(duration),
+            });
+        } else if let Some(intro) = &mut self.play.intro {
+            if let Some(duration) = scene
+                .intro_seconds
+                .map(f64::from)
+                .filter(|duration| *duration > intro.elapsed)
+            {
+                intro.duration = duration;
+            } else {
+                self.play.intro = None;
+                self.play.intro_handoff = true;
+            }
+        }
         if let Some(progress) = self.play.arriving.take() {
             next.restore(progress);
         }
@@ -328,6 +435,13 @@ impl Player {
     }
 
     pub fn advance(&mut self, input: &Input, dt: f32) {
+        if let Some(intro) = &mut self.play.intro {
+            intro.elapsed = (intro.elapsed + f64::from(dt)).min(intro.duration);
+            if intro.remaining() <= f64::EPSILON {
+                let _ = self.skip_intro();
+            }
+            return;
+        }
         self.play.seconds += dt;
         let controls = self.controls(input, dt);
         let scene = shown_scene(&self.editor, self.play.scene);
@@ -403,6 +517,8 @@ impl Player {
         Some(json!({
             "scene": shown_scene(&self.editor, self.play.scene).id,
             "seconds": self.play.seconds, "score": self.play.score(),
+            "intro": self.play.intro.map(|intro| json!({"elapsed":intro.elapsed,"remaining":intro.remaining(),"duration":intro.duration})),
+            "intro_handoff": self.play.intro_handoff,
             "collected": simulation.collected(), "collectibles": simulation.collectibles,
             "message": self.play.toast.as_ref().map(|(message, _)| message),
             "finished": self.play.finished, "player": player,
@@ -503,6 +619,42 @@ impl Player {
             }
             return;
         }
+        if let Some(intro) = self
+            .play
+            .intro
+            .filter(|_| self.play.stage == Stage::Running)
+        {
+            let remaining = format!("INTRO  {:.1}s", intro.remaining());
+            self.viewport.draw_text(
+                renderer,
+                &remaining,
+                Vec2::new(size.x * 0.5, pixel * 15.0),
+                pixel,
+                PLAIN,
+            );
+            let label = if touch {
+                "SKIP INTRO"
+            } else {
+                "SKIP INTRO (ENTER / Y)"
+            };
+            self.button(
+                renderer,
+                label,
+                Vec2::new(size.x * 0.5, size.y * 0.82),
+                pixel,
+                Choice::SkipIntro,
+            );
+            if touch {
+                self.button(
+                    renderer,
+                    "II",
+                    Vec2::new(size.x - 34.0, 24.0),
+                    2.0,
+                    Choice::Pause,
+                );
+            }
+            return;
+        }
         let state = (simulation.collectibles > 0 || self.play.score() > 0).then(|| {
             let (score, found, all) = (
                 self.play.score(),
@@ -564,6 +716,10 @@ impl Player {
                 Choice::Restart,
             );
             return;
+        }
+        if self.play.intro_handoff {
+            self.viewport
+                .draw_text(renderer, "RELEASE CONTROLS TO PLAY", middle, pixel, ACCENT);
         }
         if let Some((message, _)) = &self.play.toast {
             self.viewport

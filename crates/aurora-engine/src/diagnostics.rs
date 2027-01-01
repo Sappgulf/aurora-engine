@@ -43,6 +43,10 @@ pub struct DiagnosticSnapshot {
     pub render_cpu_ms: f32,
     pub sprite_upload_cpu_ms: f32,
     pub gpu_passes: Option<crate::GpuPassTimings>,
+    pub gpu_frame: Option<u64>,
+    pub gpu_timestamp_supported: bool,
+    pub gpu_sample_pending: bool,
+    pub gpu_sample_submitted: bool,
     pub draw_calls: usize,
     pub mesh_draw_calls: usize,
     pub culled_meshes: usize,
@@ -106,6 +110,10 @@ impl DiagnosticSnapshot {
             render_cpu_ms: render.cpu_frame_ms,
             sprite_upload_cpu_ms: render.sprite_upload_cpu_ms,
             gpu_passes: render.gpu_passes,
+            gpu_frame: render.gpu_frame,
+            gpu_timestamp_supported: render.gpu_timestamp_supported,
+            gpu_sample_pending: render.gpu_sample_pending,
+            gpu_sample_submitted: render.gpu_sample_submitted,
             draw_calls: render.draw_calls,
             mesh_draw_calls: render.mesh_draw_calls,
             culled_meshes: render.culled_meshes,
@@ -151,6 +159,10 @@ impl DiagnosticSnapshot {
             "update_cpu_ms": self.update_cpu_ms,
             "render_cpu_ms": self.render_cpu_ms,
             "sprite_upload_cpu_ms": self.sprite_upload_cpu_ms,
+            "gpu_frame": self.gpu_frame,
+            "gpu_timestamp_supported": self.gpu_timestamp_supported,
+            "gpu_sample_pending": self.gpu_sample_pending,
+            "gpu_sample_submitted": self.gpu_sample_submitted,
             "gpu_passes_ms": self.gpu_passes.map(|passes| serde_json::json!({
                 "shadow": passes.shadow_ms,
                 "mesh": passes.mesh_ms,
@@ -242,6 +254,51 @@ mod tests {
     use super::*;
     use crate::assets::{AssetKey, AssetKind, AssetManifest};
     use crate::loader::AssetLoadQueue;
+
+    #[test]
+    fn round15_frame_telemetry_reports_unknown_gpu_identity_explicitly() {
+        let mut time = Time::new();
+        time.frame = 40;
+        let assets = AssetLoadQueue::from_manifest(&AssetManifest::new());
+        let snapshot = DiagnosticSnapshot::capture(&time, RenderStats::default(), &assets);
+        let telemetry = snapshot.frame_telemetry();
+        assert_eq!(telemetry["frame"], 40);
+        assert!(telemetry
+            .get("gpu_frame")
+            .is_some_and(serde_json::Value::is_null));
+        assert_eq!(telemetry["gpu_timestamp_supported"], false);
+        assert_eq!(telemetry["gpu_sample_pending"], false);
+        assert!(telemetry["gpu_passes_ms"].is_null());
+    }
+
+    #[test]
+    fn round15_gpu_readback_keeps_origin_distinct_from_observation() {
+        let mut time = Time::new();
+        time.frame = 40;
+        let assets = AssetLoadQueue::from_manifest(&AssetManifest::new());
+        let snapshot = DiagnosticSnapshot::capture(
+            &time,
+            RenderStats {
+                gpu_passes: Some(crate::GpuPassTimings {
+                    mesh_ms: Some(2.5),
+                    ..Default::default()
+                }),
+                gpu_frame: Some(12),
+                gpu_timestamp_supported: true,
+                gpu_sample_pending: true,
+                ..Default::default()
+            },
+            &assets,
+        );
+        let data = snapshot.frame_telemetry();
+        assert_eq!(data["frame"], 40);
+        assert_eq!(data["gpu_frame"], 12);
+        assert_eq!(data["gpu_timestamp_supported"], true);
+        assert_eq!(data["gpu_sample_pending"], true);
+        assert_eq!(data["gpu_sample_submitted"], false);
+        assert_eq!(data["gpu_passes_ms"]["mesh"], 2.5);
+        assert!(data["gpu_passes_ms"]["shadow"].is_null());
+    }
 
     #[test]
     fn diagnostics_retain_raw_and_smoothed_values() {

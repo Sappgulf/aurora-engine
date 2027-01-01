@@ -1,7 +1,7 @@
 import React, { useEffect, useRef, useState } from "react";
 
 import { Toggle } from "./fields.jsx";
-import { LIMIT, cameraView, captureKey, comparisonWarning, summarize, timingReport } from "./timing.mjs";
+import { LIMIT, cameraView, captureKey, comparisonWarning, gpuPassDelta, playPhase, summarize, timingReport } from "./timing.mjs";
 export { summarize };
 const TIMEOUT = 15000;
 const finite = value => Number.isFinite(value) && value >= 0;
@@ -61,7 +61,7 @@ export function Profiler({ childWindow, active, status, download, adaptive, setA
               lights:state.lights, poses:state.poses,
               detail:state.detail, adaptive_detail:adaptive, view:cameraView(state),
               clip_preview: state.clip_preview ?? null, overlays: state.overlays,
-              playing: state.playing, shot_preview: state.shot_preview ?? null, surface: state.surface, rendered: state.rendered });
+              playing: state.playing, play_phase: playPhase(state), shot_preview: state.shot_preview ?? null, surface: state.surface, rendered: state.rendered });
             if (current.current.length % 8 === 0) setRows([...current.current]);
             if (current.current.length >= LIMIT) { finish("Capture complete."); return; }
           }
@@ -95,7 +95,7 @@ export function Profiler({ childWindow, active, status, download, adaptive, setA
   const reference = summarize(baseline);
   const summary = summarize(rows);
   const last = summary?.last;
-  const gpu = last?.gpu_passes_ms;
+  const gpu = summary?.gpu;
   const slowest = summary?.slowest;
   const detail = summary?.detail;
   const restore = reference?.last;
@@ -171,11 +171,16 @@ export function Profiler({ childWindow, active, status, download, adaptive, setA
         <div><dt>Shadow cache</dt><dd>{last ? last.ray_shadows_active ? "Ray traced" : last.shadow_cache_hit ? "Reused" : "Updated" : "—"}</dd></div>
         <div><dt>Spatial AA</dt><dd>{last ? last.spatial_aa_active ? "Active" : "Off" : "—"}</dd></div>
       </dl>
-      {gpu && <dl aria-label="Latest GPU timings">
-        {[["shadow","Shadows"],["mesh","Meshes"],["sprites","Sprites"],["post","Post effects"]].map(([key,label])=>
-          <div key={key}><dt>{label}</dt><dd>{ms(gpu[key])}</dd></div>)}
-      </dl>}
-      <p className="profile-note">{gpu ? "GPU timings are asynchronous. Missing passes show a dash." : "GPU timings unavailable."}</p>
+      {gpu?.matchedFrames > 0 && <>
+        <dl aria-label="Matched GPU timings">
+          {[["shadow","Shadows"],["mesh","Meshes"],["sprites","Sprites"],["post","Post effects"]].map(([key,label])=> {
+            const change = recording ? null : gpuPassDelta(rows,baseline,key);
+            return <div key={key}><dt>{label} · {gpu.passes[key].samples} samples</dt><dd>{ms(gpu.passes[key].median)}<small className="profile-percentile">p95 {ms(gpu.passes[key].p95)}</small>{change !== null && <small className="profile-delta">Median {change > 0 ? "+" : ""}{change.toFixed(2)} ms vs baseline</small>}</dd></div>;
+          })}
+        </dl>
+        <p className="profile-note">GPU coverage · {gpu.matchedFrames} / {gpu.observedFrames} observed frames. One sample per originating frame; absent passes show a dash.{gpu.conflictedFrames > 0 && ` ${gpu.conflictedFrames} conflicting readings excluded.`}{gpu.pending && " Last submitted sample pending."}</p>
+      </>}
+      {(!gpu || gpu.matchedFrames === 0) && <p className="profile-note">{gpu?.supported ? "No GPU timing samples matched this capture yet." : "GPU timestamp data unavailable."}</p>}
       {slowest && <p className="profile-note">Slowest frame #{slowest.frame} · Fixed update {ms(slowest.fixed_cpu_ms)} · Update {ms(slowest.update_cpu_ms)} · CPU submit {ms(slowest.render_cpu_ms)}</p>}
       {reference && <p className="profile-note">Dotted baseline · Scene #{reference.last.scene} · {reference.last.rendered?.join(" × ")} · Median {ms(reference.median)} · P95 {ms(reference.p95)} · P99 {ms(reference.p99)}{reference.detail && ` · ${reference.detail.submitted.toLocaleString()} curved triangles/frame`}. Negative changes are faster.</p>}
       <p className="profile-note">Wall-clock frame intervals · 60 FPS guide · Draw counts and resolution reflect the last frame.</p>

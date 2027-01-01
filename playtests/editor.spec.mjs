@@ -44,6 +44,31 @@ async function movePointer(page, x, y) {
   await viewport.evaluate(() => new Promise(resolve => requestAnimationFrame(() => requestAnimationFrame(resolve))));
 }
 
+test("rapid inspector axis edits preserve acknowledged sibling fields and reject invalid linked scale", async ({page}) => {
+  await ready(page);
+  const original = await readSelected(page);
+  const before = original.transform;
+  const [x,y,z] = before.position;
+  const rotation = [...before.rotation]; rotation[1] += 15;
+  // Do not wait between field submissions. Each write must merge the actual
+  // document revision acknowledged by the previous queued axis.
+  await input(page,"Position X",x+1.25);
+  await input(page,"Position Z",z-2.5);
+  await input(page,"Rotation Y",rotation[1]);
+  await expect.poll(async()=>(await readSelected(page)).transform).toEqual({...before,position:[x+1.25,y,z-2.5],rotation});
+  await page.getByRole("button",{name:"Undo",exact:true}).click();
+  await expect.poll(async()=>(await readSelected(page)).transform).toEqual({...before,position:[x+1.25,y,z-2.5]});
+  await page.getByRole("button",{name:"Undo",exact:true}).click();
+  await expect.poll(async()=>(await readSelected(page)).transform.position).toEqual([x+1.25,y,z]);
+  await page.getByRole("button",{name:"Undo",exact:true}).click();
+  await expect.poll(async()=>(await readSelected(page)).transform).toEqual(before);
+  await page.getByRole("button",{name:"Link axes",exact:true}).click();
+  await input(page,"Scale X",2000);
+  await expect(page.getByRole("status")).toContainText("Every scale axis");
+  await expect(page.getByLabel("Scale X",{exact:true})).toHaveValue(String(Number(before.scale[0].toFixed(3))));
+  expect((await readSelected(page)).transform).toEqual(before);
+});
+
 test("scene authoring, components, gizmos, prefabs, history, save and reopen", async ({ page }, testInfo) => {
   const errors = [];
   page.on("pageerror", (error) => errors.push(error.message));
@@ -791,7 +816,66 @@ test("camera track previews without changing the document and sequences in one U
   await expect.poll(()=>readProject(page)).toEqual(before);
 });
 
-test("adaptive detail is reversible and profiler reports captured geometry", async ({page}) => {
+test("authored intro freezes gameplay, supports skip and restart, and never changes the saved scene", async ({page}) => {
+  await ready(page);
+  const menu = page.locator(".project-button");
+  await menu.click();
+  page.once("dialog", dialog => dialog.accept());
+  await page.getByRole("button", {name:"Open playable sample"}).click();
+  await expect(menu).toContainText("Lost Beacon");
+  const project = await readProject(page);
+  const camera = project.scenes[0].entities.find(entity => entity.components.camera);
+  const canvas = page.frameLocator("iframe").locator("canvas");
+  await canvas.press("Control+k");
+  const search = page.getByRole("combobox",{name:"Find object"});
+  await search.fill(`#${camera.id}`);
+  await search.press("Enter");
+  await expect.poll(async () => (await readSelected(page))?.id).toBe(camera.id);
+  await page.getByRole("button",{name:"Add camera cue",exact:true}).click();
+  await expect.poll(async () => (await readSelected(page)).components.camera.shot?.at).toBe(0);
+  await page.locator(".scene-row").first().click();
+  const toggle = page.getByRole("checkbox",{name:"Play camera track first"});
+  await expect(toggle).toBeEnabled();
+  await toggle.check();
+  await input(page,"Intro duration (seconds)",12);
+  await expect.poll(async () => (await readProject(page)).scenes[0].intro_seconds).toBe(12);
+  await page.getByRole("button",{name:"Undo",exact:true}).click();
+  await expect.poll(async () => (await readProject(page)).scenes[0].intro_seconds).toBe(2);
+  await page.getByRole("button",{name:"Redo",exact:true}).click();
+  await expect.poll(async () => (await readProject(page)).scenes[0].intro_seconds).toBe(12);
+  const before = await readProject(page);
+  await page.getByRole("button",{name:"Play",exact:true}).click();
+  await expect.poll(async () => Boolean((await readState(page)).play?.intro)).toBe(true);
+  const initial = (await readState(page)).play.player.position;
+  await canvas.focus();
+  await page.keyboard.down("w");
+  await page.keyboard.down("Space");
+  await expect.poll(async () => (await readState(page)).play.intro?.remaining).toBeLessThan(11.5);
+  await page.keyboard.up("w");
+  await page.keyboard.up("Space");
+  expect((await readState(page)).play.seconds).toBe(0);
+  expect((await readState(page)).play.player.position).toEqual(initial);
+  await canvas.press("Enter");
+  await expect.poll(async () => (await readState(page)).play?.intro).toBeNull();
+  await expect.poll(async () => (await readState(page)).play?.intro_handoff).toBe(false);
+  // The player's world can now simulate, and actual input changes horizontal position.
+  await canvas.focus();
+  await page.keyboard.down("w");
+  await expect.poll(async () => (await readState(page)).play.player.position[2]).not.toBeCloseTo(initial[2],3);
+  await page.keyboard.up("w");
+  await canvas.press("r");
+  await expect.poll(async () => Boolean((await readState(page)).play?.intro)).toBe(true);
+  expect((await readState(page)).play.seconds).toBe(0);
+  await page.getByRole("button",{name:"Stop",exact:true}).click();
+  await expect.poll(()=>readProject(page)).toEqual(before);
+  await input(page,"Intro duration (seconds)",0.5);
+  await expect.poll(async () => (await readProject(page)).scenes[0].intro_seconds).toBe(0.5);
+  await page.getByRole("button",{name:"Play",exact:true}).click();
+  await expect.poll(async () => (await readState(page)).play?.seconds ?? 0).toBeGreaterThan(0.1);
+  expect((await readState(page)).play.intro).toBeNull();
+});
+
+test("adaptive detail is reversible and profiler reports captured geometry", async ({page}, testInfo) => {
   await ready(page);
   await page.getByRole("button",{name:"Profiler",exact:true}).click();
   const toggle = page.getByRole("checkbox",{name:"Adaptive detail"});
@@ -804,6 +888,26 @@ test("adaptive detail is reversible and profiler reports captured geometry", asy
   await expect(toggle).toBeEnabled();
   await expect(page.locator(".geometry-report")).toContainText("Adaptive");
   await expect(page.getByLabel("Local lights and animation")).toContainText("16 slots");
+  const saved = page.waitForEvent("download");
+  await page.getByRole("button",{name:"Save JSON",exact:true}).click();
+  const path = testInfo.outputPath("matched-profile.json");
+  await (await saved).saveAs(path);
+  const report = JSON.parse(await readFile(path,"utf8")).current;
+  expect(report.samples).toBe(120);
+  expect(report.frames.every(row => Object.hasOwn(row,"gpu_frame") && Object.hasOwn(row,"gpu_timestamp_supported"))).toBe(true);
+  const gpu = report.summary.gpu;
+  expect(gpu.observedFrames).toBe(120);
+  if (gpu.supported) expect(gpu.matchedFrames).toBeGreaterThan(0);
+  else expect(gpu.matchedFrames).toBe(0);
+  expect(new Set(gpu.matches.map(match=>match.frame)).size).toBe(gpu.matchedFrames);
+  for (const match of gpu.matches) {
+    const origin = report.frames.find(row=>row.frame===match.frame);
+    expect(origin).toBeTruthy();
+    expect(origin.gpu_sample_submitted).toBe(true);
+    expect(match.cpu.frame_ms).toBe(origin.frame_ms);
+    expect(report.frames.some(row=>row.gpu_frame===match.frame && row.frame>match.frame)).toBe(true);
+  }
+
   await page.getByRole("button",{name:"Set baseline"}).click();
   await page.getByRole("button",{name:"Restore baseline camera"}).click();
   await page.getByRole("button",{name:"Undo",exact:true}).click();

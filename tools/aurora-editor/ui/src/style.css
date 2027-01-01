@@ -318,6 +318,7 @@ ul {padding:0;list-style:none}
 .profile-heading,.capture-actions {display:flex;flex-wrap:wrap;gap:4px}
 .capture-actions button {font-size:11px;min-height:26px;padding:3px 6px;border-color:var(--line);color:var(--accent)}
 .profile-delta {display:block;color:var(--accent);margin-top:2px}
+.profile-percentile {display:block;color:var(--quiet);margin-top:2px}
 @media (pointer:coarse),(max-width:760px) {
   .capture-actions button {min-height:44px}
 }

@@ -5,10 +5,12 @@ const axisNames = ["X", "Y", "Z"];
 export function ValueInput({ value, label, change, disabled, type = "text", min, max, maxLength, optional = false, step = "any" }) {
   const [draft, setDraft] = useState(String(value));
   const cancelled = useRef(false);
+  const editVersion = useRef(0), pending = useRef(0), latest = useRef(value);
+  latest.current = value;
   useEffect(() => setDraft(String(value)), [value]);
   return <input
     aria-label={label} type={type} min={min} max={max} maxLength={maxLength} step={step} value={draft} disabled={disabled}
-    onChange={(event) => setDraft(event.target.value)}
+    onChange={(event) => { editVersion.current++; setDraft(event.target.value); }}
     onKeyDown={(event) => {
       if (event.key === "Enter") event.currentTarget.blur();
       if (event.key === "Escape") { cancelled.current = true; event.currentTarget.blur(); }
@@ -20,7 +22,20 @@ export function ValueInput({ value, label, change, disabled, type = "text", min,
       const commit = !cancelled.current && !badInput && !rangeUnderflow && !rangeOverflow
         && (type === "number" ? Number.isFinite(next) : optional || Boolean(next));
       cancelled.current = false;
-      if (commit && next !== value && change(next) !== false) return;
+      if (commit && (next !== value || pending.current > 0)) {
+        const result = change(next);
+        if (result?.then) {
+          const version = ++editVersion.current;
+          pending.current++;
+          const settled = ok => {
+            pending.current--;
+            if (ok === false && editVersion.current === version) setDraft(String(latest.current));
+          };
+          result.then(settled,()=>settled(false));
+          return;
+        }
+        if (result !== false) return;
+      }
       setDraft(String(value));
     }}
   />;

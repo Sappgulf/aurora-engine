@@ -1114,7 +1114,7 @@ impl<G: Game> ApplicationHandler<UserEvent> for EngineApp<G> {
                 #[cfg(target_arch = "wasm32")]
                 crate::web_agent::publish(game.agent_state());
 
-                match renderer.render(self.time.elapsed) {
+                match renderer.render_at_frame(self.time.elapsed, self.time.frame) {
                     Ok(()) => {
                         if let Some(event) = self.lifecycle.surface_status(SurfaceStatus::Healthy) {
                             record_lifecycle_transition(&mut self.diagnostics, &self.lifecycle);

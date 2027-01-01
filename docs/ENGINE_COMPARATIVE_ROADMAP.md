@@ -11,14 +11,14 @@ specific practices to adapt, not a feature-count contest.
 
 | Workflow | Reference | Current Aurora behavior | Next acceptance test |
 | --- | --- | --- | --- |
-| Cinematics | [Unreal camera cuts](https://dev.epicgames.com/documentation/en-us/unreal-engine/cinematic-camera-cut-track-in-unreal-engine) blend between cameras and gameplay. [Godot Camera3D](https://docs.godotengine.org/en/stable/classes/class_camera3d.html) can become the current camera. | Scene shots support lens changes, timed cuts, eased transitions and scrubbing. A player takes priority. Each camera has one cue. | A skippable intro hands back player input and camera control exactly once, including after restart. |
-| Profiling | [Unreal Insights](https://dev.epicgames.com/documentation/en-us/unreal-engine/unreal-insights-in-unreal-engine) has CPU and GPU tracks. [Godot Visual Profiler](https://docs.godotengine.org/en/stable/tutorials/scripting/debug/debugger_panel.html) separates CPU and GPU rendering costs. | The editor locates the slowest observed frame and displays its CPU phases. GPU pass readback is asynchronous and can repeat. | Record the originating GPU frame number. Match samples to frames and show missing data without counting a repeated readback twice. |
+| Cinematics | [Unreal camera cuts](https://dev.epicgames.com/documentation/en-us/unreal-engine/cinematic-camera-cut-track-in-unreal-engine) blend between cameras and gameplay. [Godot Camera3D](https://docs.godotengine.org/en/stable/classes/class_camera3d.html) can become the current camera. | Scene shots support lens changes, timed cuts, eased transitions and scrubbing. Round 15 adds optional fixed-time gameplay intro handoff; existing tracks and immediate player control remain default. Each camera has one cue. | A skippable intro hands back player input and camera control exactly once, including after restart. |
+| Profiling | [Unreal Insights](https://dev.epicgames.com/documentation/en-us/unreal-engine/unreal-insights-in-unreal-engine) has CPU and GPU tracks. [Godot Visual Profiler](https://docs.godotengine.org/en/stable/tutorials/scripting/debug/debugger_panel.html) separates CPU and GPU rendering costs. | The editor locates the slowest observed frame and displays its CPU phases. Round 15 adds producer frame attribution, match/coverage diagnostics and guarded baseline deltas for asynchronous pass timings. | Record the originating GPU frame number. Match samples to frames and show missing data without counting a repeated readback twice. |
 | Large environments | [Unreal World Partition](https://dev.epicgames.com/documentation/en-us/unreal-engine/world-partition-in-unreal-engine) streams nearby cells. [Godot visibility ranges](https://docs.godotengine.org/en/stable/tutorials/3d/visibility_ranges.html) support distance-based detail groups. | Aurora evaluates the whole scene. Curved primitives now have three optional levels of detail. Culling alone leaves memory and scene evaluation costs. | Extend detail selection to imported meshes and groups with authored alternatives. Replay the same camera path and compare visible draws, shadows, memory and P95 with fixed resolution. Then test loading and unloading cells under rapid direction changes. |
 | Character motion | [Unreal Blend Spaces](https://dev.epicgames.com/documentation/en-us/unreal-engine/blend-spaces-in-unreal-engine) and [Godot AnimationTree](https://docs.godotengine.org/en/stable/tutorials/animation/animation_tree.html) blend clips from parameter values. | Aurora previews imported clips in place and supports per-actor walk/run thresholds, phase carry, timed fades and explicit clip assignments. | Add speed-driven blending with synchronized footfalls. Measure foot sliding through acceleration, stopping and reversal on two rigs. |
 
 Prioritize large-scene measurements before increasing object limits. Use a
 saved track for a repeatable camera path with the same render size and scene.
-Then tackle character blending and skippable camera handoffs. For an editor
+Then tackle imported geometry detail and character blending, measuring like-for-like hardware performance. For an editor
 advantage, keep before/after captures, asset references and reversible edits
 accessible from one project without an external profiling session.
 
@@ -144,3 +144,22 @@ frames, median 16.60 ms, p95 18.00 ms, 60 frames over 16.67 ms, 41 mesh draws,
 zero unchanged object uniform uploads and a reused shadow map. The last
 reported CPU submit was 0.10 ms and the mesh GPU pass 1.92 ms. These are
 observed measurements at the stated viewport size, not a 4K showcase claim.
+
+### Follow-up: gameplay preset placement
+
+In the default blank scene, adding the Player preset at `(0, 0.92, 0)` and then
+the dynamic Crate preset at `(0, 4, 0)` can place a falling crate directly above
+the character. The existing spacing check considers 3D center distance, so it
+allows vertically separated objects at the same horizontal location. A live
+browser journey captured the crate intersecting the jump and deflecting the
+character away from the intended pickup route. The test fixture now explicitly
+places the crate outside that route, while still testing actual jump and collect
+controls. The production auto-placement behavior is unchanged; a later authoring
+pass should evaluate horizontal footprints for dynamic preset placement while
+retaining deliberate vertical stacking.
+
+The follow-up journey also exposed rapid sequential inspector edits that could
+overwrite an earlier axis using stale React props. Round 15 now queues scalar
+intent against the live, acknowledged transform and fences the same viewport
+mailbox used by MCP. This is a JS authoring repair; the prior overhead placement
+issue remains independently open.
