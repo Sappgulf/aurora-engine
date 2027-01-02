@@ -255,6 +255,67 @@ export const props = [
     ]),
     {...bulb,components:{...bulb.components,point_light:{color:[.76,.88,1],intensity:14,range:7,shadows:false}}},
   ]},
+  {name:"Courtyard fountain", category:"Town", parts:[
+    shaft("Stone footing",slate,[0,.09,0],[2.84,.18,2.84]),
+    shaft("Water",blue,[0,.27,0],[2.43,.12,2.43],[0,0,0],.16),
+    ...Array.from({length:16},(_,i)=>{
+      const a=i*Math.PI/8;
+      return tilt("Basin coping",i%2?cream:slate,[1.25*Math.sin(a),.28,1.25*Math.cos(a)],
+        [.49,.22,.27],[0,i*22.5,0]);
+    }),
+    taper("Pedestal",slate,[0,.52,0],[.64,.56,.64]),
+    taper("Upper bowl",cream,[0,.86,0],[.64,.21,.64],[180,0,0]),
+    round("Water crown",blue,[0,.98,0],[.25,.26,.25],[0,0,0],.4),
+    ...sides.flatMap(x=>sides.map(z=>round("Splash",blue,[x*.28,.36,z*.28],[.06,.1,.07]))),
+  ]},
+  {name:"Tile-roof kiosk", category:"Town", parts:[
+    box("Stone footing",slate,[0,.09,0],[2.55,.18,1.84]),
+    box("Cabinet",navy,[0,.59,0],[2.31,.87,1.56]),
+    box("Service ledge",wood,[0,1.06,.55],[2.43,.1,.77]),
+    box("Rear wall",leaf,[0,1.68,-.73],[2.31,1.22,.12]),
+    ...sides.flatMap(x=>sides.map(z=>box("Post",wood,[x*1.08,1.63,z*.68],[.14,1.16,.14]))),
+    ...sides.flatMap(side=>Array.from({length:10},(_,i)=>shaft("Glazed roof tile",
+      [rose,red,"#ad594a"][i%3],[(i-4.5)*.244,2.42,side*.48],[.26,1.13,.22],[side*113,0,0]))),
+    shaft("Ridge cap",red,[0,2.64,0],[.29,2.62,.29],[0,0,90]),
+    box("Board",ink,[0,1.72,-.645],[.92,.57,.075]),
+    ...[.56,.68,.42].map((w,i)=>box("Chalk lettering",cream,[0,1.84-i*.135,-.6],[w,.027,.021])),
+  ]},
+  {name:"Street clock", category:"Town", parts:[
+    taper("Footing",steel,[0,.19,0],[.65,.38,.65]),
+    shaft("Post",steel,[0,1.31,0],[.18,2.24,.18]),
+    ...[.34,.53,2.35].map(y=>shaft("Collar",brass,[0,y,0],[.31,.1,.31])),
+    shaft("Housing",steel,[0,2.78,0],[1,.25,1],[90,0,0]),
+    ...sides.flatMap(z=>[
+      shaft("Rim",brass,[0,2.78,z*.14],[.96,.09,.96],[90,0,0]),
+      shaft("Face",cream,[0,2.78,z*.192],[.83,.021,.83],[90,0,0],.12),
+      ...Array.from({length:12},(_,i)=>{
+        const a=i*Math.PI/6;
+        return tilt("Hour tick",ink,[Math.sin(a)*.34,2.78+Math.cos(a)*.34,z*.21],
+          [.021,i%3===0?.084:.049,.018],[0,0,-i*30]);
+      }),
+      tilt("Minute hand",ink,[.12,2.85,z*.23],[.034,.29,.027],[0,0,-60]),
+      tilt("Hour hand",ink,[-.086,2.84,z*.24],[.052,.23,.027],[0,0,57]),
+    ]),
+    round("Finial",brass,[0,3.33,0],[.15,.17,.15]),
+  ]},
+  {name:"Flower cart", category:"Town", parts:[
+    box("Stand",steel,[.56,.305,0],[.16,.61,.5]),
+    box("Tray",wood,[0,.71,0],[1.62,.19,1.02]),
+    ...sides.flatMap(z=>[
+      shaft("Tire",ink,[-.44,.36,z*.56],[.72,.14,.72],[90,0,0]),
+      shaft("Wheel",brass,[-.44,.36,z*.65],[.55,.065,.55],[90,0,0]),
+      shaft("Hub",steel,[-.44,.36,z*.7],[.19,.08,.19],[90,0,0]),
+    ]),
+    ...[-.5,0,.5].flatMap((x,i)=>[
+      taper("Flower pot",red,[x,.92,0],[.39,.26,.39],[180,0,0]),
+      shaft("Soil",bark,[x,1.06,0],[.34,.07,.34]),
+      ...[-1,0,1].flatMap((s,j)=>{
+        const h=.12+j*.059;
+        return [shaft("Stem",leaf,[x+s*.085,1.08+h/2,s*.075],[.025,h,.025]),
+          round("Petals",[pink,gold,"#f1eed2"][i],[x+s*.085,1.09+h,s*.075],[.14,.11,.15])];
+      }),
+    ]),
+  ]},
 ];
 
 // Keep set members as editable subgroups. Flatten translations only for the
@@ -270,6 +331,8 @@ function kit(name, layout) {
 }
 
 export const kits = [
+  kit("Clock square", [["Courtyard fountain",0,.4],["Tile-roof kiosk",-2.1,-1.9],["Street clock",2,-1.5],
+    ["Flower cart",2.1,1.45],["Park bench",-2.1,1.4]]),
   kit("Night market", [["Market stall",0,-1],["Harbor lamp",-1.9,-.5],["Cedar planter",1.95,-.8],
     ["Picnic table",.6,1.65],["Mail kiosk",-1.7,1.5]]),
   kit("Forest camp", [["Alpine fir",-2,-1.65],["Blossom tree",1.65,-1.9],["Park bench",-.55,-.8],
@@ -336,6 +399,9 @@ export const workshop = [
   ["Ribbon mic","ribbon-mic","microphone music recording nickel"],
   ["Kiln vase","kiln-vase","ceramic pottery celadon"],
   ["Cable reel","cable-reel","cord workshop industrial"],
+  ["Pressure gauge","pressure-gauge","dial brass meter industrial"],
+  ["Handwheel valve","handwheel-valve","water valve plumbing industrial"],
+  ["Inspection mirror","inspection-mirror","optics lens reflector brass"],
 ].map(([name,file,tags])=>({name,file,tags,folder:"workshop"}));
 
 export const previewPath = prop=>prop.file ? prop.folder+"/"+prop.file : "stylized/"+prop.name.toLowerCase().replaceAll(" ","-");

@@ -40,7 +40,7 @@ function texture(material) {
 
 function assembly() {
   const groups = new Map();
-  function turn(mat,profile,x=0,y=0,z=0,tilt=0,pitch=0,n=48) {
+  function turn(mat,profile,x=0,y=0,z=0,tilt=0,pitch=0,n=48,yaw=0) {
     if (!groups.has(mat)) groups.set(mat,{positions:[],uv:[],indices:[]});
     const {positions,uv,indices} = groups.get(mat);
     const start = positions.length/3;
@@ -48,7 +48,9 @@ function assembly() {
       for (let i=0;i<=n;i++) {
         const a=tau*i/n, dx=r*cos(a), dz=r*sin(a);
         const px=dx*cos(tilt)-height*sin(tilt), py=height*cos(tilt)+dx*sin(tilt);
-        positions.push((x+px)/100,(y+py*cos(pitch)-dz*sin(pitch))/100,(z+py*sin(pitch)+dz*cos(pitch))/100);
+        const pz=py*sin(pitch)+dz*cos(pitch);
+        const heightY=py*cos(pitch)-dz*sin(pitch);
+        positions.push((x+px*cos(yaw)+pz*sin(yaw))/100,(y+heightY)/100,(z+pz*cos(yaw)-px*sin(yaw))/100);
         uv.push(i/n,j/(profile.length-1));
         if (j && i) {
           const d=start+j*(n+1)+i, b=d-n-1;
@@ -161,6 +163,54 @@ const models = {
       turn(cord,[[y-.5,9.8],[y-.42,10.33],[y-.24,10.6],[y,10.67],[y+.24,10.6],[y+.42,10.33],[y+.5,9.8]]);
     }
     turn(brass,[[21.6,5],[22.2,4.8],[22.2,3.36],[21.6,3.15]]);
+  },
+  "pressure-gauge"({disc,rod}) {
+    disc(bronze,5.2,1.2,0,0,0);
+    disc(black,1.8,4.2,0,1.2,0,0,6);
+    disc(brass,7.4,3.3,0,10,-1.7,PI/2,72);
+    disc(black,6.96,.36,0,10,1.55,PI/2,72);
+    disc(ivory,6.5,.14,0,10,1.89,PI/2,72);
+    for (let i=0;i<=40;i++) {
+      const a=(-135+i*6.75)*PI/180, r=i%5===0?5.28:5.76;
+      rod(black,r*sin(a),10+r*cos(a),6.06*sin(a),10+6.06*cos(a),2.05,i%5===0?.084:.033);
+    }
+    rod(red,-1.41,8.94,4.4,13.31,2.29,.105);
+    disc(bronze,.61,.28,0,10,2.08,PI/2);
+    for (const x of [-2.1,2.1]) disc(nickel,.31,.09,x,6.67,2.03,PI/2);
+  },
+  "handwheel-valve"({turn,disc,rod}) {
+    disc(black,8,.95,0,0,0);
+    disc(bronze,5.2,1.9,0,.95,0,0,8);
+    turn(enamel,[[2.3,4.4],[3.4,5],[6,5.5],[8.5,4.7],[10.1,3.64],[11.3,3.64],[11.3,0]]);
+    for (const z of [-6.7,5.5]) {
+      disc(enamel,3.15,3.3,0,5.5,z<0?z:3,PI/2);
+      disc(black,2.8,.19,0,5.5,z<0?z-.2:z+1.15,PI/2);
+      disc(bronze,4.4,1.2,0,5.5,z,PI/2);
+      for (const x of [-2.6,2.6]) for (const y of [3.55,7.45]) {
+        disc(nickel,.44,1.45,x,y,z-.11,PI/2,6);
+      }
+    }
+    disc(brass,1.8,2.7,0,10.95,0);
+    disc(black,1.27,1.55,0,13.55,0);
+    turn(red,[[13.75,5.65],[13.88,6.45],[14.35,6.86],[15.02,6.83],
+      [15.44,6.3],[15.48,5.68],[15.13,5.45],[14.05,5.44],[13.75,5.65]]);
+    for (const a of [0,tau/3,tau*2/3]) {
+      turn(red,[[0,.64],[5.8,.43]],0,14.55,0,-PI/2,0,12,a);
+    }
+    disc(brass,1.52,.8,0,14.68,0,0,8);
+  },
+  "inspection-mirror"({turn,disc,rod}) {
+    // Brass ring and brushed reflector on a knurled handle.
+    turn(brass,[[0,4.4],[0,5.25],[.4,5.64],[1.19,5.64],[1.62,5.26],[1.62,4.72],
+      [1.35,4.37],[0,4.4]],0,0,0,0,0,72);
+    disc(nickel,4.35,.17,0,.27,0);
+    turn(black,[[0,.89],[.45,1.04],[2.2,1.08],[6.8,.93],[7.3,.62],[7.4,0]],
+      5.1,.99,0,-PI/2);
+    rod(bronze,4.95,.99,7.1,.99,0,.68);
+    for (const x of [8.1,8.45,8.8,9.15,9.5,9.85,10.2,10.55,10.9,11.25]) {
+      turn(black,[[0,.96],[.1,1.11],[.23,1.12],[.3,.94]],x,.99,0,-PI/2,0,20);
+    }
+    turn(brass,[[0,.96],[.24,.96],[.55,0]],12,.99,0,-PI/2);
   },
 };
 

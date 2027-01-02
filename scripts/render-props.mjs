@@ -17,7 +17,8 @@ try {
   for (const prop of [...workshop,...realistic,...props,...kits]) {
     const {file,name,parts,members} = prop;
     const path = previewPath(prop);
-    if (process.argv[2] && !path.startsWith(process.argv[2])) continue;
+    const prefixes = process.argv.slice(2);
+    if (prefixes.length && !prefixes.some(prefix=>path.startsWith(prefix))) continue;
     const entities = [], assets = [];
     const scene = {id:1,name,environment:{sky:false,background:[.13,.16,.2],ambient:1.55,exposure:1.15,occlusion:1},entities};
     const project = {name,version:2,next_id:3,startup:1,assets,prefabs:[],sounds:[],scenes:[scene]};
@@ -30,6 +31,7 @@ try {
       [size,h,angle] = {
         "signal-lantern":[.355,.16,22], "station-clock":[.25,.11,17], "camp-kettle":[.32,.10,23],
         "ribbon-mic":[.322,.14,27], "kiln-vase":[.37,.155,29], "cable-reel":[.367,.11,28],
+        "pressure-gauge":[.202,.086,13], "handwheel-valve":[.192,.078,28], "inspection-mirror":[.177,.008,24],
         Barrel_01:[1,.43,30], Camera_01:[.32,.023,20], boulder_01:[2,.39,35],
         food_apple_01:[.105,.045,30], mid_century_lounge_chair:[1.56,.53,32],
         portable_generator:[1,.28,32], tree_stump_01:[1.67,.12,28], wooden_crate_01:[.83,.16,28],

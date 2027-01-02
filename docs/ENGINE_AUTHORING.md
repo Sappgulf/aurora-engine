@@ -64,7 +64,7 @@ Open **Library → Assets → Prop library** and choose a style. The previews
 are captured in the Aurora player. Search by name or keyword and press
 Enter to place the only matching result.
 
-- **Workshop** contains six original textured models, including a brass-trimmed
+- **Workshop** contains original textured models, including a brass-trimmed
   clock and a ribbon microphone.
 - **Realistic** contains eight [CC0 models from Poly Haven](PROP_SOURCES.md).
 - **Stylized** contains editable assemblies. Use the category menu to filter

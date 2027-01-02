@@ -889,12 +889,15 @@ function EditorApp() {
         const parent = activePrefab?.entities.find(item=>item.parent == null)?.id ?? null;
         const position = ahead([0,0,0],prop.members ? 6.5 : 3.2,parent);
         const child = frame.current.contentWindow;
-        if (model) checkImport(JSON.parse(child.auroraState()),status.revision,"model");
-        setDialog(null);
-        setQuery("");
+        const live = JSON.parse(child.auroraState());
+        if (!live || live.playing || live.scene !== scene.id || live.revision !== status.revision) {
+          throw new Error("The scene changed while placing this prop. Check the current scene and try again.");
+        }
         // The inspector strips binary payloads. Only read the full document
         // on model placement, and never reuse an asset on its name alone.
         const existing = model && JSON.parse(child.auroraDocument).assets?.find(a=>a.data===model.data);
+        setDialog(null);
+        setQuery("");
         if (model && !existing) send("import",model);
         else {
           const node = existing ? {name:prop.name,components:{model:existing.id},

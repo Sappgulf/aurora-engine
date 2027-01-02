@@ -416,3 +416,5 @@ ul {padding:0;list-style:none}
 .prop-styles button[aria-pressed=true] {background:var(--selection);border-color:var(--accent)}
 .prop-tools small {align-self:center;color:var(--quiet)}
 .prop-grid img {width:100%;height:112px;object-fit:contain;border-radius:5px}
+
+.prop-error {padding:8px 10px;border:1px solid var(--line);border-radius:5px;background:var(--panel)}

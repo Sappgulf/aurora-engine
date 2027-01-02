@@ -17,11 +17,14 @@ export function PropLibrary({place,close,disabled,remaining,inPrefab}) {
   const locked = disabled || Boolean(loading);
   async function choose(prop) {
     if (request.current || disabled) return;
-    if (!prop.file) return place(prop);
+    setError("");
+    if (!prop.file) {
+      try { place(prop); } catch (e) { setError(e.message); }
+      return;
+    }
     const controller = new AbortController();
     request.current = controller;
     setLoading(prop.name);
-    setError("");
     try {
       const response = await fetch("/"+previewPath(prop)+".glb",{signal:controller.signal});
       if (!response.ok) throw new Error("Model unavailable. Try again or reinstall the editor.");
@@ -37,11 +40,11 @@ export function PropLibrary({place,close,disabled,remaining,inPrefab}) {
   return <Dialog title="Prop library" close={close}>
     <div className="prop-styles" role="group" aria-label="Art style">
       {["Stylized","Workshop","Realistic"].map(label=><button type="button" key={label} aria-pressed={style===label}
-        disabled={locked} onClick={()=>{setStyle(label);setQuery("");setCategory("All");setError("");}}>{label}</button>)}
+        disabled={locked} onClick={()=>{setStyle(label);setError("");}}>{label}</button>)}
     </div>
     <div className="prop-tools">
       <input data-initial-focus type="search" aria-label="Search props" placeholder="Search props and sets…"
-        value={query} onChange={e=>setQuery(e.target.value)}
+        disabled={Boolean(loading)} value={query} onChange={e=>{setQuery(e.target.value);setError("");}}
         onKeyDown={event=>{
           if (event.key !== "Enter" || event.repeat || event.nativeEvent.isComposing || locked) return;
           if (results.length === 1 && objectCount(results[0]) <= remaining) {
@@ -49,20 +52,20 @@ export function PropLibrary({place,close,disabled,remaining,inPrefab}) {
             choose(results[0]);
           }
         }}/>
-      {style==="Stylized" ? <select aria-label="Prop category" value={category} onChange={e=>setCategory(e.target.value)}>
+      {style==="Stylized" ? <select aria-label="Prop category" value={category} disabled={Boolean(loading)} onChange={e=>{setCategory(e.target.value);setError("");}}>
         {categories.map(name=><option key={name}>{name}</option>)}
       </select> : style==="Workshop" ? <small>Aurora<br/>Originals</small> : <small>Poly Haven · CC0<br/>1K textures</small>}
     </div>
-    {error && <div role="alert">{error}</div>}
+    {error && <div role="alert" className="prop-error">{error}</div>}
     <div className="prop-summary">
       <span role="status">{results.length} {results.length===1?"result":"results"}
         {results.length===1 && !locked && objectCount(results[0])<=remaining && " · Enter to place"}{loading && " · Loading "+loading+"…"}</span>
       <span>{inPrefab?"Places under prefab root":style!=="Stylized"?"New models import at origin":"Places near view center"} · {remaining} object slots free</span>
     </div>
-    {!results.length && <button className="object-action" type="button" onClick={()=>{setCategory("All");setQuery("");}}>
+    {!results.length && <button className="object-action" type="button" onClick={()=>{setCategory("All");setQuery("");setError("");}}>
       Clear search and filters
     </button>}
-    <div className="prop-grid" key={category+":"+query}>
+    <div className="prop-grid" key={style+":"+category+":"+query}>
       {results.map(prop=>{
         const count = objectCount(prop);
         return <button type="button" key={prop.name} disabled={locked || count>remaining}

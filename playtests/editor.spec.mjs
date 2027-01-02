@@ -955,12 +955,12 @@ test("prop library places a grouped light, restores it on redo and preserves the
   await page.getByRole("button",{name:"Assets",exact:true}).click();
   await page.getByRole("button",{name:/Prop library/}).click();
   const library = page.getByRole("dialog",{name:"Prop library"});
-  await expect(library.getByRole("button",{name:/^Place /})).toHaveCount(28);
+  await expect(library.getByRole("button",{name:/^Place /})).toHaveCount(33);
   const namesFit = await library.locator(".prop-grid button").evaluateAll(buttons=>
     buttons.every(button=>button.scrollHeight <= button.clientHeight+1));
   expect(namesFit).toBe(true);
   await library.getByLabel("Prop category").selectOption("Sets");
-  await expect(library.getByRole("button",{name:/^Place /})).toHaveCount(4);
+  await expect(library.getByRole("button",{name:/^Place /})).toHaveCount(5);
   await library.getByLabel("Search props").fill("no such prop");
   await library.getByRole("button",{name:"Clear search and filters"}).click();
   await library.getByLabel("Search props").fill("harbor");
@@ -1029,7 +1029,7 @@ test("Workshop handles missing models and loads original props on a phone", asyn
   await page.setViewportSize({width:390,height:844});
   const library=page.getByRole("dialog",{name:"Prop library"});
   await library.getByRole("button",{name:"Workshop"}).click();
-  await expect(library.locator("img")).toHaveCount(6);
+  await expect(library.locator("img")).toHaveCount(9);
   await expect.poll(()=>library.locator("img").evaluateAll(images=>images.every(img=>img.naturalWidth>0))).toBe(true);
   expect(await library.evaluate(d=>d.scrollWidth<=d.clientWidth)).toBe(true);
   const before=(await readState(page)).revision;
@@ -1040,4 +1040,37 @@ test("Workshop handles missing models and loads original props on a phone", asyn
   expect((await readState(page)).revision).toBe(before);
   await lamp.click();
   await expect.poll(async ()=>(await readSelected(page))?.name).toBe("Signal lantern");
+});
+
+test("prop search spans styles and slow model placement is scoped to its scene", async ({page})=>{
+  await ready(page);
+  const initial = (await readProject(page)).scenes[0].id;
+  page.once("dialog",dialog=>dialog.accept("Other scene"));
+  await page.getByRole("button",{name:"Add scene",exact:true}).click();
+  await expect.poll(async ()=>(await readProject(page)).scenes.length).toBe(2);
+  const before = await readProject(page);
+  const other = before.scenes.find(scene=>scene.id!==initial).id;
+  await expect.poll(async ()=>(await readState(page)).scene).toBe(other);
+  await page.getByRole("button",{name:"Assets",exact:true}).click();
+  await page.getByRole("button",{name:/Prop library/}).click();
+  const library = page.getByRole("dialog",{name:"Prop library"});
+  const search = library.getByLabel("Search props");
+  await search.fill("pressure");
+  await library.getByRole("button",{name:"Workshop"}).click();
+  await expect(search).toHaveValue("pressure");
+  await expect(library.getByRole("status")).toContainText("Enter to place");
+  const canvas = page.frameLocator("iframe").locator("canvas");
+  await page.route("**/workshop/pressure-gauge.glb",async route=>{
+    const response = await route.fetch();
+    await canvas.evaluate((_,id)=>window.auroraGame("scene",JSON.stringify(id)),initial);
+    await expect.poll(async ()=>(await readState(page)).scene).toBe(initial);
+    await route.fulfill({response});
+  },{times:1});
+  await search.press("Enter");
+  await expect(library.getByRole("alert")).toContainText("The scene changed");
+  expect(await readProject(page)).toEqual(before);
+  await search.press("Enter");
+  await expect.poll(async ()=>(await readSelected(page))?.name).toBe("Pressure gauge");
+  await page.getByRole("button",{name:"Undo",exact:true}).click();
+  await expect.poll(()=>readProject(page)).toEqual(before);
 });
