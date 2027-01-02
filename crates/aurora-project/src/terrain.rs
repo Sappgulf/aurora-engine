@@ -39,6 +39,8 @@ pub enum Ground {
     Clay,
     Moss,
     Ice,
+    Silt,
+    Basalt,
 }
 
 impl Ground {
@@ -53,6 +55,8 @@ impl Ground {
             7 => Self::Clay,
             8 => Self::Moss,
             9 => Self::Ice,
+            10 => Self::Silt,
+            11 => Self::Basalt,
             _ => Self::Natural,
         }
     }
@@ -465,6 +469,8 @@ mod tests {
             (Ground::Clay, 7),
             (Ground::Moss, 8),
             (Ground::Ice, 9),
+            (Ground::Silt, 10),
+            (Ground::Basalt, 11),
         ] {
             let mut terrain = Terrain::flat(20.0, 9);
             terrain

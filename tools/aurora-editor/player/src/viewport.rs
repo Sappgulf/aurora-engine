@@ -195,7 +195,7 @@ impl Viewport {
                 material,
                 maps: MaterialMaps::default(),
                 surface: surface.shader_slot(),
-                casts_shadow: surface != Surface::Water,
+                casts_shadow: !surface.is_water(),
             });
         }
     }

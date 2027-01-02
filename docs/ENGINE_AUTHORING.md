@@ -94,17 +94,20 @@ object origins only. Inspect clearance around large meshes and uneven terrain.
 
 ### Build outdoor scenes
 
-Open **Add object → World** for Landscape, Alpine pass, Red rock basin,
-Mossy lake, and a standalone Water surface. Each terrain preset includes
-editable heights, paint and scatter settings. Gravel, red clay, moss and
-ice are available in the Paint brush.
+Open **Add object → World** for terrain presets, including Willow River,
+Cascade Gorge and Coastal Dunes. Presets place editable terrain, paint and
+scatter together. River silt and basalt are available in the Paint brush.
 
-Water uses animated reflections and ripples during Play. A horizontal water
-plane has a bounded swimming area and lifts dynamic props with simple
-buoyancy and drag. Tap Rise or press Space to paddle upwards. Put terrain
-or a solid floor below the plane to give a lake a bed. This is a surface
-simulation with no fluid flow or material-dependent density. Sloped water
-and water on other mesh shapes are decorative.
+Use **River section** for a rectangular current. On a horizontal plane, the
+flow carries swimmers and floating props toward local −Z. Rotate the section
+around Y to turn the current, or place another section to extend the channel.
+The current slows along the sides. Add a solid riverbed or terrain beneath it.
+
+**Waterfall** places an animated sheet, spray and an editable catch pool. Its
+falling sheet is decorative. Swimming and buoyancy take place in the level
+pool below. Hold Space or the Rise button to paddle up. The water model uses
+surface-based buoyancy and a prescribed current with no fluid solver or
+material-dependent density.
 
 ### Write in-game messages
 

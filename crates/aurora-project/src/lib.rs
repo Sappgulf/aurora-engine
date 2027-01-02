@@ -285,6 +285,8 @@ pub enum Surface {
     Grass,
     Checker,
     Water,
+    River,
+    Waterfall,
 }
 
 impl Surface {
@@ -292,8 +294,14 @@ impl Surface {
     pub fn shader_slot(self) -> u8 {
         match self {
             Self::Water => 10,
+            Self::River => 11,
+            Self::Waterfall => 12,
             surface => surface as u8,
         }
+    }
+
+    pub fn is_water(self) -> bool {
+        matches!(self, Self::Water | Self::River | Self::Waterfall)
     }
 
     fn is_plain(&self) -> bool {

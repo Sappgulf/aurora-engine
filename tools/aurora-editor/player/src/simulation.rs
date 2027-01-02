@@ -164,6 +164,7 @@ struct Avatar {
     grounded: bool,
     since_ground: f32,
     swimming: bool,
+    swim_blend: f32,
     since_jump: f32,
     facing: f32,
 }
@@ -183,7 +184,7 @@ pub struct Simulation {
     actors: Vec<Actor>,
     platforms: Vec<Platform>,
     zones: Vec<Zone>,
-    water_parts: Vec<usize>,
+    water_parts: Vec<(usize, Surface)>,
     avatar: Option<Avatar>,
     /// Objects that are out of the scene: picked up, defeated, or hidden.
     collected: BTreeSet<usize>,
@@ -238,10 +239,11 @@ pub struct Simulation {
 struct WaterPlane {
     inverse: Mat4,
     height: f32,
+    current: Vec3,
 }
 
 impl WaterPlane {
-    fn new(matrix: Mat4) -> Option<Self> {
+    fn new(matrix: Mat4, surface: Surface) -> Option<Self> {
         let horizontal = |axis: glam::Vec4| axis.y.abs() < axis.truncate().length() * 0.001;
         if !horizontal(matrix.x_axis) || !horizontal(matrix.z_axis) {
             return None;
@@ -250,11 +252,23 @@ impl WaterPlane {
         inverse.is_finite().then_some(Self {
             inverse,
             height: matrix.w_axis.y,
+            // Match the shader's downstream direction, local -Z.
+            current: if surface == Surface::River {
+                -matrix.z_axis.truncate().with_y(0.0).normalize_or_zero() * 1.65
+            } else {
+                Vec3::ZERO
+            },
         })
     }
 }
 
-fn water_level(water: &[WaterPlane], at: Vec3) -> Option<f32> {
+#[derive(Clone, Copy)]
+struct WaterSample {
+    level: f32,
+    current: Vec3,
+}
+
+fn sample_water(water: &[WaterPlane], at: Vec3) -> Option<WaterSample> {
     water
         .iter()
         .filter_map(|plane| {
@@ -264,9 +278,23 @@ fn water_level(water: &[WaterPlane], at: Vec3) -> Option<f32> {
             let local = plane
                 .inverse
                 .transform_point3(Vec3::new(at.x, plane.height, at.z));
-            (local.x.abs() <= 0.5 && local.z.abs() <= 0.5).then_some(plane.height)
+            if local.x.abs() > 0.5 || local.z.abs() > 0.5 {
+                return None;
+            }
+            // Faster in the channel, softer against its banks.
+            let edge = ((0.5 - local.x.abs()) * 8.0).clamp(0.0, 1.0);
+            Some(WaterSample {
+                level: plane.height,
+                current: plane.current * edge,
+            })
         })
-        .reduce(f32::max)
+        .max_by(|a, b| {
+            a.level.total_cmp(&b.level).then_with(|| {
+                a.current
+                    .length_squared()
+                    .total_cmp(&b.current.length_squared())
+            })
+        })
 }
 
 /// Collider for triangles placed by `matrix`, which may be scaled or sheared.
@@ -492,7 +520,7 @@ impl Simulation {
             let geometry = [
                 components
                     .mesh
-                    .filter(|mesh| mesh.surface != Surface::Water || body_settings.is_some())
+                    .filter(|mesh| !mesh.surface.is_water() || body_settings.is_some())
                     .map(|mesh| (Some(mesh.shape), shapes[&(mesh.shape as u8)].as_slice())),
                 components.model.and_then(&model).map(|faces| (None, faces)),
             ];
@@ -579,6 +607,7 @@ impl Simulation {
                 grounded: false,
                 since_ground: f32::INFINITY,
                 swimming: false,
+                swim_blend: 0.0,
                 since_jump: f32::INFINITY,
                 facing: (-forward.x).atan2(-forward.z),
             }
@@ -631,13 +660,10 @@ impl Simulation {
                 .iter()
                 .enumerate()
                 .filter_map(|(at, part)| {
-                    part.item
-                        .components
-                        .mesh
-                        .is_some_and(|mesh| {
-                            mesh.shape == MeshShape::Plane && mesh.surface == Surface::Water
-                        })
-                        .then_some(at)
+                    let mesh = part.item.components.mesh?;
+                    (mesh.shape == MeshShape::Plane
+                        && matches!(mesh.surface, Surface::Water | Surface::River))
+                    .then_some((at, mesh.surface))
                 })
                 .collect(),
             yaw: avatar.as_ref().map_or(0.0, |avatar| avatar.facing),
@@ -756,8 +782,8 @@ impl Simulation {
         let water: Vec<_> = self
             .water_parts
             .iter()
-            .filter(|at| !self.hidden.contains(at))
-            .filter_map(|&at| WaterPlane::new(parts[at].matrix))
+            .filter(|(at, _)| !self.hidden.contains(at))
+            .filter_map(|&(at, surface)| WaterPlane::new(parts[at].matrix, surface))
             .collect();
         if !water.is_empty() {
             for actor in &self.actors {
@@ -766,11 +792,12 @@ impl Simulation {
                     continue;
                 }
                 let position = (*body.translation()).into_glam();
-                if let Some(level) = water_level(&water, position - Vec3::Y * 0.18) {
-                    let submerged = ((level + 0.18 - position.y) / 0.9).clamp(0.0, 1.0);
+                if let Some(wet) = sample_water(&water, position - Vec3::Y * 0.18) {
+                    let submerged = ((wet.level + 0.18 - position.y) / 0.9).clamp(0.0, 1.0);
                     let drag = 1.0 - (-dt * submerged * 4.0).exp();
                     let lift = Vec3::Y * (GRAVITY * 2.0 * submerged * dt);
-                    let impulse = (lift - (*body.linvel()).into_glam() * drag) * body.mass();
+                    let impulse =
+                        (lift + (wet.current - (*body.linvel()).into_glam()) * drag) * body.mass();
                     body.apply_impulse(vector(impulse), true);
                 }
             }
@@ -838,17 +865,16 @@ impl Simulation {
         let walk = controls.walk.clamp_length_max(1.0);
         let forward = Vec3::new(-self.yaw.sin(), 0.0, -self.yaw.cos());
         let right = Vec3::new(self.yaw.cos(), 0.0, -self.yaw.sin());
-        let immersion = water_level(water, position - Vec3::Y * (avatar.config.height * 0.34));
+        let probe = if avatar.swimming { 0.46 } else { 0.34 };
+        let immersion = sample_water(water, position - Vec3::Y * (avatar.config.height * probe));
         avatar.swimming = immersion.is_some();
-        let speed = avatar.config.speed * if avatar.swimming { 0.58 } else { 1.0 };
-        let wanted = (right * walk.x + forward * walk.y) * speed;
-        let response = if avatar.swimming {
-            7.0
-        } else if avatar.grounded {
-            16.0
-        } else {
-            5.0
-        };
+        avatar.swim_blend +=
+            (f32::from(avatar.swimming) - avatar.swim_blend) * (1.0 - (-dt * 9.0).exp());
+        let speed = avatar.config.speed * (1.0 - avatar.swim_blend * 0.42);
+        let current = immersion.map_or(Vec3::ZERO, |wet| wet.current);
+        let wanted = (right * walk.x + forward * walk.y) * speed + current * avatar.swim_blend;
+        let dry_response = if avatar.grounded { 16.0 } else { 5.0 };
+        let response = dry_response + (7.0 - dry_response) * avatar.swim_blend;
         let grip = 1.0 - (-dt * response).exp();
         let horizontal = Vec3::new(avatar.velocity.x, 0.0, avatar.velocity.z);
         let horizontal = horizontal.lerp(wanted, grip);
@@ -864,10 +890,12 @@ impl Simulation {
             avatar.since_jump + dt
         };
         let mut vertical = avatar.velocity.y - PLAYER_GRAVITY * dt;
-        if let Some(level) = immersion {
-            let rise = if controls.jump { 0.40 } else { 0.08 };
-            let target = ((level + rise - position.y) * 7.0).clamp(-2.2, 4.0);
-            vertical = avatar.velocity.y + (target - avatar.velocity.y) * (1.0 - (-dt * 8.0).exp());
+        if let Some(wet) = immersion {
+            let rise = avatar.config.height * if controls.jump { 0.24 } else { 0.05 };
+            let target = ((wet.level + rise - position.y) * 6.0).clamp(-2.2, 4.0);
+            let buoyant =
+                avatar.velocity.y + (target - avatar.velocity.y) * (1.0 - (-dt * 10.0).exp());
+            vertical += (buoyant - vertical) * avatar.swim_blend;
             avatar.since_ground = f32::INFINITY;
             avatar.since_jump = f32::INFINITY;
         } else if avatar.since_jump <= JUMP_GRACE && avatar.since_ground <= JUMP_GRACE {
@@ -1077,6 +1105,7 @@ impl Simulation {
             avatar.velocity = Vec3::ZERO;
             avatar.grounded = false;
             avatar.swimming = false;
+            avatar.swim_blend = 0.0;
         }
     }
 
@@ -1265,6 +1294,56 @@ pub(crate) mod tests {
         run.step(2.0, forward());
         assert!(run.player().z < -3.1);
         assert!(!run.simulation.swimming());
+    }
+
+    #[test]
+    fn current_turns_with_the_river_and_fades_at_the_bank() {
+        let matrix = Mat4::from_scale_rotation_translation(
+            Vec3::new(8.0, 1.0, 24.0),
+            Quat::from_rotation_y(std::f32::consts::FRAC_PI_2),
+            Vec3::ZERO,
+        );
+        let water = [WaterPlane::new(matrix, Surface::River).unwrap()];
+        let middle = sample_water(&water, Vec3::ZERO).unwrap();
+        assert!(middle.current.x < -1.6 && middle.current.z.abs() < 0.001);
+        let bank =
+            sample_water(&water, matrix.transform_point3(Vec3::new(0.48, 0.0, 0.0))).unwrap();
+        assert!(bank.current.length() < middle.current.length() * 0.2);
+        assert!(sample_water(&water, matrix.transform_point3(Vec3::new(0.51, 0.0, 0.0))).is_none());
+        assert!(WaterPlane::new(Mat4::from_rotation_x(1.0), Surface::River).is_none());
+    }
+
+    #[test]
+    fn river_carries_players_and_floating_props_without_input() {
+        let river = r#""mesh":{"shape":"plane","surface":"river","color":[0.1,0.4,0.5],"roughness":0.2,"metallic":0,"emission":0}"#;
+        let dynamic = format!(r#"{CUBE},"body":{{"kind":"dynamic"}}"#);
+        let mut run = Run::new(&[
+            entity(2, "null", [0.0, -4.5, 0.0], [40.0, 1.0, 80.0], CUBE),
+            entity(
+                3,
+                "null",
+                [0.0, 0.2, 0.0],
+                [1.0; 3],
+                r#""player":{"height":0.6}"#,
+            ),
+            entity(4, "null", [0.0; 3], [8.0, 1.0, 45.0], river),
+            entity(5, "null", [1.5, 0.2, 0.0], [0.6; 3], &dynamic),
+        ]);
+        run.step(
+            3.0,
+            Controls {
+                jump: true,
+                ..Controls::default()
+            },
+        );
+        assert!(run.simulation.swimming(), "{:?}", run.player());
+        assert!(
+            (0.075..0.25).contains(&run.player().y),
+            "{:?}",
+            run.player()
+        );
+        assert!(run.player().z < -2.0, "{:?}", run.player());
+        assert!(run.place(5).unwrap().z < -1.0, "{:?}", run.place(5));
     }
 
     #[test]

@@ -7,7 +7,7 @@ import { Dialog, AgentsDialog, AuditDialog, FindDialog, ShortcutsDialog, TourDia
 import { ColorField, Field, Toggle, VectorField } from "./fields.jsx";
 import { componentNames, defaults, gameplay, looks, shapeNames, studioLook } from "./catalog.js";
 import { BrushBar, ComponentFields, newLandscape } from "./components.jsx";
-import { landscapeStyle, landscapeStyles, waterSheet } from "./landscape-presets.mjs";
+import { landscapeStyle, landscapeStyles, riverSheet, waterSheet, waterfallGroup } from "./landscape-presets.mjs";
 import { PropLibrary } from "./PropLibrary.jsx";
 import { kits, prefabSlot, propTree, props, realistic, workshop } from "./props.mjs";
 import { MaterialDialog } from "./materials.jsx";
@@ -569,10 +569,10 @@ function EditorApp() {
       ...(scene.environment ? [] : [{ op:"set_environment", environment:{...studioLook,...looks.Daylight} }]),
     ]);
   }
-  function addWater() {
+  function addWater(make) {
     setMenu(null);
     const parent = activePrefab?.entities.find(item=>item.parent == null)?.id ?? null;
-    edit("add_tree",{parent,nodes:[waterSheet({position:ahead([0,0,0],12,parent)})]});
+    edit("add_tree",{parent,nodes:[make({position:ahead([0,0,0],12,parent)})]});
   }
   function addGameplay(name) {
     setMenu(null);
@@ -708,7 +708,9 @@ function EditorApp() {
             <span className="menu-label">World</span>
             {landscapeStyles.map(name=><button type="button" key={name} disabled={Boolean(activePrefab) || editingDisabled}
               onClick={()=>addLandscape(name)}>{name}</button>)}
-            <button type="button" disabled={editingDisabled || viewBlocked} onClick={addWater}>Water surface</button>
+            <button type="button" disabled={editingDisabled || viewBlocked} onClick={()=>addWater(waterSheet)}>Water surface</button>
+            <button type="button" disabled={editingDisabled || viewBlocked} onClick={()=>addWater(riverSheet)}>River section</button>
+            <button type="button" disabled={editingDisabled || viewBlocked} onClick={()=>addWater(waterfallGroup)}>Waterfall</button>
             <span className="menu-label">Shapes</span>
             {Object.entries(shapeNames).map(([shape, name]) => <button key={shape} type="button" onClick={() => add(shape)}>{name}</button>)}
             <button type="button" onClick={() => add(null)}>Empty object</button>
@@ -774,7 +776,7 @@ function EditorApp() {
               : phase.kind === "handoff" ? "Release intro controls to play"
               : phase.kind === "paused" ? "Paused · P to resume · Esc to stop"
               : phase.kind === "finished" ? "Run finished · R to restart · Esc to stop"
-              : phase.kind === "swimming" ? "WASD swim · Space rise · P pause · Esc stop"
+              : phase.kind === "swimming" ? "WASD swim · Hold Space to rise · P pause · Esc stop"
               : phase.kind === "playing" ? "WASD move · Space jump · F use · Drag look · P pause · Esc stop"
               : <>{phase.kind==="orbit"?"Scene camera":"Perspective"} <span className="hint-separator">/</span> RMB orbit · MMB pan · Scroll zoom</>}
           </div>}

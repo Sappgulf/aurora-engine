@@ -3,16 +3,40 @@ const level = (at,radius,height,strength=1) => ({at,radius,brush:{tool:"flatten"
 const raise = (at,radius,amount) => ({at,radius,brush:{tool:"raise",amount}});
 const hills = (at,radius,amount,scale,seed) => ({at,radius,brush:{tool:"hills",amount,scale,seed}});
 
-export const landscapeStyles = ["Landscape","Alpine pass","Red rock basin","Mossy lake"];
+export const landscapeStyles = ["Landscape","Alpine pass","Red rock basin","Mossy lake","Willow river","Cascade gorge","Coastal dunes"];
 
 export function waterSheet({
-  name="Water surface", position=[0,0,0], extent=20, color=[.075,.42,.49],
+  name="Water surface", position=[0,0,0], extent=20, length=extent, rotation=[0,0,0],
+  surface="water", color=[.075,.42,.49],
 }={}) {
   return {
     name,
-    transform:{position,rotation:[0,0,0],scale:[extent,1,extent]},
-    components:{mesh:{shape:"plane",surface:"water",color,roughness:.18,metallic:.11,emission:0}},
+    transform:{position,rotation,scale:[extent,1,length]},
+    components:{mesh:{shape:"plane",surface,color,roughness:.18,metallic:.11,emission:0}},
   };
+}
+
+export function riverSheet(options={}) {
+  return waterSheet({name:"River section",extent:12,length:24,surface:"river",...options});
+}
+
+export function waterfallGroup({position=[0,0,0],width=5,height=7,pool=true}={}) {
+  const slope=63, radians=slope*Math.PI/180;
+  const length=height/Math.sin(radians);
+  const foot=[0,-height/2,-length*Math.cos(radians)/2];
+  const children=[
+    waterSheet({name:"Falling sheet",extent:width,length,rotation:[-slope,0,0],
+      surface:"waterfall",color:[.34,.69,.78]}),
+    ...[-.32,0,.32].map(x=>({
+      name:"Spray",
+      transform:{position:[x*width,foot[1]+.2,foot[2]-.25],rotation:[0,0,0],scale:[1,1,1]},
+      components:{particles:{look:"glow",color:[.73,.9,1],glow:.16,rate:28,lifetime:1.1,
+        speed:1.7,spread:60,size:.35,gravity:1.8}},
+    })),
+  ];
+  if (pool) children.push(waterSheet({name:"Plunge pool", position:[0,foot[1]-.08,foot[2]-width*.55],
+    extent:width*2.55,length:width*2.6,color:[.076,.39,.48]}));
+  return {name:"Waterfall",transform:{position,rotation:[0,0,0],scale:[1,1,1]},components:{},children};
 }
 
 export function landscapeStyle(name,seed) {
@@ -49,6 +73,50 @@ export function landscapeStyle(name,seed) {
           hills([0,0],100,7,38,seed),paint([0,0],100,"moss"),
           level([0,-6],42,0),raise([0,-6],30,-9),paint([0,-6],26,"sand"),
           paint([0,21],9,"gravel"),level([0,27],11,0),
+        ],
+      };
+    case "Willow river": {
+      const bends = [-42,-32,-22,-12,-2,8,18,28,38,46];
+      return {
+        layers:[{plant:"tree",density:1.05,scale:1.5,seed:15,ground:"moss"},
+          {plant:"flowers",density:3.3,scale:.9,seed:9,ground:"grass"},
+          {plant:"rock",density:.75,scale:.9,seed:27,ground:"gravel"}],
+        children:[riverSheet({name:"Valley river",position:[0,-1.45,3],extent:22,length:84,color:[.062,.31,.36]})],
+        strokes:[hills([0,0],100,6,36,seed),paint([0,0],100,"grass"),
+          ...bends.flatMap(z=>[
+            level([0,z],18,-3.2,.94),paint([0,z],12,"silt"),
+            paint([-13,z+2],4,"gravel"),paint([15,z],4.5,"moss"),
+          ]),level([0,-43],11,1),level([0,48],11,1),
+        ],
+      };
+    }
+    case "Cascade gorge":
+      return {
+        layers:[{plant:"pine",density:1.0,scale:1.35,seed:11,ground:"moss"},
+          {plant:"rock",density:1.4,scale:1.25,seed:12,ground:"basalt"}],
+        children:[
+          riverSheet({name:"Upper stream",position:[0,5.75,14],extent:10,length:19.2,color:[.096,.42,.51]}),
+          waterfallGroup({position:[0,1.05,2],width:6,height:9.4,pool:false}),
+          waterSheet({name:"Lower pool",position:[0,-3.7,-12],extent:29,length:32,color:[.054,.35,.43]}),
+        ],
+        strokes:[hills([0,0],100,6,35,seed),paint([0,0],100,"moss"),
+          raise([0,21],27,14),raise([-10,9],17,9),raise([11,10],17,11),
+          paint([0,11],26,"basalt"),level([0,16],13,4.2),level([0,8],9,4.7),
+          level([0,4],6,3.4),level([0,1],6,-4.7),
+          level([0,-13],23,-7.8),paint([0,-13],20,"gravel"),
+          level([0,-34],12,0.4),paint([0,-32],11,"silt"),
+        ],
+      };
+    case "Coastal dunes":
+      return {
+        layers:[{plant:"grass",density:11,scale:.75,seed:25,ground:"gravel"},
+          {plant:"rock",density:1.1,scale:1.3,seed:77,ground:"basalt"}],
+        children:[waterSheet({name:"Coastal shallows",position:[0,-1.9,-94],extent:190,length:164,color:[.07,.52,.56]})],
+        strokes:[hills([0,11],101,7,23,seed),paint([0,0],100,"sand"),
+          ...[-46,-24,0,24,46].map(x=>level([x,-43],25,-5.2)),
+          ...[-39,-16,11,37].map(x=>raise([x,12],19,5)),
+          paint([-23,3],10,"gravel"),paint([23,7],14,"gravel"),paint([34,-16],10,"basalt"),
+          level([0,25],12,0),
         ],
       };
     default:

@@ -93,6 +93,8 @@ fn ground_color(ground: Ground, steepness: f32) -> [f32; 3] {
         Ground::Clay => [179.0, 104.0, 71.0],
         Ground::Moss => [88.0, 113.0, 61.0],
         Ground::Ice => [138.0, 184.0, 207.0],
+        Ground::Silt => [154.0, 128.0, 91.0],
+        Ground::Basalt => [87.0, 95.0, 108.0],
     }
 }
 

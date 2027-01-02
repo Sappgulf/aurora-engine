@@ -403,6 +403,26 @@ export const props = [
     }),
     round("Top cap",brass,[0,2.78,0],[.15,.12,.15]),
   ]},
+  {name:"Creek footbridge", category:"Town", parts:[
+    box("Deck",wood,[0,.23,0],[2.1,.24,9.7]),
+    ...sides.flatMap(x=>[
+      box("Stringer",bark,[x*.82,.125,0],[.22,.25,9.83]),
+      ...[-4.5,-2.25,0,2.25,4.5].map(z=>box("Rail post",wood,[x*.98,.71,z],[.135,.88,.15])),
+      box("Handrail",wood,[x*.98,1.18,0],[.13,.14,9.62]),
+      box("Lower rail",bark,[x*.98,.73,0],[.095,.085,9.49]),
+    ]),
+    ...Array.from({length:24},(_,i)=>box("Deck board",i%4===0?"#bb8057":wood,
+      [0,.365,(i-11.5)*.401],[2.1,.035,.39])),
+    ...sides.map(s=>tilt("End ramp",wood,[0,.2025,s*5.19],[2.14,.115,.79],[s*22,0,0])),
+  ]},
+  {name:"Stream gauge", category:"Industrial", parts:[
+    taper("Anchor",slate,[0,.13,0],[.62,.26,.5]),
+    box("Galvanized post",steel,[0,1.02,0],[.14,1.84,.15]),
+    box("Scaled plate",cream,[0,1.11,.089],[.24,1.4,.032]),
+    ...Array.from({length:11},(_,i)=>box("Depth graduation",i%5===0?red:ink,
+      [i%5===0?0:.052,.49+i*.121,.11],[i%5===0?.19:.075,.027,.016])),
+    round("Reflector",gold,[0,2.02,.088],[.14,.15,.07],[0,0,0],.32),
+  ]},
 ];
 
 // Keep set members as editable subgroups. Flatten translations only for the
@@ -418,6 +438,8 @@ function kit(name, layout) {
 }
 
 export const kits = [
+  kit("Creek crossing", [["Creek footbridge",0,0],["Stream gauge",1.8,3.6],
+    ["Trail marker",-1.8,5.1],["Harbor lamp",1.7,-5.1],["Cedar planter",-1.75,-4.64]]),
   kit("Stargazing terrace", [["Hilltop observatory",0,-1.4],["Star chart stand",2.24,.55],
     ["Weather mast",-2.42,-1.24],["Stargazing rail",.08,2.25],["Park bench",-2.19,.83]]),
   kit("Harbor lookout", [["Pier beacon",0,-2],["Harbor cart",-2,.1],["Bell buoy",2,-.15],

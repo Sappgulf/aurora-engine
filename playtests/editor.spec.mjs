@@ -955,12 +955,12 @@ test("prop library places a grouped light, restores it on redo and preserves the
   await page.getByRole("button",{name:"Assets",exact:true}).click();
   await page.getByRole("button",{name:/Prop library/}).click();
   const library = page.getByRole("dialog",{name:"Prop library"});
-  await expect(library.getByRole("button",{name:/^Place /})).toHaveCount(43);
+  await expect(library.getByRole("button",{name:/^Place /})).toHaveCount(46);
   const namesFit = await library.locator(".prop-grid button").evaluateAll(buttons=>
     buttons.every(button=>button.scrollHeight <= button.clientHeight+1));
   expect(namesFit).toBe(true);
   await library.getByLabel("Prop category").selectOption("Sets");
-  await expect(library.getByRole("button",{name:/^Place /})).toHaveCount(7);
+  await expect(library.getByRole("button",{name:/^Place /})).toHaveCount(8);
   await library.getByLabel("Search props").fill("no such prop");
   await library.getByRole("button",{name:"Clear search and filters"}).click();
   await library.getByLabel("Search props").fill("harbor");
@@ -1229,8 +1229,44 @@ test("terrain starters are editable and lake water supports play without editing
   await expect(page.locator(".viewport-hint")).toContainText("WASD swim");
   await expect.poll(async ()=>(await readState(page)).play?.player.position[1]).toBeGreaterThan(-.4);
   await canvas.screenshot({path:info.outputPath("swimming.png")});
+  await canvas.focus();
+  await page.keyboard.down("Space");
+  try {
+    await expect.poll(async ()=>(await readState(page)).play?.player.position[1]).toBeGreaterThan(.26);
+  } finally {
+    await page.keyboard.up("Space");
+  }
   await canvas.evaluate(()=>window.auroraGame("drive",JSON.stringify([{walk:[0,1],seconds:2}])));
   await expect.poll(async ()=>(await readState(page)).play?.player.position[2]).toBeLessThan(-3.1);
   await expect.poll(async ()=>(await readState(page)).play?.swimming).toBe(false);
   expect(await readProject(page)).toEqual(pond);
+});
+
+test("river and waterfall starters place editable water, spray, and terrain in one undo step",async ({page})=>{
+  await ready(page);
+  const before=await readProject(page);
+  const add=async name=>{
+    await page.getByRole("button",{name:"Add object",exact:true}).click();
+    await page.locator(".object-menu").getByRole("button",{name,exact:true}).click();
+    await expect.poll(async ()=>(await readSelected(page))?.name).toBe(name);
+    const parent=await readSelected(page);
+    return {parent,children:(await readProject(page)).scenes[0].entities.filter(e=>e.parent===parent.id)};
+  };
+  const undo=async ()=>{
+    await page.getByRole("button",{name:"Undo",exact:true}).click();
+    await expect.poll(()=>readProject(page)).toEqual(before);
+  };
+  const river=await add("River section");
+  expect(river.parent.components.mesh.surface).toBe("river");
+  await undo();
+  const falls=await add("Waterfall");
+  expect(falls.children.map(e=>e.components.mesh?.surface).filter(Boolean)).toEqual(["waterfall","water"]);
+  expect(falls.children.filter(e=>e.components.particles)).toHaveLength(3);
+  await undo();
+  for(const name of ["Willow river","Cascade gorge","Coastal dunes"]){
+    const {parent,children}=await add(name);
+    expect(parent.components.terrain.resolution).toBe(129);
+    expect(children.length).toBeGreaterThan(0);
+    await undo();
+  }
 });

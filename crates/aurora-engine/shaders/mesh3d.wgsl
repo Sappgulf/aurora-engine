@@ -412,9 +412,10 @@ fn fs_main(in: VertexOutput) -> FragmentOutput {
         detail = built_in_surface(kind, in, n, max(length(dp1), length(dp2)));
         n = detail.normal;
     }
-    if kind == 10 {
+    var foam = 0.0;
+    if kind == 10 || kind == 11 {
         let t = scene.camera_pos.w;
-        let p = in.world_pos.xz;
+        let p = select(in.world_pos.xz, in.local_pos.xz + vec2<f32>(0.0, t * 1.65), kind == 11);
         let a = dot(p, vec2<f32>(2.4, 1.1)) + t * 1.65;
         let b = dot(p, vec2<f32>(-0.9, 3.2)) - t * 1.3;
         let c = dot(p, vec2<f32>(7.5, -2.8)) + t * 2.05;
@@ -426,6 +427,20 @@ fn fs_main(in: VertexOutput) -> FragmentOutput {
         n = normalize(n - vec3<f32>(slope.x, 0.0, slope.y) * near);
         detail.brightness = 0.89 + 0.14 * (sin(a + 0.42 * sin(b)) * 0.5 + 0.5) * near;
         detail.roughness = -0.09 + 0.10 * (1.0 - near);
+        if kind == 11 {
+            let run = value_noise(p * vec2<f32>(2.2, 0.42));
+            foam = smoothstep(0.65, 0.88, run) * near * 0.43;
+        }
+    }
+    if kind == 12 {
+        // The sheet is authored with its local -Z pointing down the fall.
+        let flow = in.local_pos.xz + vec2<f32>(0.0, scene.camera_pos.w * 5.7);
+        let strata = value_noise(flow * vec2<f32>(6.4, 0.39));
+        let ribbons = value_noise(flow * vec2<f32>(15.0, 0.86));
+        let footprint = max(length(dp1), length(dp2));
+        let near = 1.0 - smoothstep(0.13, 1.0, footprint);
+        foam = 0.32 + near * smoothstep(0.32, 0.8, strata * 0.76 + ribbons * 0.24) * 0.65;
+        detail.brightness = 0.89 + 0.25 * strata;
     }
     let metallic = object.metallic_roughness.x * texel_surface.b;
     // Normals that vary within a pixel would sparkle, so they read as rougher.
@@ -435,7 +450,7 @@ fn fs_main(in: VertexOutput) -> FragmentOutput {
     let authored = clamp(object.metallic_roughness.y * texel_surface.g + detail.roughness, 0.04, 1.0);
     let roughness = min(sqrt(authored * authored + variance), 1.0);
     let base = object.base_color * textureSample(base_color_map, base_color_sampler, in.uv);
-    var base_color = base.rgb * detail.brightness;
+    var base_color = mix(base.rgb * detail.brightness, vec3<f32>(0.78, 0.91, 0.98), foam);
     let leafy = kind == 9;
     if kind == 8 {
         // Drier and lusher patches, tens of meters across.

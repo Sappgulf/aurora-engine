@@ -314,11 +314,20 @@ impl Player {
         if let Some(controls) = self.play.replay.pop_front() {
             return controls;
         }
+        let swimming = self
+            .play
+            .simulation
+            .as_ref()
+            .is_some_and(Simulation::swimming);
         if let Some(step) = self.play.script.front_mut() {
             let share = (dt / step.seconds.max(dt)).min(1.0);
             let controls = Controls {
                 walk: Vec2::from(step.walk),
-                jump: std::mem::take(&mut step.jump),
+                jump: if swimming {
+                    step.jump
+                } else {
+                    std::mem::take(&mut step.jump)
+                },
                 interact: std::mem::take(&mut step.interact),
             };
             // `turn` and `seconds` shrink together, so the rate stays constant.
@@ -339,13 +348,15 @@ impl Player {
             held([KeyCode::KeyD, KeyCode::ArrowRight]) - held([KeyCode::KeyA, KeyCode::ArrowLeft]),
             held([KeyCode::KeyW, KeyCode::ArrowUp]) - held([KeyCode::KeyS, KeyCode::ArrowDown]),
         );
-        let mut jump = input.key_pressed(KeyCode::Space);
+        let mut jump =
+            input.key_pressed(KeyCode::Space) || (swimming && input.key_down(KeyCode::Space));
         let mut interact = input.key_pressed(KeyCode::KeyF);
         let mut turn = held([KeyCode::KeyQ; 2]) - held([KeyCode::KeyE; 2]);
         let mut tilt = 0.0;
         if let Some(pad) = input.first_pad() {
             walk += input.pad_left_stick(pad);
-            jump |= input.pad_button_pressed(pad, PadButton::South);
+            jump |= input.pad_button_pressed(pad, PadButton::South)
+                || (swimming && input.pad_button_down(pad, PadButton::South));
             interact |= input.pad_button_pressed(pad, PadButton::West);
             let look = input.pad_right_stick(pad);
             turn -= look.x;
@@ -357,6 +368,14 @@ impl Player {
         if let Some(touch) = self.stick(input) {
             let push = (touch.position - touch.start) / STICK;
             walk += Vec2::new(push.x, -push.y);
+        }
+        if swimming {
+            jump |= input
+                .touches()
+                .iter()
+                .any(|touch| hit(&self.play.buttons, touch.start) == Some(Choice::Jump))
+                || (input.mouse_down(MouseButton::Left)
+                    && hit(&self.play.buttons, input.mouse_position) == Some(Choice::Jump));
         }
         for choice in std::mem::take(&mut self.play.tapped) {
             jump |= choice == Choice::Jump;
@@ -773,7 +792,7 @@ impl Player {
             } else if simulation.swimming() {
                 self.viewport.draw_caption(
                     renderer,
-                    "Swimming · Space to rise",
+                    "Swimming · Hold Space to rise",
                     bottom - Vec2::Y * 12.0,
                     pixel * 0.8,
                     PLAIN,
