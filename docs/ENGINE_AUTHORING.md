@@ -99,6 +99,11 @@ do next. A goal that ends the game shows its message on the finish screen.
 Longer notifications stay on screen longer. Titles, messages and score
 readouts wrap and use a contrasting background in the player and exports.
 
+In the editor, **Library → Playtest → On-screen messages** retains the last
+24 observed messages and the finish text for the latest run. **Save messages**
+downloads the scene, elapsed time, and text as JSON. The transcript stays
+in the editor session and is not included in the project or exports.
+
 ### Inspect a character
 
 In Lost Beacon select Explorer, then expand Animation. Choose a source clip

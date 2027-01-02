@@ -15,6 +15,7 @@ import { introSettings } from "./shots.mjs";
 import { LayoutDialog } from "./layout.jsx";
 import { Icon } from "./icons.jsx";
 import { Playtest } from "./playtest.jsx";
+import { observePlay, playPhase } from "./play-observation.mjs";
 import { Profiler } from "./profiler.jsx";
 import { applyTransform, createTransformAxisQueue } from "./transform.mjs";
 import "./style.css";
@@ -287,6 +288,10 @@ function EditorApp() {
   const loadingSaved = useRef(false);
   const draft = useRef(null);
   const [status, setStatus] = useState(null);
+  const observation = useRef({active:null, entries:[]});
+  const observedSceneNames = useRef(new Map());
+  const [playMessages, setPlayMessages] = useState(observation.current.entries);
+  const phase = status?.phase ?? {kind:"edit"};
   const [project, setProject] = useState(null);
   const [notice, setNotice] = useState("");
   const [exporting, setExporting] = useState(false);
@@ -405,14 +410,19 @@ function EditorApp() {
         const doc = JSON.parse(child.auroraDocument);
         doc.assets = (doc.assets ?? []).map(({ id, name }) => ({ id, name }));
         doc.sounds = (doc.sounds ?? []).map(({ id, name }) => ({ id, name }));
+        observedSceneNames.current = new Map(doc.scenes.map(item=>[item.id,item.name]));
         setProject(doc);
         // The document is always valid; an error only describes a rejected edit.
         if (autosave && !isolatedSample && next.revision !== 0) saveRevision(child, next.revision);
       }
       setPendingView(previous => previous && (next.error || (next.scene === previous.scene
         && (previous.entity == null || next.selection === previous.entity))) ? null : previous);
+      const observed = observePlay(observation.current,next,observedSceneNames.current);
+      if (observation.current.entries !== observed.entries) setPlayMessages(observed.entries);
+      observation.current = observed;
+      next.phase = playPhase(next);
       {
-        setStatus((previous) => previous && ["revision", "scene", "shot_preview", "clips", "clip_preview", "selection", "playing", "gizmo", "can_undo", "can_redo", "error", "ray_shadows_active", "spatial_antialiasing_active", "snapping", "profiling", "surface", "rendered", "overlays", "brush", "bots"].every((key) => JSON.stringify(previous[key]) === JSON.stringify(next[key])) ? previous : next);
+        setStatus((previous) => previous && ["revision", "phase", "scene", "shot_preview", "clips", "clip_preview", "selection", "playing", "gizmo", "can_undo", "can_redo", "error", "ray_shadows_active", "spatial_antialiasing_active", "snapping", "profiling", "surface", "rendered", "overlays", "brush", "bots"].every((key) => JSON.stringify(previous[key]) === JSON.stringify(next[key])) ? previous : next);
       }
     }, 40);
     return () => clearInterval(interval);
@@ -424,7 +434,7 @@ function EditorApp() {
 
   useEffect(() => {
     const onKey = (event) => {
-      if (findShortcut(event)) return;
+      if (event.isComposing || findShortcut(event)) return;
       if ((event.metaKey || event.ctrlKey) && event.key.toLowerCase() === "s") {
         event.preventDefault();
         commands.current.save?.();
@@ -444,7 +454,11 @@ function EditorApp() {
         event.preventDefault();
         if (!event.repeat && !viewBlocked && duplicable) edit("duplicate", {id:selected.id});
       }
-      if (event.key === "Escape") { setMenu(null); setWideView(false); }
+      if (event.key === "Escape") {
+        setMenu(null);
+        setWideView(false);
+        if (status?.playing) send("play",false);
+      }
       if (!editingDisabled && !event.metaKey && !event.ctrlKey) {
         const tool = { w: "move", e: "rotate", r: "scale" }[event.key.toLowerCase()];
         if (tool) send("gizmo", tool);
@@ -453,7 +467,7 @@ function EditorApp() {
     };
     window.addEventListener("keydown", onKey);
     return () => window.removeEventListener("keydown", onKey);
-  }, [locked, editingDisabled, duplicable, selected?.id, viewBlocked]);
+  }, [locked, editingDisabled, duplicable, selected?.id, viewBlocked, status?.playing]);
 
   async function openFile(event) {
     const file = event.target.files?.[0];
@@ -716,10 +730,14 @@ function EditorApp() {
           <iframe ref={frame} src="/player/?editor=1" title="Aurora 3D viewport" onLoad={({currentTarget}) => {
             // Keyboard events do not bubble out of the WebGPU iframe.
             currentTarget.contentWindow.addEventListener("keydown", event => {
-              if (findShortcut(event)) return;
+              if (event.isComposing || findShortcut(event)) return;
               if (event.key === "Escape") {
                 setWideView(false);
-                if (JSON.parse(currentTarget.contentWindow.auroraState?.() || "null")?.playing) commands.current.play();
+                if (JSON.parse(currentTarget.contentWindow.auroraState?.() || "null")?.playing) {
+                  event.preventDefault();
+                  currentTarget.contentWindow.auroraGame("play","false");
+                }
+                return;
               }
               if (event.key === "?") setDialog("shortcuts");
               if ((event.metaKey || event.ctrlKey) && event.key.toLowerCase() === "s") {event.preventDefault(); commands.current.save();}
@@ -727,7 +745,7 @@ function EditorApp() {
             }, {capture:true});
           }} />
           {status?.shot_preview != null ? <button className="shot-exit" type="button" onClick={()=>send("shot_preview",null)}>
-            Exit preview · {status.shot_preview.toFixed(2)}s</button> : <div className="viewport-tools" role="group" aria-label="Gizmo">
+            Exit preview · {status.shot_preview.toFixed(2)}s</button> : !status?.playing && <div className="viewport-tools" role="group" aria-label="Gizmo">
             {["move","rotate","scale"].map((name,i)=><button type="button" key={name}
               aria-label={name[0].toUpperCase()+name.slice(1)} title={`${name[0].toUpperCase()+name.slice(1)} (${["W","E","R"][i]})`}
               aria-pressed={status?.gizmo===name} disabled={editingDisabled} onClick={()=>send("gizmo",name)}><Icon name={name} size={17}/></button>)}
@@ -743,7 +761,15 @@ function EditorApp() {
               aria-pressed={snapping.faces} disabled={editingDisabled} onClick={() => send("snap", {...snapping, faces: !snapping.faces})}><Icon name="cube" size={15}/></button>}
           </div>}
           {status?.brush && !status.playing && selected?.components.terrain && <BrushBar brush={status.brush} send={send} />}
-          {status?.shot_preview == null && <div className="viewport-hint"><span className="view-mode-dot"/> {status?.play?.intro ? <>Cinematic intro <span className="hint-separator">/</span> {status.play.intro.remaining.toFixed(1)}s · Enter or Skip intro to play</> : status?.play?.intro_handoff ? <>Release intro controls to play</> : status?.play?.player ? <>Playing <span className="hint-separator">/</span> WASD move · Space jump · F use · Drag look · R restart · Esc stop · Edits apply live</> : <>{status?.playing?"Scene camera":"Perspective"} <span className="hint-separator">/</span> RMB orbit · MMB pan · Scroll zoom</>}</div>}
+          {status?.shot_preview == null && <div className="viewport-hint"><span className="view-mode-dot"/>
+            {phase.kind === "intro" ? <>Cinematic intro <span className="hint-separator">/</span> {phase.remaining}s · Enter to skip</>
+              : phase.kind === "handoff" ? "Release intro controls to play"
+              : phase.kind === "paused" ? "Paused · P to resume · Esc to stop"
+              : phase.kind === "finished" ? "Run finished · R to restart · Esc to stop"
+              : phase.kind === "playing" ? "WASD move · Space jump · F use · Drag look · P pause · Esc stop"
+              : <>{phase.kind==="orbit"?"Scene camera":"Perspective"} <span className="hint-separator">/</span> RMB orbit · MMB pan · Scroll zoom</>}
+          </div>}
+          <span className="sr-only" aria-live="polite">{status?.playing ? playMessages.at(-1)?.text : ""}</span>
         </div>
         <section className="prefabs" aria-label="Project library">
           <div className="pane-title">
@@ -807,7 +833,7 @@ function EditorApp() {
                   : <span>No references. Safe to delete.</span>}</div>}
               </article>;
             })}
-          </div> : shelf === "playtest" ? <Playtest download={download} report={status?.bots} send={send} disabled={locked} hasPlayer={hasPlayer}
+          </div> : shelf === "playtest" ? <Playtest download={download} report={status?.bots} messages={playMessages} send={send} disabled={locked} hasPlayer={hasPlayer}
             reveal={(id) => send("reveal", [scene.id, id])} /> : null}
           <Profiler childWindow={() => frame.current?.contentWindow} active={shelf === "profile" && !wideView}
             status={status} download={download} adaptive={Boolean(project?.adaptive_detail)}

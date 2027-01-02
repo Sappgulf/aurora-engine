@@ -6,15 +6,29 @@ const seconds = value => {
   return value < 60 ? `${value.toFixed(1)} s` : `${Math.floor(whole / 60)} min ${whole % 60} s`;
 };
 
+function MessageHistory({messages, download}) {
+  return <section className="playtest-messages" aria-label="On-screen messages">
+    <div className="playtest-message-head">
+      <strong>On-screen messages</strong>
+      {messages.length>0 && <button type="button" className="outline-accent" onClick={() => download(
+        new Blob([JSON.stringify(messages,null,2)],{type:"application/json"}),
+        "aurora-play-messages.json")}>Save messages</button>}
+    </div>
+    {messages.length>0 ? <ol>{messages.slice().reverse().map(({sceneName,seconds:at,kind,text},index)=>
+      <li key={messages.length-index}><small>{sceneName} · {seconds(at)} · {kind}</small><p>{text}</p></li>
+    )}</ol> : <p>Start Play to review messages here. The latest run stays visible after you stop.</p>}
+  </section>;
+}
+
 /** Bots explore the scene and report what players would run into. */
-export function Playtest({ report, send, disabled, hasPlayer, reveal, download }) {
+export function Playtest({ report, messages, send, disabled, hasPlayer, reveal, download }) {
   const [minutes, setMinutes] = useState(10);
   const [seed, setSeed] = useState(String(report?.seed ?? 1));
   const validSeed = Number.isInteger(Number(seed)) && Number(seed) > 0 && Number(seed) <= 65535;
-  if (!hasPlayer) return <p className="empty">Add a Player to the scene. Bots can then try to finish it and show you where players get lost, stuck, or hurt.</p>;
   const tell = report && !report.running;
   return <div className="playtest">
     <div className="playtest-run">
+      {!hasPlayer ? <p>Add a Player to the scene to start a playtest.</p> : <>
       <div className="playtest-buttons">
         <label>Seed <input type="number" min="1" max="65535" step="1" value={seed} disabled={disabled || report?.running}
           aria-invalid={!validSeed} onChange={event => setSeed(event.target.value)} /></label>
@@ -29,8 +43,10 @@ export function Playtest({ report, send, disabled, hasPlayer, reveal, download }
           : <button type="button" className="outline-accent" disabled={disabled || !validSeed} onClick={() => send("bots", { minutes, seed: Number(seed) })}><Icon name="play" size={13}/> Run bots</button>}
       </div>
       {report?.running && <progress aria-label="Playtest progress" value={report.progress} max={1} />}
+      </>}
     </div>
-    {report && <div className="playtest-report" aria-live="polite">
+    <MessageHistory messages={messages} download={download} />
+    {hasPlayer && report && <div className="playtest-report" aria-live="polite">
       <p>Seed {report.seed} · {report.minutes} simulated min · {report.runs} attempts</p>
       <dl>
         <div><dt>Can it be finished?</dt><dd className={report.finished ? "good" : tell && report.has_goal ? "bad" : ""}>{

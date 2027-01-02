@@ -1106,6 +1106,9 @@ test("a message zone shows authored instructions in play without changing the pr
   const text = "Follow the pier lights to the lookout, then wait beside the bell buoy.";
   const field=page.getByLabel("Text",{exact:true});
   await field.fill(text);
+  await field.dispatchEvent("keydown",{key:"Enter",isComposing:true,bubbles:true});
+  await expect(field).toBeFocused();
+  expect((await readSelected(page)).components.rules[0].do[0].text).not.toBe(text);
   await field.press("Enter");
   await expect.poll(async ()=>(await readSelected(page))?.components.rules[0].do[0].text).toBe(text);
   const before=await readProject(page);
@@ -1114,4 +1117,62 @@ test("a message zone shows authored instructions in play without changing the pr
   await expect.poll(async ()=>(await readState(page)).play?.message).toBe(text);
   await page.frameLocator("iframe").locator("canvas").screenshot({path:info.outputPath("message.png")});
   expect(await readProject(page)).toEqual(before);
+});
+
+test("playtest shows live phases and retains a downloadable transcript after stopping", async ({page},info)=>{
+  await ready(page);
+  const entity=(id,name,position,scale,components)=>({id,name,transform:{position,rotation:[0,0,0],scale},components});
+  const scenario = {
+    version:2,name:"Message Lab",startup:1,next_id:6,prefabs:[],assets:[],sounds:[],
+    scenes:[{id:1,name:"Field test",entities:[
+      entity(2,"Ground",[0,-.5,0],[16,1,16],{mesh:{shape:"cube",color:[.32,.4,.47],roughness:.75,metallic:0,emission:0}}),
+      entity(3,"Player",[0,.92,0],[1,1,1],{player:{}}),
+      entity(4,"Instructions",[0,1,0],[2,2,1],{
+        rules:[{when:{event:"enter"},once:true,do:[{action:"message",text:"Follow the road."}]}],
+      }),
+      entity(5,"Finish",[0,1,-2.4],[2,2,1],{trigger:{action:"goal",message:"You reached the station."}}),
+    ]}],
+  };
+  await page.getByLabel("Open Aurora project file").setInputFiles({
+    name:"message-lab.aurora.json",mimeType:"application/json",buffer:Buffer.from(JSON.stringify(scenario)),
+  });
+  await expect.poll(async ()=>(await readProject(page)).name).toBe("Message Lab");
+  const before = await readProject(page);
+  await page.getByRole("button",{name:"Playtest",exact:true}).click();
+  const history = page.getByRole("region",{name:"On-screen messages"});
+  await expect(history).toContainText("Start Play");
+  await page.getByRole("button",{name:"Play",exact:true}).click();
+  await expect(history.getByText("Follow the road.")).toBeVisible();
+  await expect(page.getByRole("group",{name:"Gizmo"})).toHaveCount(0);
+  const canvas=page.frameLocator("iframe").locator("canvas");
+  await canvas.press("p");
+  await expect(page.locator(".viewport-hint")).toContainText("Paused");
+  await canvas.press("p");
+  await expect(page.locator(".viewport-hint")).toContainText("WASD");
+  await canvas.evaluate(()=>window.auroraGame("drive",JSON.stringify([{walk:[0,1],seconds:1.2}])));
+  await expect(page.locator(".viewport-hint")).toContainText("Run finished");
+  await expect(history.getByText("You reached the station.")).toBeVisible();
+  await expect(history.locator("li")).toHaveCount(2);
+  await page.screenshot({path:info.outputPath("playtest-transcript.png")});
+  // Stop from editor chrome, where the iframe cannot receive the Escape key.
+  await page.getByRole("button",{name:"Save messages",exact:true}).focus();
+  await page.keyboard.press("Escape");
+  await expect(page.getByRole("button",{name:"Play",exact:true})).toBeVisible();
+  await expect(page.getByRole("group",{name:"Gizmo"})).toBeVisible();
+  await expect(history.locator("li")).toHaveCount(2);
+  const transcript = info.outputPath("messages.json");
+  await downloadFromButton();
+  const rows=JSON.parse(await readFile(transcript,"utf8"));
+  expect(rows.map(({sceneName,kind,text})=>[sceneName,kind,text])).toEqual([
+    ["Field test","Message","Follow the road."],["Field test","Finish","You reached the station."],
+  ]);
+  expect(await readProject(page)).toEqual(before);
+  await page.getByRole("button",{name:"Play",exact:true}).click();
+  await expect(history.locator("li")).toHaveCount(1);
+  await expect(history.getByText("You reached the station.")).toHaveCount(0);
+  async function downloadFromButton() {
+    const pending = page.waitForEvent("download");
+    await page.getByRole("button",{name:"Save messages",exact:true}).click();
+    await (await pending).saveAs(transcript);
+  }
 });

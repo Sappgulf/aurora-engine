@@ -12,6 +12,7 @@ export function ValueInput({ value, label, change, disabled, type = "text", min,
     aria-label={label} type={type} min={min} max={max} maxLength={maxLength} step={step} value={draft} disabled={disabled}
     onChange={(event) => { editVersion.current++; setDraft(event.target.value); }}
     onKeyDown={(event) => {
+      if (event.nativeEvent.isComposing) return;
       if (event.key === "Enter") event.currentTarget.blur();
       if (event.key === "Escape") { cancelled.current = true; event.currentTarget.blur(); }
     }}
