@@ -35,7 +35,7 @@ pub const LINE_HEIGHT_FACTOR: f32 = 1.25;
 
 /// Characters rasterized by [`GlyphAtlas::build`]: printable ASCII plus a few
 /// symbols. Order does not matter; glyphs are packed in sorted order.
-pub const DEFAULT_CHARSET: &str = " !\"#$%&'()*+,-./0123456789:;<=>?@ABCDEFGHIJKLMNOPQRSTUVWXYZ[\\]^_`abcdefghijklmnopqrstuvwxyz{|}~°±×÷©®éñüöä→★";
+pub const DEFAULT_CHARSET: &str = " !\"#$%&'()*+,-./0123456789:;<=>?@ABCDEFGHIJKLMNOPQRSTUVWXYZ[\\]^_`abcdefghijklmnopqrstuvwxyz{|}~°±×÷©®éñüöä→★·’–";
 
 /// Padding in pixels kept between glyph cells in the atlas.
 const GLYPH_PAD: u32 = 1;
@@ -153,7 +153,8 @@ impl GlyphSource for Font {
         Some(GlyphMetrics {
             advance,
             glyph_size: Vec2::new(bounds.width().ceil(), bounds.height().ceil()),
-            top_bearing: bounds.max.y,
+            // ab_glyph bounds are Y-down; engine bearings are Y-up.
+            top_bearing: -bounds.min.y,
             left_bearing: bounds.min.x,
         })
     }
@@ -373,6 +374,11 @@ impl GlyphAtlas {
         let mut atlas = build.atlas;
         let scale = px_scale(pixel_height.max(1) as f32);
         let (width, height) = (atlas.width, atlas.height);
+        // Keep straight-alpha texels white at zero coverage too. Linear
+        // filtering then changes only opacity at the edges of the glyph.
+        for pixel in atlas.pixels.chunks_exact_mut(4) {
+            pixel[..3].fill(255);
+        }
         for (c, (sx, sy)) in &build.slots {
             let Some(entry) = atlas.entries.get(c) else {
                 continue;
@@ -396,9 +402,6 @@ impl GlyphAtlas {
                     return;
                 }
                 let i = ((px_y * width + px_x) * 4) as usize;
-                pixels[i] = 255;
-                pixels[i + 1] = 255;
-                pixels[i + 2] = 255;
                 pixels[i + 3] = a;
             });
         }
@@ -757,8 +760,8 @@ impl TextLayout {
 
 /// Convert laid-out glyphs into sprites for the renderer.
 ///
-/// `screen_pos` (glyph top-left in world) becomes the sprite's center +
-/// half-size, and the image-space atlas UVs pass through unchanged: the
+/// `screen_pos` (glyph top-left in world) becomes the sprite's center with a
+/// half-size offset right and down. The atlas UVs pass through unchanged: the
 /// engine's sprite corner mapping already flips image-space V-down UVs onto
 /// Y-up world corners, so the image's bottom row (`uv_max.y`) samples the
 /// bottom edge of the quad and text reads upright.
@@ -766,7 +769,7 @@ pub fn glyphs_to_sprites(glyphs: &[PositionedGlyph], color: Color, z: f32) -> Ve
     glyphs
         .iter()
         .map(|g| Sprite {
-            position: g.screen_pos + g.size * 0.5,
+            position: g.screen_pos + Vec2::new(g.size.x, -g.size.y) * 0.5,
             size: g.size,
             rotation: 0.0,
             color,
@@ -1026,7 +1029,7 @@ mod tests {
         let sprite = &sprites[0];
 
         assert_close(sprite.position.x, 12.5);
-        assert_close(sprite.position.y, 23.5);
+        assert_close(sprite.position.y, 16.5);
         assert_eq!(sprite.size, Vec2::new(5.0, 7.0));
         assert_close(sprite.z, 3.0);
 
@@ -1038,8 +1041,8 @@ mod tests {
 
         let world_bottom = sprite.position.y - sprite.size.y * 0.5;
         let world_top = sprite.position.y + sprite.size.y * 0.5;
-        assert_close(world_bottom, glyph.screen_pos.y);
-        assert_close(world_top, glyph.screen_pos.y + glyph.size.y);
+        assert_close(world_bottom, glyph.screen_pos.y - glyph.size.y);
+        assert_close(world_top, glyph.screen_pos.y);
         assert_close(corners[0].y, sprite.uv_max.y);
         assert!(corners[0].y > corners[3].y);
         assert!(world_bottom < world_top);
@@ -1058,7 +1061,7 @@ mod tests {
         let corners = sprite_corner_uvs(sprite.uv_min, sprite.uv_max);
         assert_close(corners[0].y, entry.uv_max.y);
         assert_close(
-            sprite.position.y - sprite.size.y * 0.5,
+            sprite.position.y + sprite.size.y * 0.5,
             glyphs[0].screen_pos.y,
         );
         assert_eq!(sprite.color, Color::AURORA_TEAL);

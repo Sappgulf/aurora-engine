@@ -955,12 +955,12 @@ test("prop library places a grouped light, restores it on redo and preserves the
   await page.getByRole("button",{name:"Assets",exact:true}).click();
   await page.getByRole("button",{name:/Prop library/}).click();
   const library = page.getByRole("dialog",{name:"Prop library"});
-  await expect(library.getByRole("button",{name:/^Place /})).toHaveCount(33);
+  await expect(library.getByRole("button",{name:/^Place /})).toHaveCount(38);
   const namesFit = await library.locator(".prop-grid button").evaluateAll(buttons=>
     buttons.every(button=>button.scrollHeight <= button.clientHeight+1));
   expect(namesFit).toBe(true);
   await library.getByLabel("Prop category").selectOption("Sets");
-  await expect(library.getByRole("button",{name:/^Place /})).toHaveCount(5);
+  await expect(library.getByRole("button",{name:/^Place /})).toHaveCount(6);
   await library.getByLabel("Search props").fill("no such prop");
   await library.getByRole("button",{name:"Clear search and filters"}).click();
   await library.getByLabel("Search props").fill("harbor");
@@ -1003,6 +1003,17 @@ test("a filtered prop set places editable subgroups in one Undo", async ({page})
 test("realistic props import offline, reuse their model and undo independently", async ({page})=>{
   await ready(page);
   const before = await readProject(page);
+  // First placement should follow the live orbit target even before the model exists.
+  const viewport = await page.frameLocator("iframe").locator("canvas").boundingBox();
+  const x = viewport.x + viewport.width * .7, y = viewport.y + viewport.height * .4;
+  await page.mouse.move(x,y);
+  await page.mouse.down({button:"middle"});
+  await page.mouse.move(x+145,y+76,{steps:8});
+  await page.mouse.up({button:"middle"});
+  const grid = value=>Math.round(value*2)/2;
+  await expect.poll(async ()=>(await readState(page)).view_target.some((v,i)=>i!==1 && grid(v)!==0)).toBe(true);
+  const [px,,pz] = (await readState(page)).view_target;
+  const positions = [];
   await page.getByRole("button",{name:"Assets",exact:true}).click();
   const library = page.getByRole("dialog",{name:"Prop library"});
   for (let copy=1;copy<=2;copy++) {
@@ -1014,8 +1025,13 @@ test("realistic props import offline, reuse their model and undo independently",
     await expect.poll(async ()=>(await readProject(page)).scenes[0].entities.length).toBe(before.scenes[0].entities.length+copy);
     const doc = await readProject(page);
     expect(doc.assets).toHaveLength(before.assets.length+1);
-    expect((await readSelected(page)).components.model).toBe(doc.assets.at(-1).id);
+    const apple = await readSelected(page);
+    expect(apple.components.model).toBe(doc.assets.at(-1).id);
+    expect(apple.transform.position.slice(1)).toEqual([0,grid(pz)]);
+    expect(apple.transform.position[0]).toBeGreaterThanOrEqual(grid(px));
+    positions.push(apple.transform.position);
   }
+  expect(positions[1][0]-positions[0][0]).toBeCloseTo(3.2);
   await page.getByRole("button",{name:"Undo",exact:true}).click();
   await expect.poll(async ()=>(await readProject(page)).scenes[0].entities.length).toBe(before.scenes[0].entities.length+1);
   await page.getByRole("button",{name:"Undo",exact:true}).click();
@@ -1029,7 +1045,7 @@ test("Workshop handles missing models and loads original props on a phone", asyn
   await page.setViewportSize({width:390,height:844});
   const library=page.getByRole("dialog",{name:"Prop library"});
   await library.getByRole("button",{name:"Workshop"}).click();
-  await expect(library.locator("img")).toHaveCount(9);
+  await expect(library.locator("img")).toHaveCount(12);
   await expect.poll(()=>library.locator("img").evaluateAll(images=>images.every(img=>img.naturalWidth>0))).toBe(true);
   expect(await library.evaluate(d=>d.scrollWidth<=d.clientWidth)).toBe(true);
   const before=(await readState(page)).revision;
@@ -1073,4 +1089,29 @@ test("prop search spans styles and slow model placement is scoped to its scene",
   await expect.poll(async ()=>(await readSelected(page))?.name).toBe("Pressure gauge");
   await page.getByRole("button",{name:"Undo",exact:true}).click();
   await expect.poll(()=>readProject(page)).toEqual(before);
+});
+
+test("a message zone shows authored instructions in play without changing the project",async ({page},info)=>{
+  await ready(page);
+  const add = async name => {
+    await page.getByRole("button",{name:"Add object",exact:true}).click();
+    await page.locator(".object-menu").getByRole("button",{name,exact:true}).click();
+    await expect.poll(async ()=>(await readSelected(page))?.name).toBe(name);
+  };
+  await add("Player");
+  const player = await readSelected(page);
+  await add("Message zone");
+  await input(page,"Position X",player.transform.position[0]);
+  await input(page,"Position Z",player.transform.position[2]);
+  const text = "Follow the pier lights to the lookout, then wait beside the bell buoy.";
+  const field=page.getByLabel("Text",{exact:true});
+  await field.fill(text);
+  await field.press("Enter");
+  await expect.poll(async ()=>(await readSelected(page))?.components.rules[0].do[0].text).toBe(text);
+  const before=await readProject(page);
+  await page.setViewportSize({width:390,height:780});
+  await page.getByRole("button",{name:"Play",exact:true}).click();
+  await expect.poll(async ()=>(await readState(page)).play?.message).toBe(text);
+  await page.frameLocator("iframe").locator("canvas").screenshot({path:info.outputPath("message.png")});
+  expect(await readProject(page)).toEqual(before);
 });

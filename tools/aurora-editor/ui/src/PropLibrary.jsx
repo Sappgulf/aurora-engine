@@ -44,7 +44,7 @@ export function PropLibrary({place,close,disabled,remaining,inPrefab}) {
     </div>
     <div className="prop-tools">
       <input data-initial-focus type="search" aria-label="Search props" placeholder="Search props and sets…"
-        disabled={Boolean(loading)} value={query} onChange={e=>{setQuery(e.target.value);setError("");}}
+        readOnly={Boolean(loading)} value={query} onChange={e=>{setQuery(e.target.value);setError("");}}
         onKeyDown={event=>{
           if (event.key !== "Enter" || event.repeat || event.nativeEvent.isComposing || locked) return;
           if (results.length === 1 && objectCount(results[0]) <= remaining) {
@@ -60,7 +60,7 @@ export function PropLibrary({place,close,disabled,remaining,inPrefab}) {
     <div className="prop-summary">
       <span role="status">{results.length} {results.length===1?"result":"results"}
         {results.length===1 && !locked && objectCount(results[0])<=remaining && " · Enter to place"}{loading && " · Loading "+loading+"…"}</span>
-      <span>{inPrefab?"Places under prefab root":style!=="Stylized"?"New models import at origin":"Places near view center"} · {remaining} object slots free</span>
+      <span>{inPrefab?"Places under prefab root":"Places near view center"} · {remaining} object slots free</span>
     </div>
     {!results.length && <button className="object-action" type="button" onClick={()=>{setCategory("All");setQuery("");setError("");}}>
       Clear search and filters

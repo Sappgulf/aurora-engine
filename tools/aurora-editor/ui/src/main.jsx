@@ -898,7 +898,7 @@ function EditorApp() {
         const existing = model && JSON.parse(child.auroraDocument).assets?.find(a=>a.data===model.data);
         setDialog(null);
         setQuery("");
-        if (model && !existing) send("import",model);
+        if (model && !existing) send("import",{...model,position});
         else {
           const node = existing ? {name:prop.name,components:{model:existing.id},
             transform:{position,rotation:[0,0,0],scale:[1,1,1]}} : propTree(prop,position);

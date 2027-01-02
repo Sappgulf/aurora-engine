@@ -378,9 +378,18 @@ impl Player {
                     animator: (!clips.is_empty()).then(Animator::default),
                     ..Components::default()
                 };
+                let position = args
+                    .get("position")
+                    .map(|value| serde_json::from_value::<[f32; 3]>(value.clone()))
+                    .transpose()
+                    .map_err(|error| format!("Invalid model position: {error}"))?;
+                let transform = Transform {
+                    position: position.unwrap_or_default(),
+                    ..Transform::default()
+                };
                 self.editor
-                    .import_model(name.to_owned(), data.into(), components)?;
-                self.frame_import = true;
+                    .import_model_at(name.to_owned(), data.into(), components, transform)?;
+                self.frame_import = position.is_none();
                 Ok(())
             }
             "add_character" => self.add_character(args),

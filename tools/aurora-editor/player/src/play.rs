@@ -7,7 +7,9 @@ use aurora_engine::soundscape::{hear, LoopVoice, Soundscape};
 use aurora_engine::TouchPoint;
 use aurora_project::{Sound, SoundKind};
 
-const TOAST_SECONDS: f32 = 2.5;
+fn toast_seconds(text: &str) -> f32 {
+    (1.5 + text.chars().count() as f32 / 17.0).clamp(2.5, 7.0)
+}
 const SAVE_VERSION: u32 = 1;
 /// Imported sounds are registered after the built-in ones.
 const FILE_SOUNDS: u64 = 1000;
@@ -458,7 +460,8 @@ impl Player {
         };
         simulation.step(dt, &parts, controls);
         if let Some(message) = simulation.message.take() {
-            self.play.toast = Some((message, TOAST_SECONDS));
+            let seconds = toast_seconds(&message);
+            self.play.toast = Some((message, seconds));
         }
         if let Some((_, left)) = &mut self.play.toast {
             *left -= dt;
@@ -488,10 +491,11 @@ impl Player {
         if let Some(next) = next {
             let arriving = self.play.simulation.as_ref().map(Simulation::progress);
             self.time = 0.0;
+            let seconds = toast_seconds(&goal.message);
             self.play = Play {
                 scene: Some(next),
                 arriving,
-                toast: (!goal.message.is_empty()).then_some((goal.message, TOAST_SECONDS)),
+                toast: (!goal.message.is_empty()).then_some((goal.message, seconds)),
                 ..Play::default()
             };
         } else {
@@ -603,19 +607,26 @@ impl Player {
         let middle = Vec2::new(size.x * 0.5, size.y * 0.3);
         let line = Vec2::Y * pixel * 22.0;
         if self.play.stage == Stage::Title {
-            let name = self.editor.project().name.to_uppercase();
-            let fit = (size.x * 0.9 / (name.chars().count().max(1) as f32 * 6.0)).min(pixel * 2.2);
-            self.viewport
-                .draw_text(renderer, &name, middle, fit, ACCENT);
+            let name = &self.editor.project().name;
+            let title_bottom =
+                self.viewport
+                    .draw_caption(renderer, name, middle, pixel * 1.95, ACCENT);
+            let first = Vec2::new(middle.x, title_bottom + (size.y * 0.1).clamp(26.0, 48.0));
             let start = if touch {
                 "TAP TO PLAY"
             } else {
                 "SPACE TO PLAY"
             };
-            self.button(renderer, start, middle + line * 2.2, pixel, Choice::Start);
+            self.button(renderer, start, first, pixel, Choice::Start);
             if self.saved {
                 let text = if touch { "CONTINUE" } else { "C TO CONTINUE" };
-                self.button(renderer, text, middle + line * 3.4, pixel, Choice::Continue);
+                self.button(
+                    renderer,
+                    text,
+                    first + Vec2::Y * (size.y * 0.16).clamp(38.0, 68.0),
+                    pixel,
+                    Choice::Continue,
+                );
             }
             return;
         }
@@ -624,8 +635,9 @@ impl Player {
             .intro
             .filter(|_| self.play.stage == Stage::Running)
         {
-            let remaining = format!("INTRO  {:.1}s", intro.remaining());
-            self.viewport.draw_text(
+            let scene = shown_scene(&self.editor, self.play.scene);
+            let remaining = format!("{}  ·  {:.0}s", scene.name, intro.remaining().ceil());
+            self.viewport.draw_caption(
                 renderer,
                 &remaining,
                 Vec2::new(size.x * 0.5, pixel * 15.0),
@@ -662,9 +674,9 @@ impl Player {
                 simulation.collectibles,
             );
             if all > 0 {
-                format!("SCORE {score}   {found}/{all}")
+                format!("Collected {found}/{all}  ·  Score {score}")
             } else {
-                format!("SCORE {score}")
+                format!("Score {score}")
             }
         });
         let health = simulation.health;
@@ -675,7 +687,8 @@ impl Player {
         }
         if let Some(text) = state {
             let at = Vec2::new(size.x * 0.5, pixel * 15.0);
-            self.viewport.draw_text(renderer, &text, at, pixel, PLAIN);
+            self.viewport
+                .draw_caption(renderer, &text, at, pixel * 0.8, PLAIN);
         }
         if let Some((now, max)) = health {
             let at = Vec2::new(pixel * 8.0, pixel * 11.0);
@@ -701,8 +714,9 @@ impl Player {
             return;
         }
         if let Some(message) = self.play.finished.clone() {
-            self.viewport
-                .draw_text(renderer, &message, middle, pixel * 1.5, ACCENT);
+            let bottom =
+                self.viewport
+                    .draw_caption(renderer, &message, middle, pixel * 1.45, ACCENT);
             let text = if touch {
                 "PLAY AGAIN"
             } else {
@@ -711,7 +725,7 @@ impl Player {
             self.button(
                 renderer,
                 text,
-                middle + line * 1.5,
+                Vec2::new(middle.x, bottom + 34.0),
                 pixel * 0.8,
                 Choice::Restart,
             );
@@ -723,7 +737,7 @@ impl Player {
         }
         if let Some((message, _)) = &self.play.toast {
             self.viewport
-                .draw_text(renderer, message, middle, pixel, ACCENT);
+                .draw_caption(renderer, message, middle, pixel, PLAIN);
         }
         if touch {
             let corner = Vec2::new(size.x - 62.0, size.y - 66.0);

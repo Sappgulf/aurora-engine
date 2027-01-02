@@ -213,12 +213,26 @@ impl Editor {
         data: Arc<str>,
         components: Components,
     ) -> Result<(), String> {
+        self.import_model_at(name, data, components, Transform::default())
+    }
+
+    /// Imports and positions a model in one undoable transaction.
+    pub fn import_model_at(
+        &mut self,
+        name: String,
+        data: Arc<str>,
+        components: Components,
+        transform: Transform,
+    ) -> Result<(), String> {
+        transform.validate()?;
         let mut candidate = self.current.clone();
         let id = candidate.project.allocate()?;
         candidate.project.assets.push(ModelAsset { id, name, data });
         candidate.edit(Command::AddModel { asset: id })?;
         if let Some(placed) = candidate.selected {
-            candidate.entity_mut(placed)?.components = Components {
+            let entity = candidate.entity_mut(placed)?;
+            entity.transform = transform;
+            entity.components = Components {
                 model: Some(id),
                 ..components
             };
@@ -1110,6 +1124,46 @@ mod tests {
         assert_eq!(editor.scene().entities.len(), 5);
         assert_eq!(editor.scene().entity(instance).unwrap().prefab, None);
         editor.apply(Command::RemovePrefab { prefab }).unwrap();
+    }
+
+    #[test]
+    fn positioned_import_is_atomic_and_round_trips_through_history() {
+        let mut editor = Editor::new(Project::blank()).unwrap();
+        let invalid = Transform {
+            position: [f32::NAN, 0., 0.],
+            ..Transform::default()
+        };
+        let initial_revision = editor.revision();
+        assert!(editor
+            .import_model_at(
+                "Broken".into(),
+                "YQ==".into(),
+                Components::default(),
+                invalid
+            )
+            .is_err());
+        assert_eq!(editor.revision(), initial_revision);
+        assert!(editor.project().assets.is_empty());
+
+        let transform = Transform {
+            position: [3.5, 0., -8.],
+            ..Transform::default()
+        };
+        editor
+            .import_model_at(
+                "Bench".into(),
+                "YQ==".into(),
+                Components::default(),
+                transform,
+            )
+            .unwrap();
+        let placed = editor.selected().unwrap();
+        assert_eq!(editor.scene().entity(placed).unwrap().transform, transform);
+        editor.undo();
+        assert!(editor.project().assets.is_empty());
+        assert!(editor.scene().entity(placed).is_none());
+        editor.redo();
+        assert_eq!(editor.scene().entity(placed).unwrap().transform, transform);
     }
 
     #[test]

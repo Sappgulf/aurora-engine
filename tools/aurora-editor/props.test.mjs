@@ -8,10 +8,12 @@ test("props have unique names, grounded parts and independent material edits",()
     const first = propTree(prop,[0,0,0]);
     const second = propTree(prop,[1,0,0]);
     // Project the local bounds onto world Y, including tilted and horizontal parts.
-    const bottom = Math.min(...first.children.map(({transform:t})=>{
+    const bottom = Math.min(...first.children.map(({transform:t,components})=>{
       assert.equal(t.rotation.length,3);
       const [x,y,z]=t.rotation.map(a=>a*Math.PI/180);
-      const [sx,sy,sz]=t.scale;
+      const [sx,scaleY,sz]=t.scale;
+      // The torus mesh tube has a 0.15-unit radius in viewport.rs.
+      const sy = scaleY * (components.mesh.shape==="torus" ? .3 : 1);
       const height = Math.abs(sx*(Math.cos(x)*Math.sin(z)+Math.sin(x)*Math.sin(y)*Math.cos(z)))
         + Math.abs(sy*(Math.cos(x)*Math.cos(z)-Math.sin(x)*Math.sin(y)*Math.sin(z)))
         + Math.abs(sz*Math.sin(x)*Math.cos(y));

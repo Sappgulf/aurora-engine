@@ -70,10 +70,9 @@ Enter to place the only matching result.
 - **Stylized** contains editable assemblies. Use the category menu to filter
   by setting or find sets.
 
-Workshop and Realistic models load from the installed library. The first
-placement imports the model at the origin and frames it. Move it with the
-transform tools. Further placements reuse identical embedded data and look
-for a free position near the view center. Each imported model is a single
+Workshop and Realistic models load from the installed library. First and
+repeat placements look for a free spot near the view center. Repeat
+placements share identical embedded data. Each imported model is a single
 object. Save and export include its mesh and textures. The project budget is
 27 MiB of encoded model and sound data, so use instances for repeated props.
 
@@ -90,6 +89,15 @@ One Undo removes the entire placement. The harbor lamp includes a point light.
 Scene placement uses the current view center on the Y = 0 plane. In a prefab
 the parts are grouped under its root in local space. Placement checks nearby
 object origins only. Inspect clearance around large meshes and uneven terrain.
+
+### Write in-game messages
+
+Use **Add object → Message zone** to create a one-time instruction that appears
+when the player walks through the volume. Edit the rule's **Text** field.
+On a trigger, use **Message** to tell the player what happened or what to
+do next. A goal that ends the game shows its message on the finish screen.
+Longer notifications stay on screen longer. Titles, messages and score
+readouts wrap and use a contrasting background in the player and exports.
 
 ### Inspect a character
 

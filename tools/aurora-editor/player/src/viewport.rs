@@ -1,7 +1,7 @@
 use aurora_engine::physics3d::cast_triangle;
 use aurora_engine::screen_space::{Billboard, BillboardLook};
 use aurora_engine::{
-    font::{layout_with_source, line_width_with, Align, Font, GlyphAtlas},
+    font::{layout_with_source, line_width_with, wrap_lines_with, Align, Font, GlyphAtlas},
     Color, Material3D, MaterialMaps, Mesh3D, Mesh3DHandle, MeshDraw3D, MeshVertex, Renderer,
     Sprite, Texture, TextureHandle,
 };
@@ -89,6 +89,24 @@ impl Lettering {
             .into();
         Some(Self { font, sizes })
     }
+}
+
+fn caption_layout<'a>(
+    font: &Font,
+    text: &'a str,
+    height: f32,
+    max_width: f32,
+    max_height: f32,
+) -> (Vec<&'a str>, f32, f32) {
+    let lines = wrap_lines_with(font, text.trim(), height, max_width);
+    let widest = lines
+        .iter()
+        .map(|line| line_width_with(font, line, height))
+        .fold(0.0, f32::max);
+    let scale = 1.0_f32
+        .min(max_width / widest.max(1.0))
+        .min(max_height / (lines.len().max(1) as f32 * height * 1.25));
+    (lines, height * scale, widest * scale)
 }
 
 impl Viewport {
@@ -230,7 +248,7 @@ impl Viewport {
         }
     }
 
-    /// Text on a dark plate, centred on `center` in screen pixels.
+    /// One line of text centred on `center` in screen pixels.
     pub fn draw_text(
         &self,
         renderer: &mut Renderer,
@@ -250,8 +268,8 @@ impl Viewport {
         let glyphs = layout_with_source(font, atlas, text, Vec2::ZERO, Align::Left, None);
         for (shift, color, z) in [
             (
-                Vec2::splat((height * 0.06).max(1.0)),
-                Color::rgba(0.0, 0.0, 0.0, color.a * 0.6),
+                Vec2::new(0.0, 1.0),
+                Color::rgba(0.0, 0.0, 0.0, color.a * 0.42),
                 20.5,
             ),
             (Vec2::ZERO, color, 21.0),
@@ -267,6 +285,48 @@ impl Viewport {
                 renderer.draw_sprite(*texture, sprite);
             }
         }
+    }
+
+    /// Centre wrapped text on a contrasting panel. Returns its bottom edge.
+    pub fn draw_caption(
+        &self,
+        renderer: &mut Renderer,
+        text: &str,
+        center: Vec2,
+        pixel: f32,
+        color: Color,
+    ) -> f32 {
+        let Some(Lettering { font, .. }) = &self.lettering else {
+            return center.y;
+        };
+        if text.trim().is_empty() {
+            return center.y;
+        }
+        let surface = renderer.camera.viewport();
+        let max_width = (surface.x * 0.86 - 26.0).clamp(1.0, 540.0);
+        let max_height = (surface.y * 0.23 - 16.0).max(1.0);
+        let (lines, height, width) = caption_layout(font, text, pixel * 9.0, max_width, max_height);
+        let step = height * 1.25;
+        let panel_height = step * lines.len() as f32 + 16.0;
+        let center = Vec2::new(center.x, center.y.max(panel_height * 0.5 + 4.0));
+        self.draw_rect(
+            renderer,
+            center,
+            Vec2::new(width + 26.0, panel_height),
+            Color::rgba(0.025, 0.043, 0.065, 0.88),
+            20.0,
+        );
+        let y = center.y - (lines.len() as f32 - 1.0) * step * 0.5;
+        for (index, line) in lines.into_iter().enumerate() {
+            self.draw_text(
+                renderer,
+                line,
+                Vec2::new(center.x, y + step * index as f32),
+                height / 9.0,
+                color,
+            );
+        }
+        center.y + panel_height * 0.5
     }
 
     /// Screen rectangle over everything else.
@@ -931,6 +991,47 @@ fn prism(sides: u32, top: f32) -> Mesh3D {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn cantarell_glyphs_share_a_baseline_with_room_for_descenders() {
+        use aurora_engine::font::GlyphSource;
+
+        let font = Font::from_bytes(include_bytes!("../cantarell.ttf").to_vec()).unwrap();
+        let atlas = GlyphAtlas::build(&font, 26);
+        let glyphs = layout_with_source(&font, &atlas, "Hep", Vec2::ZERO, Align::Left, None);
+        let baseline = -font.ascent(26.0);
+        assert!(glyphs[0].screen_pos.y > glyphs[1].screen_pos.y);
+        assert!((glyphs[0].screen_pos.y - glyphs[0].size.y - baseline).abs() <= 1.0);
+        assert!((glyphs[1].screen_pos.y - glyphs[1].size.y - baseline).abs() <= 1.0);
+        assert!(glyphs[2].screen_pos.y - glyphs[2].size.y < baseline - 1.0);
+        assert!(atlas
+            .pixels()
+            .chunks_exact(4)
+            .any(|pixel| pixel == [255, 255, 255, 0]));
+    }
+
+    #[test]
+    fn captions_wrap_words_and_fit_long_names_on_narrow_screens() {
+        let font = Font::from_bytes(include_bytes!("../cantarell.ttf").to_vec()).unwrap();
+        let (lines, _, width) = caption_layout(
+            &font,
+            "Reach the beacon before the signal goes dark.",
+            22.0,
+            174.0,
+            120.0,
+        );
+        assert!(lines.len() > 1);
+        assert_eq!(
+            lines.join(" "),
+            "Reach the beacon before the signal goes dark."
+        );
+        assert!(width <= 174.0);
+        let long_word = "W".repeat(80);
+        let (lines, height, width) = caption_layout(&font, &long_word, 22.0, 174.0, 90.0);
+        assert_eq!(lines, vec![long_word.as_str()]);
+        assert!(height < 22.0);
+        assert!(width <= 174.001);
+    }
+
     use super::*;
 
     #[test]

@@ -29,6 +29,9 @@ const sides = [-1,1];
 const lamp = box("Frosted glass",gold,[0,2.08,0],[.4,.55,.4],2);
 lamp.components.point_light = {color:[1,.68,.32], intensity:7, range:5};
 
+const beaconGlass = shaft("Beacon glass",gold,[0,2.75,0],[.52,.5,.52],[0,0,0],1.9);
+beaconGlass.components.point_light = {color:[1,.68,.28],intensity:9,range:6,shadows:false};
+
 export const props = [
   {name:"Harbor lamp", category:"Lighting", parts:[
     box("Foot",steel,[0,.09,0],[.52,.18,.52]),
@@ -316,6 +319,45 @@ export const props = [
       }),
     ]),
   ]},
+  {name:"Pier beacon", category:"Lighting", parts:[
+    taper("Stone footing",slate,[0,.2,0],[1.68,.4,1.68]),
+    taper("Lighthouse tower",cream,[0,1.36,0],[1.28,1.97,1.28]),
+    ...[.86,1.65].map((y,i)=>shaft("Paint band",red,[0,y,0],[1.16-i*.23,.18,1.16-i*.23])),
+    box("Door",navy,[0,.73,.616],[.34,.7,.11]),
+    shaft("Gallery",steel,[0,2.43,0],[1.22,.16,1.22]),
+    ...Array.from({length:8},(_,i)=>shaft("Post",steel,
+      [.54*Math.sin(i*Math.PI/4),2.62,.54*Math.cos(i*Math.PI/4)],[.068,.32,.068])),
+    sculpt("torus","Gallery handrail",steel,[0,2.79,0],[1.19,.28,1.19]),
+    beaconGlass,
+    sculpt("cone","Copper hood",brass,[0,3.18,0],[.91,.54,.91]),
+    round("Finial",steel,[0,3.48,0],[.12,.15,.12]),
+  ]},
+  {name:"Bell buoy", category:"Industrial", parts:[
+    taper("Float",red,[0,.24,0],[1.58,.48,1.58],[180,0,0]),
+    shaft("Deck",cream,[0,.5,0],[1.42,.13,1.42]),
+    shaft("Bell",brass,[0,1.11,0],[.39,.39,.39]),
+    ...sides.map(x=>shaft("Frame",red,[x*.31,1.02,0],[.105,1.03,.105],[0,0,x*21])),
+    shaft("Bell yoke",steel,[0,1.41,0],[.097,.61,.097],[0,0,90]),
+    round("Clapper",ink,[0,.88,0],[.12,.13,.12]),
+    sculpt("torus","Eye",steel,[0,1.64,0],[.26,.22,.26],[90,0,0]),
+  ]},
+  {name:"Rope basket", category:"Industrial", parts:[
+    shaft("Basket",wood,[0,.24,0],[.94,.48,.85]),
+    ...[.09,.39,.49].map(y=>sculpt("torus","Willow rim",brass,[0,y,0],[1,.27,.92])),
+    ...[.45,.54,.63].map((y,i)=>sculpt("torus","Hemp coil",cream,[0,y,0],[.78-i*.1,.34,.73-i*.08])),
+    sculpt("torus","Handle",wood,[.28,.54,.06],[.33,.27,.33],[81,0,-18]),
+    sculpt("torus","Handle",wood,[-.28,.54,.06],[.33,.27,.33],[81,0,18]),
+  ]},
+  {name:"Harbor cart", category:"Industrial", parts:[
+    ...sides.map(z=>shaft("Tire",ink,[.37,.3,z*.49],[.6,.15,.6],[90,0,0])),
+    ...sides.map(z=>shaft("Hub",brass,[.37,.3,z*.56],[.35,.056,.35],[90,0,0])),
+    ...sides.map(z=>box("Shaft",wood,[-.36,.38,z*.42],[2.31,.12,.095])),
+    box("Foot",steel,[-.85,.22,0],[.17,.44,.43]),
+    box("Bed",navy,[.21,.56,0],[1.25,.28,.86]),
+    ...sides.map(z=>box("Side slat",wood,[.21,.74,z*.39],[1.27,.12,.08])),
+    ...sides.map(x=>box("End slat",wood,[.21+x*.58,.74,0],[.088,.12,.79])),
+    ...[.07,.42].map(x=>taper("Cargo sack",cream,[x,.84,0],[.34,.42,.42],[180,0,0])),
+  ]},
 ];
 
 // Keep set members as editable subgroups. Flatten translations only for the
@@ -331,6 +373,8 @@ function kit(name, layout) {
 }
 
 export const kits = [
+  kit("Harbor lookout", [["Pier beacon",0,-2],["Harbor cart",-2,.1],["Bell buoy",2,-.15],
+    ["Rope basket",1.2,1.65],["Dock fence",-1.2,-2.15]]),
   kit("Clock square", [["Courtyard fountain",0,.4],["Tile-roof kiosk",-2.1,-1.9],["Street clock",2,-1.5],
     ["Flower cart",2.1,1.45],["Park bench",-2.1,1.4]]),
   kit("Night market", [["Market stall",0,-1],["Harbor lamp",-1.9,-.5],["Cedar planter",1.95,-.8],
@@ -402,6 +446,10 @@ export const workshop = [
   ["Pressure gauge","pressure-gauge","dial brass meter industrial"],
   ["Handwheel valve","handwheel-valve","water valve plumbing industrial"],
   ["Inspection mirror","inspection-mirror","optics lens reflector brass"],
+  ["Harbor capstan","harbor-capstan","marine dock mooring winch"],
+  ["Deck vent","deck-vent","marine ship ventilation cowl"],
+  ["Signal float","signal-float","marine buoy marker fishing"],
+
 ].map(([name,file,tags])=>({name,file,tags,folder:"workshop"}));
 
 export const previewPath = prop=>prop.file ? prop.folder+"/"+prop.file : "stylized/"+prop.name.toLowerCase().replaceAll(" ","-");

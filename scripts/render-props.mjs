@@ -32,6 +32,7 @@ try {
         "signal-lantern":[.355,.16,22], "station-clock":[.25,.11,17], "camp-kettle":[.32,.10,23],
         "ribbon-mic":[.322,.14,27], "kiln-vase":[.37,.155,29], "cable-reel":[.367,.11,28],
         "pressure-gauge":[.202,.086,13], "handwheel-valve":[.192,.078,28], "inspection-mirror":[.177,.008,24],
+        "harbor-capstan":[.39,.152,24], "deck-vent":[.37,.149,26], "signal-float":[.32,.134,20],
         Barrel_01:[1,.43,30], Camera_01:[.32,.023,20], boulder_01:[2,.39,35],
         food_apple_01:[.105,.045,30], mid_century_lounge_chair:[1.56,.53,32],
         portable_generator:[1,.28,32], tree_stump_01:[1.67,.12,28], wooden_crate_01:[.83,.16,28],

@@ -49,7 +49,10 @@ function ActionFields({ value, change, disabled, objects, scenes }) {
   const target = (own = true) => <ObjectSelect name="Object" own={own} value={value.target} objects={objects} disabled={disabled}
     change={(next) => change(next ? { ...value, target: next } : without(value, "target"))} />;
   switch (value.action) {
-    case "message": return text("text", "Text");
+    case "message": return <>
+      {text("text", "Text")}
+      <p className="hint">{Array.from(value.text ?? "").length}/80 characters</p>
+    </>;
     case "set": case "add": return <>{text("variable", "Variable")}{number("value", value.action === "set" ? "Value" : "Amount")}</>;
     case "signal": return text("name", "Signal");
     case "show": case "hide": return target();
@@ -164,6 +167,9 @@ export function ComponentFields({ animation, type, value, change, disabled, scen
       {value.action === "launch" && number("height", "Launch height (m)", .1, 100, .5)}
       {value.action === "goal" && <SceneSelect value={value} change={change} scenes={scenes} disabled={disabled} />}
       <Field name="Message" value={value.message ?? ""} maxLength={80} optional change={(message) => change({ ...value, message })} disabled={disabled} />
+      <p className="hint">{value.action === "goal" && !value.scene
+        ? "Shown on the finish screen. Leave empty for the default."
+        : "Shown during play when the trigger fires."} {Array.from(value.message ?? "").length}/80 characters.</p>
     </>;
     case "particles": return <>
       {choice("look", "Look", { glow: "Glowing points", fire: "Flames", smoke: "Smoke" }, "glow")}
