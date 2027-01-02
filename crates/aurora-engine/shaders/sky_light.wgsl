@@ -31,6 +31,8 @@ struct Scene {
     // x = shadow cascades, y = half-extent of the first, z = noise frame
     cascades: vec4<f32>,
     point_lights: array<PointLight, 16>,
+    // Position and width, then horizontal direction and strength.
+    water_impacts: array<mat2x4<f32>, 8>,
 }
 
 @group(0) @binding(0)

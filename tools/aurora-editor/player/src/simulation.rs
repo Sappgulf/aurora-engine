@@ -1,7 +1,7 @@
 //! Play-mode physics and gameplay, built from a scene's authored objects.
 //! It never edits the document: stopping Play simply drops the simulation.
 mod rules;
-mod waterfall;
+pub(crate) mod waterfall;
 
 use aurora_project::{
     BodyKind, Character, Evaluated, Id, PlayerView, Shape as MeshShape, SoundKind, Surface,
@@ -812,7 +812,7 @@ impl Simulation {
             .waterfall_parts
             .iter()
             .filter(|at| !self.hidden.contains(at))
-            .filter_map(|&at| waterfall::Waterfall::new(parts[at].matrix))
+            .filter_map(|&at| waterfall::Waterfall::from_part(&parts[at]))
             .collect();
         if !water.is_empty() || !falls.is_empty() {
             for actor in &self.actors {

@@ -1309,6 +1309,21 @@ impl Game for Player {
         self.animations.stats = Default::default();
         ctx.renderer.set_point_lights3d(&lights);
         ctx.renderer.set_wind_time(self.time);
+        let mut falls: Vec<_> = evaluated
+            .iter()
+            .filter_map(simulation::waterfall::Waterfall::from_part)
+            .collect();
+        falls.sort_unstable_by(|a, b| {
+            a.foot
+                .distance_squared(camera.position)
+                .total_cmp(&b.foot.distance_squared(camera.position))
+        });
+        falls.truncate(aurora_engine::MAX_WATER_IMPACTS);
+        ctx.renderer.set_water_impacts(
+            falls
+                .iter()
+                .map(|fall| (fall.foot, fall.width, fall.outflow, fall.strength)),
+        );
         apply_environment(ctx.renderer, scene.environment);
 
         let animation_step = if self.play.stage == Stage::Running {
@@ -1395,6 +1410,11 @@ impl Game for Player {
         // Still scenes show a settled moment instead of an empty emitter.
         let seconds = if self.time > 0.0 { self.time } else { 60.0 };
         let mut budget = MAX_SCENE_PARTICLES;
+        for fall in &falls {
+            budget -= self
+                .viewport
+                .draw_splash(ctx.renderer, fall, seconds, budget);
+        }
         for part in &evaluated {
             if let Some(particles) = part.item.components.particles {
                 budget -= self.viewport.draw_particles(

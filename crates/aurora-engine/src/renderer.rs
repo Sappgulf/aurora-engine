@@ -415,6 +415,9 @@ impl Default for Scene3DState {
 }
 
 #[cfg(feature = "3d")]
+pub const MAX_WATER_IMPACTS: usize = 8;
+
+#[cfg(feature = "3d")]
 #[repr(C)]
 #[derive(Clone, Copy, bytemuck::Pod, bytemuck::Zeroable)]
 struct Scene3DUniform {
@@ -435,6 +438,7 @@ struct Scene3DUniform {
     // x = cascade count, y = half-extent of the first, z = noise frame
     cascades: [f32; 4],
     point_lights: [PointLight3DUniform; MAX_POINT_LIGHTS_3D],
+    water_impacts: [[[f32; 4]; 2]; MAX_WATER_IMPACTS],
 }
 
 #[cfg(feature = "3d")]
@@ -768,6 +772,8 @@ pub struct Renderer {
     cinematic: bool,
     #[cfg(feature = "3d")]
     wind_time: f32,
+    #[cfg(feature = "3d")]
+    water_impacts: [[[f32; 4]; 2]; MAX_WATER_IMPACTS],
     #[cfg(feature = "3d")]
     settling: u32,
     /// What the previous 3D frame showed.
@@ -2042,6 +2048,8 @@ impl Renderer {
             #[cfg(feature = "3d")]
             wind_time: 0.0,
             #[cfg(feature = "3d")]
+            water_impacts: Default::default(),
+            #[cfg(feature = "3d")]
             settling: 0,
             #[cfg(feature = "3d")]
             last_shown: None,
@@ -2300,6 +2308,20 @@ impl Renderer {
     #[cfg(feature = "3d")]
     pub fn set_wind_time(&mut self, seconds: f32) {
         self.wind_time = seconds;
+    }
+
+    /// Nearby waterfall impacts, as (position, width, downstream direction, strength).
+    #[cfg(feature = "3d")]
+    pub fn set_water_impacts(&mut self, impacts: impl IntoIterator<Item = (Vec3, f32, Vec3, f32)>) {
+        self.water_impacts = Default::default();
+        for (slot, (position, width, downstream, strength)) in
+            self.water_impacts.iter_mut().zip(impacts)
+        {
+            *slot = [
+                position.extend(width).to_array(),
+                [downstream.x, downstream.z, strength, 0.0],
+            ];
+        }
     }
 
     /// Whether more frames would still improve an unchanged picture.
@@ -3080,6 +3102,7 @@ impl Renderer {
                 ],
                 fog: self.fog,
                 point_lights: self.point_lights3d.0,
+                water_impacts: self.water_impacts,
             };
             self.queue.write_buffer(
                 &self.mesh3d_scene_buffer,

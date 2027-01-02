@@ -129,10 +129,17 @@ export function ComponentFields({ animation, type, value, change, disabled, scen
   switch (type) {
     case "mesh": return <>
       {choice("shape", "Shape", shapeNames)}{choice("surface", "Surface", surfaceNames, "plain")}{color("Base color")}
-      {number("roughness", "Roughness", .04, 1, .01)}{number("metallic", "Metallic", 0, 1, .01)}{number("emission", "Emission", 0, 8, .1)}
+      {number("roughness", "Roughness", .04, 1, .01)}
+      {!["water","river","waterfall"].includes(value.surface) && number("metallic", "Metallic", 0, 1, .01)}
+      {number("emission", "Emission", 0, 8, .1)}
       {value.surface==="water" && <p className="hint">A level plane supports swimming and floats dynamic props. Tilted planes and other shapes use the look only.</p>}
       {value.surface==="river" && <p className="hint">A level plane carries swimmers and props toward local −Z. Rotate around Y to turn the current.</p>}
-      {value.surface==="waterfall" && <p className="hint">Tilt the sheet down along local −Z to push players and dynamic bodies. A level pool at its foot lets swimmers and floating props feel the outflow.</p>}
+      {value.surface==="waterfall" && value.shape==="plane" && <>
+        <Field type="number" name="Waterfall strength (%)" min={0} max={300} step={5}
+          value={Math.round((value.waterfall_strength ?? 1) * 100)} disabled={disabled}
+          change={percent=>change({...value,waterfall_strength:percent / 100})} />
+        <p className="hint">100% is standard flow. 0% turns off the push and impact effects. Tilt local −Z downhill and add level water at the foot for a plunge pool.</p>
+      </>}
     </>;
     case "rules": return <>
       {value.map((rule, at) => <Rule key={at} rule={rule} index={at} objects={objects} scenes={scenes} disabled={disabled}

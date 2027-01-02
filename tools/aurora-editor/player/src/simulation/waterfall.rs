@@ -1,13 +1,15 @@
 //! Local momentum transfer from an authored falling sheet and its splash.
 use glam::{Mat4, Vec3};
 
-pub(super) struct Waterfall {
+pub(crate) struct Waterfall {
     inverse: Mat4,
     center: Vec3,
     normal: Vec3,
     downhill: Vec3,
-    foot: Vec3,
-    outflow: Vec3,
+    pub(crate) foot: Vec3,
+    pub(crate) outflow: Vec3,
+    pub(crate) width: f32,
+    pub(crate) strength: f32,
     radius: f32,
     thickness: f32,
 }
@@ -18,12 +20,22 @@ fn fade(t: f32) -> f32 {
 }
 
 impl Waterfall {
-    pub(super) fn new(matrix: Mat4) -> Option<Self> {
+    pub(crate) fn from_part(part: &aurora_project::Evaluated<'_>) -> Option<Self> {
+        let mesh = part.item.components.mesh?;
+        if mesh.surface != aurora_project::Surface::Waterfall
+            || mesh.shape != aurora_project::Shape::Plane
+        {
+            return None;
+        }
+        Self::new(part.matrix, mesh.waterfall_strength)
+    }
+
+    fn new(matrix: Mat4, strength: f32) -> Option<Self> {
         let inverse = matrix.inverse();
         let width = matrix.x_axis.truncate();
         let downhill = -matrix.z_axis.truncate().normalize_or_zero();
         let normal = width.cross(downhill).normalize_or_zero();
-        if !inverse.is_finite() || downhill.y >= -0.22 || normal == Vec3::ZERO {
+        if strength <= 0.0 || !inverse.is_finite() || downhill.y >= -0.22 || normal == Vec3::ZERO {
             return None;
         }
         let horizontal = downhill.with_y(0.0);
@@ -39,6 +51,8 @@ impl Waterfall {
             downhill,
             foot: matrix.transform_point3(Vec3::new(0.0, 0.0, -0.5)),
             outflow,
+            width: width.length(),
+            strength,
             radius: (width.length() * 0.78).clamp(0.8, 8.0),
             thickness: (width.length() * 0.22).clamp(0.34, 1.65),
         })
@@ -61,7 +75,7 @@ impl Waterfall {
             let outward = (self.outflow + radial / self.radius * 1.25).normalize_or_zero();
             force += (outward * 10.0 - Vec3::Y * 5.0) * reach * depth;
         }
-        force.clamp_length_max(20.0)
+        force.clamp_length_max(20.0) * self.strength
     }
 }
 
@@ -83,7 +97,7 @@ mod tests {
         let rotation = Quat::from_rotation_y(0.7) * Quat::from_rotation_x(-1.15);
         let matrix =
             Mat4::from_scale_rotation_translation(Vec3::new(4., 1., 8.), rotation, Vec3::Y * 3.);
-        let falls = [Waterfall::new(matrix).unwrap()];
+        let falls = [Waterfall::new(matrix, 1.0).unwrap()];
         let center = matrix.w_axis.truncate();
         assert!(acceleration(&falls, center, false).y < -10.0);
         let bank = matrix.transform_point3(Vec3::new(0.7, 0.0, 0.0));
@@ -93,6 +107,11 @@ mod tests {
         let plume = acceleration(&falls, pool, true);
         assert!(plume.dot(falls[0].outflow) > 3.0);
         assert!(acceleration(&falls, pool, false).length() < plume.length() * 0.5);
-        assert!(Waterfall::new(Mat4::IDENTITY).is_none());
+        assert!(Waterfall::new(Mat4::IDENTITY, 1.0).is_none());
+        assert!(Waterfall::new(matrix, 0.0).is_none());
+        let strong = Waterfall::new(matrix, 2.25).unwrap();
+        assert!(strong
+            .acceleration(pool, true)
+            .abs_diff_eq(plume * 2.25, 1e-4));
     }
 }

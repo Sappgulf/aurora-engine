@@ -439,6 +439,28 @@ export const props = [
       ...sides.map(s=>shaft("Reflective collar",cream,[x+s*.184,.175,0],[.35,.052,.35],[0,0,90])),
     ]),
   ]},
+  {name:"Sluice gate", category:"Industrial", parts:[
+    ...sides.flatMap(x=>[
+      box("Foot",slate,[x*.89,.1,0],[.5,.2,.62]),
+      box("Guide post",steel,[x*.89,1.38,0],[.22,2.6,.23]),
+      box("Gate track",brass,[x*.775,1.03,.045],[.067,1.6,.11]),
+    ]),
+    box("Gate panel",dark,[0,.84,0],[1.56,1.27,.13]),
+    ...[.36,.81,1.28].map(y=>box("Stiffener",steel,[0,y,.085],[1.57,.09,.075])),
+    box("Headstock",steel,[0,2.6,0],[2.02,.19,.32]),
+    shaft("Lift screw",brass,[0,2.12,0],[.09,1.65,.09]),
+    sculpt("torus","Handwheel",red,[0,2.98,0],[.57,.22,.57]),
+    box("Wheel spoke",red,[0,2.98,0],[.49,.05,.062]),
+    box("Wheel spoke",red,[0,2.98,0],[.062,.05,.49]),
+  ]},
+  {name:"Riprap bank", category:"Nature", parts:[
+    ...[
+      [-1.17,.04,.88,.47,.64,0],[-.36,-.19,1.05,.68,.75,29],[.57,.16,1.0,.57,.76,-24],
+      [1.34,-.09,.86,.39,.62,45],[-.91,.46,.64,.3,.53,57],[.13,.44,.72,.44,.49,-36],
+      [1.01,.39,.58,.31,.51,12],
+    ].map(([x,z,sx,sy,sz,yaw],i)=>taper("Armor stone",i%3===0?steel:slate,
+      [x,sy/2,z],[sx,sy,sz],[0,yaw,0])),
+  ]},
 ];
 
 // Keep set members as editable subgroups. Flatten translations only for the
@@ -454,6 +476,8 @@ function kit(name, layout) {
 }
 
 export const kits = [
+  kit("Spillway works", [["Sluice gate",0,-.67],["Riprap bank",-.45,1.25],
+    ["Stream gauge",1.81,.42],["Work light",-1.93,-.72]]),
   kit("Falls station", [["Rescue ladder",-.8,-.8],["Foam boom",.2,1.15],
     ["Stream gauge",2.08,.12],["Harbor lamp",-2.02,-.3]]),
   kit("Creek crossing", [["Creek footbridge",0,0],["Stream gauge",1.8,3.6],
@@ -541,6 +565,8 @@ export const workshop = [
   ["Amber dropper","amber-dropper","bottle glass laboratory science"],
   ["Rescue ring","rescue-ring","water safety lifebuoy marine foam"],
   ["Sampling canister","sampling-canister","water field test steel laboratory"],
+  ["Intake strainer","intake-strainer","water pipe pump screen plumbing"],
+  ["Mooring bollard","mooring-bollard","marine dock pier iron cleat"],
 
 ].map(([name,file,tags])=>({name,file,tags,folder:"workshop"}));
 

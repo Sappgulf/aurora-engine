@@ -955,12 +955,12 @@ test("prop library places a grouped light, restores it on redo and preserves the
   await page.getByRole("button",{name:"Assets",exact:true}).click();
   await page.getByRole("button",{name:/Prop library/}).click();
   const library = page.getByRole("dialog",{name:"Prop library"});
-  await expect(library.getByRole("button",{name:/^Place /})).toHaveCount(49);
+  await expect(library.getByRole("button",{name:/^Place /})).toHaveCount(52);
   const namesFit = await library.locator(".prop-grid button").evaluateAll(buttons=>
     buttons.every(button=>button.scrollHeight <= button.clientHeight+1));
   expect(namesFit).toBe(true);
   await library.getByLabel("Prop category").selectOption("Sets");
-  await expect(library.getByRole("button",{name:/^Place /})).toHaveCount(9);
+  await expect(library.getByRole("button",{name:/^Place /})).toHaveCount(10);
   await library.getByLabel("Search props").fill("no such prop");
   await library.getByRole("button",{name:"Clear search and filters"}).click();
   await library.getByLabel("Search props").fill("harbor");
@@ -1051,7 +1051,7 @@ test("Workshop handles missing models and loads original props on a phone", asyn
   await page.setViewportSize({width:390,height:844});
   const library=page.getByRole("dialog",{name:"Prop library"});
   await library.getByRole("button",{name:"Workshop"}).click();
-  await expect(library.locator("img")).toHaveCount(17);
+  await expect(library.locator("img")).toHaveCount(19);
   await expect.poll(()=>library.locator("img").evaluateAll(images=>images.every(img=>img.naturalWidth>0))).toBe(true);
   expect(await library.evaluate(d=>d.scrollWidth<=d.clientWidth)).toBe(true);
   const before=(await readState(page)).revision;
@@ -1242,7 +1242,7 @@ test("terrain starters are editable and lake water supports play without editing
   expect(await readProject(page)).toEqual(pond);
 });
 
-test("river and waterfall starters place editable water, spray, and terrain in one undo step",async ({page})=>{
+test("river and waterfall starters place editable sheets, pools, and terrain in one undo step",async ({page})=>{
   await ready(page);
   const before=await readProject(page);
   const add=async name=>{
@@ -1261,9 +1261,8 @@ test("river and waterfall starters place editable water, spray, and terrain in o
   await undo();
   const falls=await add("Waterfall");
   expect(falls.children.map(e=>e.components.mesh?.surface).filter(Boolean)).toEqual(["waterfall","water"]);
-  expect(falls.children.filter(e=>e.components.particles)).toHaveLength(3);
   await undo();
-  for(const name of ["Willow river","Cascade gorge","Coastal dunes","Granite tarn","Flooded quarry"]){
+  for(const name of ["Willow river","Cascade gorge","Coastal dunes","Granite tarn","Flooded quarry","Salt marsh","Limestone terraces"]){
     const {parent,children}=await add(name);
     expect(parent.components.terrain.resolution).toBe(129);
     expect(children.length).toBeGreaterThan(0);
@@ -1271,7 +1270,7 @@ test("river and waterfall starters place editable water, spray, and terrain in o
   }
 });
 
-test("waterfall outflow moves a swimming player and shows the play hint",async ({page})=>{
+test("waterfall strength is undoable and controls swimmer outflow",async ({page},info)=>{
   await ready(page);
   const entity=(id,name,position,scale,components,rotation=[0,0,0])=>({id,name,
     transform:{position,rotation,scale},components});
@@ -1293,4 +1292,42 @@ test("waterfall outflow moves a swimming player and shows the play hint",async (
   await expect(page.locator(".viewport-hint")).toContainText("Strong flow");
   await expect.poll(async ()=>(await readState(page)).play?.player.position[2]).toBeLessThan(-1.5);
   await expect(page.locator(".viewport-hint")).toContainText("WASD swim");
+  await page.getByRole("button",{name:"Stop",exact:true}).click();
+  await page.locator(".tree").getByRole("button",{name:"Falling sheet",exact:true}).click();
+  const strength=page.getByLabel("Waterfall strength (%)",{exact:true});
+  await expect(strength).toHaveValue("100");
+  await strength.fill("180");
+  await strength.press("Enter");
+  const savedStrength=async ()=>(await readProject(page)).scenes[0].entities
+    .find(item=>item.name==="Falling sheet").components.mesh.waterfall_strength;
+  await expect.poll(savedStrength).toBeCloseTo(1.8);
+  await page.getByRole("button",{name:"Undo",exact:true}).click();
+  await expect(strength).toHaveValue("100");
+  await page.getByRole("button",{name:"Redo",exact:true}).click();
+  await expect(strength).toHaveValue("180");
+  await strength.fill("301");
+  await strength.press("Enter");
+  await expect(strength).toHaveValue("180");
+  await strength.fill("0");
+  await strength.press("Enter");
+  await expect.poll(savedStrength).toBe(0);
+  const download=page.waitForEvent("download");
+  await page.locator(".toolbar").getByRole("button",{name:sample.name,exact:true}).click();
+  await page.getByRole("button",{name:"Save project"}).click();
+  const saved=info.outputPath("fall-disabled.aurora.json");
+  await (await download).saveAs(saved);
+  const reopened=JSON.parse(await readFile(saved,"utf8"));
+  expect(reopened.scenes[0].entities.find(item=>item.name==="Falling sheet").components.mesh.waterfall_strength).toBe(0);
+  await page.getByLabel("Open Aurora project file").setInputFiles({
+    name:"reopened.aurora.json",mimeType:"application/json",
+    buffer:Buffer.from(JSON.stringify({...reopened,name:"Saved plunge pool"})),
+  });
+  await expect.poll(async ()=>(await readProject(page)).name).toBe("Saved plunge pool");
+  await expect.poll(savedStrength).toBe(0);
+  await page.getByRole("button",{name:"Play",exact:true}).click();
+  await expect.poll(async ()=>(await readState(page)).play?.seconds).toBeGreaterThan(1.2);
+  const still=(await readState(page)).play;
+  expect(still.swimming).toBe(true);
+  expect(still.in_waterfall).toBe(false);
+  expect(still.player.position[2]).toBeCloseTo(-.9,1);
 });

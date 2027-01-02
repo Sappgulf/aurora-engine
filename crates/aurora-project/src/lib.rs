@@ -269,6 +269,20 @@ pub struct Mesh {
     pub emission: f32,
     #[serde(default, skip_serializing_if = "Surface::is_plain")]
     pub surface: Surface,
+    /// Multiplier for waterfall forces and impact effects.
+    #[serde(
+        default = "normal_waterfall_strength",
+        skip_serializing_if = "is_normal_waterfall_strength"
+    )]
+    pub waterfall_strength: f32,
+}
+
+fn normal_waterfall_strength() -> f32 {
+    1.0
+}
+
+fn is_normal_waterfall_strength(strength: &f32) -> bool {
+    *strength == normal_waterfall_strength()
 }
 
 /// Built-in material detail, sized in world units so it never stretches.
@@ -318,6 +332,7 @@ impl Default for Mesh {
             metallic: 0.1,
             emission: 0.0,
             surface: Surface::Plain,
+            waterfall_strength: normal_waterfall_strength(),
         }
     }
 }
@@ -1029,6 +1044,12 @@ fn validate_components(components: &Components) -> Result<(), String> {
     });
     if invalid_mesh {
         return Err("Mesh material is out of range".to_owned());
+    }
+    if components
+        .mesh
+        .is_some_and(|mesh| !(0.0..=3.0).contains(&mesh.waterfall_strength))
+    {
+        return Err("Waterfall strength must be 0–300%".to_owned());
     }
     if components
         .light

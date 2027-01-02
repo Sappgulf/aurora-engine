@@ -389,6 +389,66 @@ fn specular_share(f0: vec3<f32>, roughness: f32, n_dot_v: f32) -> vec3<f32> {
     return f0 * scale.x + scale.y;
 }
 
+struct WaterDetail {
+    slope: vec2<f32>,
+    foam: f32,
+    shade: f32,
+}
+
+fn water_wave(p: vec2<f32>, k: vec2<f32>, phase: f32, amplitude: f32) -> vec2<f32> {
+    let crest = dot(p, k) + phase;
+    return k * amplitude * cos(crest + 0.24 * sin(crest));
+}
+
+fn water_surface(p: vec2<f32>, world: vec3<f32>, t: f32, footprint: f32, river: bool) -> WaterDetail {
+    let coarse = 1.0 - smoothstep(0.23, 0.85, footprint);
+    let fine = 1.0 - smoothstep(0.038, 0.19, footprint);
+    let crosswind = sin(p.y * 0.51 + p.x * 0.31 + t * 0.56);
+    let warp = p + vec2<f32>(crosswind, cos(p.x * 0.59 - t * 0.38)) * 0.43;
+    var slope = water_wave(warp, vec2<f32>(1.8, 0.89), t * 1.5, 0.023) * coarse
+              + water_wave(p, vec2<f32>(-1.01, 2.45), -t * 1.73, 0.016) * coarse
+              + water_wave(warp, vec2<f32>(4.3, 6.6), t * 2.38, 0.0074) * fine
+              + water_wave(warp, vec2<f32>(-8.7, 3.8), -t * 3.31, 0.0041) * fine;
+    let shade = 0.94 + 0.09 * crosswind;
+    var foam = 0.0;
+    if river {
+        let stream = warp * vec2<f32>(1.8, 0.58);
+        let patches = value_noise(stream);
+        let threads = value_noise(stream * 2.9 + vec2<f32>(1.7, t * 0.26));
+        foam = smoothstep(0.58, 0.84, patches * 0.65 + threads * 0.35) * 0.47 * coarse;
+    }
+
+    for (var i = 0u; i < 8u; i += 1u) {
+        let impact = scene.water_impacts[i];
+        let width = impact[0].w;
+        if width <= 0.0 { break; }
+        let delta = world - impact[0].xyz;
+        let reach = clamp(width * 0.96, 0.9, 8.0);
+        if abs(delta.y) > 0.8 || dot(delta.xz, delta.xz) > reach * reach * 4.0 { continue; }
+        let stream = impact[1].xy;
+        let strength = impact[1].z;
+        let down = dot(delta.xz, stream);
+        let cross = dot(delta.xz, vec2<f32>(-stream.y, stream.x));
+        // A line of falling water creates an elongated impact rather than a point.
+        let radial = vec2<f32>(cross * 0.64, down - min(width * 0.15, 0.7));
+        let radius = length(radial);
+        let near = 1.0 - smoothstep(reach * 0.13, reach, radius);
+        let level = 1.0 - smoothstep(0.25, 0.8, abs(delta.y));
+        if near <= 0.0 { continue; }
+        let washed = vec2<f32>(cross * 1.15, down - t * (0.55 + 0.7 * sqrt(strength)));
+        let broken = value_noise(washed * 1.65 + 2.0);
+        let lace = value_noise(washed * 5.1 + broken * 2.0);
+        let edge = smoothstep(0.40, 0.78, broken * 0.58 + lace * 0.42);
+        let phase = radius * 6.6 - t * (3.4 + sqrt(strength) * 2.6) + broken * 1.1;
+        let ring = pow(0.5 + 0.5 * sin(phase), 5.0);
+        let impact_weight = near * level * min(strength, 1.4);
+        foam = max(foam, clamp(impact_weight * (0.25 + 0.66 * edge + 0.20 * ring) * coarse, 0.0, 0.95));
+        let direction = (delta.xz - stream * min(width * 0.15, 0.7)) / max(length(delta.xz), 0.35);
+        slope += direction * clamp(cos(phase) * impact_weight * coarse * 0.10, -0.13, 0.13);
+    }
+    return WaterDetail(slope, foam, shade);
+}
+
 @fragment
 fn fs_main(in: VertexOutput) -> FragmentOutput {
     let texel_normal = textureSample(normal_map, base_color_sampler, in.uv).xyz;
@@ -413,36 +473,39 @@ fn fs_main(in: VertexOutput) -> FragmentOutput {
         n = detail.normal;
     }
     var foam = 0.0;
+    let footprint = max(length(dp1), length(dp2));
+    let seconds = scene.camera_pos.w;
     if kind == 10 || kind == 11 {
-        let t = scene.camera_pos.w;
-        let p = select(in.world_pos.xz, in.local_pos.xz + vec2<f32>(0.0, t * 1.65), kind == 11);
-        let a = dot(p, vec2<f32>(2.4, 1.1)) + t * 1.65;
-        let b = dot(p, vec2<f32>(-0.9, 3.2)) - t * 1.3;
-        let c = dot(p, vec2<f32>(7.5, -2.8)) + t * 2.05;
-        let slope = cos(a) * vec2<f32>(0.087, 0.039)
-                  + cos(b) * vec2<f32>(-0.024, 0.089)
-                  + cos(c) * vec2<f32>(0.021, -0.009);
-        let footprint = max(length(dp1), length(dp2));
-        let near = 1.0 - smoothstep(0.18, 1.2, footprint);
-        n = normalize(n - vec3<f32>(slope.x, 0.0, slope.y) * near);
-        detail.brightness = 0.89 + 0.14 * (sin(a + 0.42 * sin(b)) * 0.5 + 0.5) * near;
-        detail.roughness = -0.09 + 0.10 * (1.0 - near);
-        if kind == 11 {
-            let run = value_noise(p * vec2<f32>(2.2, 0.42));
-            foam = smoothstep(0.65, 0.88, run) * near * 0.43;
-        }
+        let river = kind == 11;
+        let p = select(in.world_pos.xz, in.local_pos.xz, river);
+        let flow = select(p, p + vec2<f32>(0.0, seconds * 1.8), river);
+        let water = water_surface(flow, in.world_pos, seconds, footprint, river);
+        let across = select(vec3<f32>(1.0, 0.0, 0.0), normalize(object.model[0].xyz), river);
+        let along = select(vec3<f32>(0.0, 0.0, 1.0), normalize(object.model[2].xyz), river);
+        n = normalize(n - across * water.slope.x - along * water.slope.y);
+        foam = water.foam;
+        detail.brightness = water.shade;
+        detail.roughness = 0.02 + 0.32 * foam + 0.09 * smoothstep(0.06, 0.45, footprint);
     }
     if kind == 12 {
-        // The sheet is authored with its local -Z pointing down the fall.
-        let flow = in.local_pos.xz + vec2<f32>(0.0, scene.camera_pos.w * 5.7);
-        let strata = value_noise(flow * vec2<f32>(6.4, 0.39));
-        let ribbons = value_noise(flow * vec2<f32>(15.0, 0.86));
-        let footprint = max(length(dp1), length(dp2));
-        let near = 1.0 - smoothstep(0.13, 1.0, footprint);
-        foam = 0.32 + near * smoothstep(0.32, 0.8, strata * 0.76 + ribbons * 0.24) * 0.65;
-        detail.brightness = 0.89 + 0.25 * strata;
+        // Vertical ribbons stretch as the water accelerates down local -Z.
+        let fall = 1.0 - in.uv.y;
+        let flow = vec2<f32>(in.local_pos.x, in.local_pos.z * (1.0 + 0.36 * fall) + seconds * 5.4);
+        let churn = value_noise(flow * vec2<f32>(4.9, 0.58));
+        let strands = flow * vec2<f32>(13.7, 1.12) + vec2<f32>(churn * 1.25, 0.0);
+        let threads = value_noise(strands);
+        let near = 1.0 - smoothstep(0.09, 0.6, footprint);
+        let rim = 1.0 - smoothstep(0.01, 0.106, min(in.uv.x, 1.0 - in.uv.x));
+        let flecks = smoothstep(0.46, 0.81, churn * 0.58 + threads * 0.42);
+        foam = clamp(0.14 + 0.13 * churn + 0.56 * rim + 0.59 * flecks * near + 0.12 * fall, 0.0, 0.92);
+        let swing = sin(strands.x * 1.05 + threads * 1.65);
+        n = normalize(n - normalize(object.model[0].xyz) * swing * near * 0.22
+                        - normalize(object.model[2].xyz) * (churn - 0.5) * 0.21 * near);
+        detail.brightness = 0.80 + 0.32 * churn;
+        detail.roughness = 0.10 + 0.34 * foam;
     }
-    let metallic = object.metallic_roughness.x * texel_surface.b;
+    let water_kind = kind >= 10 && kind <= 12;
+    let metallic = select(object.metallic_roughness.x * texel_surface.b, 0.0, water_kind);
     // Normals that vary within a pixel would sparkle, so they read as rougher.
     let turn_x = dpdx(n);
     let turn_y = dpdy(n);
@@ -458,7 +521,7 @@ fn fs_main(in: VertexOutput) -> FragmentOutput {
         base_color *= mix(vec3<f32>(1.22, 1.04, 0.74), vec3<f32>(0.80, 0.98, 0.92), smoothstep(0.3, 0.7, patches));
     }
 
-    let f0 = mix(vec3<f32>(0.04), base_color, metallic);
+    let f0 = mix(vec3<f32>(select(0.04, mix(0.0204, 0.04, foam), water_kind)), base_color, metallic);
 
     let n_dot_v = max(dot(n, v), 1e-4);
     let n_dot_l = max(dot(n, l), 0.0);

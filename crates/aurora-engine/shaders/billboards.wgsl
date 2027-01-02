@@ -14,7 +14,7 @@ struct Screen {
 struct Puff {
     @location(0) position_size: vec4<f32>,
     @location(1) color: vec4<f32>,
-    // x = 0 glow, 1 fire, 2 smoke; y = random seed; z = age 0..1; w = rotation
+    // x = 0 glow, 1 fire, 2 smoke, 3 droplet; y = random seed; z = age 0..1; w = rotation
     @location(2) look: vec4<f32>,
 }
 
@@ -75,7 +75,13 @@ fn fs_main(in: Out) -> @location(0) vec4<f32> {
     }
     let s = sin(in.look.w);
     let c = cos(in.look.w);
-    let p = vec2<f32>(in.uv.x * c - in.uv.y * s, in.uv.x * s + in.uv.y * c) * 1.7 + in.look.y * 37.0;
+    let turned = vec2<f32>(in.uv.x * c - in.uv.y * s, in.uv.x * s + in.uv.y * c);
+    if in.look.x > 2.5 {
+        let bead = length(turned * vec2<f32>(2.45, 1.0));
+        let alpha = (1.0 - smoothstep(0.55, 0.98, bead)) * in.color.a * fade;
+        return vec4<f32>(in.color.rgb * alpha * (0.74 + 0.26 * (1.0 - bead)), alpha);
+    }
+    let p = turned * 1.7 + in.look.y * 37.0;
     let cloud = noise(p) * 0.6 + noise(p * 2.3 + 9.0) * 0.4;
     let shape = smoothstep(0.0, 0.65, (1.0 - radius) * (0.45 + cloud));
     let alpha = in.color.a * shape * fade;

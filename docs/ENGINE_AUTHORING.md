@@ -95,20 +95,25 @@ object origins only. Inspect clearance around large meshes and uneven terrain.
 ### Build outdoor scenes
 
 Open **Add object → World** for terrain presets, including Willow River,
-Cascade Gorge, Coastal Dunes, Granite Tarn and Flooded Quarry. Presets place editable terrain, paint and
-scatter together. River silt and basalt are available in the Paint brush.
+Cascade Gorge, Coastal Dunes, Granite Tarn, Flooded Quarry, Salt Marsh and
+Limestone Terraces. Presets place editable terrain, paint and scatter together. River silt and basalt are available in the Paint brush.
 
 Use **River section** for a rectangular current. On a horizontal plane, the
 flow carries swimmers and floating props toward local −Z. Rotate the section
 around Y to turn the current, or place another section to extend the channel.
 The current slows along the sides. Add a solid riverbed or terrain beneath it.
 
-**Waterfall** places an animated sheet, spray and an editable catch pool.
-Rotate the group to aim the flow. A sheet tilted down along local −Z pushes
-players and dynamic bodies downhill. Where it meets level water, the impact
-pushes swimmers and floating props away from the base. Hold Space or the Rise
-button to paddle up. Local forces model the flow, and buoyancy on props scales
-with the submerged fraction of their collider bounds.
+**Waterfall** places an animated sheet and an editable catch pool. Rotate the
+group so the sheet’s local −Z points downhill. Select **Falling sheet** and set
+**Waterfall strength (%)** in its Mesh inspector. At 100% the standard flow
+pushes swimmers and dynamic bodies. Set it to 0% to keep the moving sheet and
+disable its force, automatic spray, and pool disturbance. The field accepts up
+to 300%. Older projects default to 100% and retain any separate emitters.
+
+Mist and droplets originate at the foot of the transformed sheet. Nearby level
+water picks up spreading foam and ripples from up to eight of the closest falls.
+Hold Space or **Rise** to paddle up. Prop buoyancy scales with the submerged
+fraction of the collider bounds.
 
 ### Write in-game messages
 

@@ -133,6 +133,7 @@ pub use renderer::{GpuContext, PointLight, RenderBudget, RenderQuality, Renderer
 #[cfg(feature = "3d")]
 pub use renderer::{
     MaterialMaps, MeshDraw3D, PointLight3D, ShadowSettings, SkySettings, MAX_POINT_LIGHTS_3D,
+    MAX_WATER_IMPACTS,
 };
 pub use renderer::{RenderStats, TextureHandle};
 pub use rts::{

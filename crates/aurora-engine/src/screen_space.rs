@@ -19,6 +19,7 @@ pub enum BillboardLook {
     Fire,
     /// Covers what is behind it.
     Smoke,
+    Droplet,
 }
 
 /// A camera-facing particle in linear HDR color.

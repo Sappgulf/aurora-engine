@@ -3,16 +3,16 @@ const level = (at,radius,height,strength=1) => ({at,radius,brush:{tool:"flatten"
 const raise = (at,radius,amount) => ({at,radius,brush:{tool:"raise",amount}});
 const hills = (at,radius,amount,scale,seed) => ({at,radius,brush:{tool:"hills",amount,scale,seed}});
 
-export const landscapeStyles = ["Landscape","Alpine pass","Red rock basin","Mossy lake","Willow river","Cascade gorge","Coastal dunes","Granite tarn","Flooded quarry"];
+export const landscapeStyles = ["Landscape","Alpine pass","Red rock basin","Mossy lake","Willow river","Cascade gorge","Coastal dunes","Granite tarn","Flooded quarry","Salt marsh","Limestone terraces"];
 
 export function waterSheet({
   name="Water surface", position=[0,0,0], extent=20, length=extent, rotation=[0,0,0],
-  surface="water", color=[.075,.42,.49],
+  surface="water", color=[.075,.42,.49], roughness=.22,
 }={}) {
   return {
     name,
     transform:{position,rotation,scale:[extent,1,length]},
-    components:{mesh:{shape:"plane",surface,color,roughness:.18,metallic:.11,emission:0}},
+    components:{mesh:{shape:"plane",surface,color,roughness,metallic:0,emission:0}},
   };
 }
 
@@ -26,13 +26,7 @@ export function waterfallGroup({position=[0,0,0],width=5,height=7,pool=true}={})
   const foot=[0,-height/2,-length*Math.cos(radians)/2];
   const children=[
     waterSheet({name:"Falling sheet",extent:width,length,rotation:[-slope,0,0],
-      surface:"waterfall",color:[.34,.69,.78]}),
-    ...[-.32,0,.32].map(x=>({
-      name:"Spray",
-      transform:{position:[x*width,foot[1]+.2,foot[2]-.25],rotation:[0,0,0],scale:[1,1,1]},
-      components:{particles:{look:"glow",color:[.73,.9,1],glow:.16,rate:28,lifetime:1.1,
-        speed:1.7,spread:60,size:.35,gravity:1.8}},
-    })),
+      surface:"waterfall",color:[.34,.69,.78],roughness:.21}),
   ];
   if (pool) children.push(waterSheet({name:"Plunge pool", position:[0,foot[1]-.08,foot[2]-width*.55],
     extent:width*2.55,length:width*2.6,color:[.076,.39,.48]}));
@@ -147,6 +141,44 @@ export function landscapeStyle(name,seed) {
           raise([0,15],17,9),level([0,15],13,3.35),level([0,8],8,3.35),
           level([0,3],5,-4.5),paint([0,13],12,"basalt"),
           level([0,-37],13,0),paint([0,-37],10,"dirt"),
+        ],
+      };
+    case "Salt marsh":
+      return {
+        layers:[{plant:"grass",density:19,scale:1.1,seed:39,ground:"moss"},
+          {plant:"grass",density:12,scale:.79,seed:72,ground:"silt"},
+          {plant:"rock",density:.58,scale:.8,seed:76,ground:"gravel"}],
+        children:[waterSheet({name:"Tidal flats",position:[0,-1.62,0],extent:119,length:119,color:[.12,.34,.31],roughness:.29})],
+        strokes:[hills([0,0],100,4,27,seed),level([0,0],97,-.35),paint([0,0],100,"silt"),
+          ...[[-35,-29],[-15,-16],[-3,0],[17,19],[38,38]].flatMap(at=>[level(at,19,-3.8),paint(at,12,"sand")]),
+          ...[[22,-10],[7,-29],[-29,9],[-9,29],[24,42]].flatMap(at=>[
+            raise(at,16,3.2),paint(at,12,"moss"),
+          ]),paint([24,6],10,"gravel"),level([17,46],12,.6),
+        ],
+      };
+    case "Limestone terraces":
+      return {
+        layers:[{plant:"rock",density:1.45,scale:1.19,seed:57,ground:"rock"},
+          {plant:"bush",density:1.9,scale:.75,seed:13,ground:"moss"},
+          {plant:"grass",density:8,scale:.78,seed:31,ground:"grass"}],
+        children:[
+          waterSheet({name:"Upper spring",position:[0,5.35,18],extent:21,length:22,color:[.16,.52,.48]}),
+          waterfallGroup({position:[0,3.35,7],width:6.3,height:4,pool:false}),
+          waterSheet({name:"Middle terrace",position:[0,1.3,1],extent:20,length:16,color:[.10,.47,.43]}),
+          waterfallGroup({position:[0,-.38,-7],width:6.8,height:3.4,pool:false}),
+          waterSheet({name:"Lower terrace",position:[0,-2.13,-17],extent:28,length:23,color:[.075,.44,.42]}),
+        ],
+        strokes:[hills([0,0],100,6,36,seed),paint([0,0],100,"grass"),
+          raise([0,18],33,10),paint([0,7],36,"rock"),
+          level([0,19],16,4.4),paint([0,18],15,"sand"),
+          level([0,1],13,-.5),paint([0,1],12,"sand"),
+          level([0,-18],18,-5.7),paint([0,-18],16,"sand"),
+          ...[-1,1].flatMap(side=>[
+            raise([side*8,8],6.8,4.4),paint([side*8,8],6,"rock"),
+            raise([side*8,-5],6.4,4.1),paint([side*8,-5],5.9,"rock"),
+          ]),
+          paint([-18,6],11,"moss"),paint([16,-6],11,"moss"),
+          level([0,-36],13,0),paint([0,-36],11,"gravel"),
         ],
       };
     default:

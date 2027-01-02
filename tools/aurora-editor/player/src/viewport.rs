@@ -221,9 +221,9 @@ impl Viewport {
         for particle in particles.at(seconds).take(budget) {
             let life = particle.life;
             let arrive = (life * 8.0).min(1.0);
-            let (radius, light, opacity) = match look {
-                BillboardLook::Glow => (particle.size * 1.6, color * (1.0 + particles.glow), 1.0),
-                BillboardLook::Fire => {
+            let (radius, light, opacity) = match particles.look {
+                ParticleLook::Glow => (particle.size * 1.6, color * (1.0 + particles.glow), 1.0),
+                ParticleLook::Fire => {
                     // Flames cool from their own color toward deep red.
                     let ember = color * Vec3::new(0.55, 0.4, 0.3);
                     let heat =
@@ -231,7 +231,7 @@ impl Viewport {
                     let size = particles.size * (1.5 - life) * arrive;
                     (size, heat, (1.0 - life).powf(0.8) * 0.5)
                 }
-                BillboardLook::Smoke => (
+                ParticleLook::Smoke => (
                     particles.size * (0.6 + life * 2.2),
                     color * (0.6 + particles.glow),
                     arrive * (1.0 - life).powf(1.4) * 0.55,
@@ -258,6 +258,61 @@ impl Viewport {
             used += 1;
         }
         used
+    }
+
+    pub fn draw_splash(
+        &self,
+        renderer: &mut Renderer,
+        fall: &crate::simulation::waterfall::Waterfall,
+        seconds: f32,
+        budget: usize,
+    ) -> usize {
+        let span = fall.width.clamp(0.2, 14.0);
+        let power = fall.strength.sqrt();
+        let across = Vec3::Y.cross(fall.outflow);
+        let count = ((span * 8.0 * power).ceil() as usize).min(80).min(budget);
+        for i in 0..count {
+            let phase = seconds * 1.8 + i as f32 * 0.618_034;
+            let life = phase.fract();
+            let key = i as u32 + (phase.floor() as u32).wrapping_mul(107);
+            let sample = |salt: u32| {
+                let hashed = key.wrapping_add(salt).wrapping_mul(0x9e37_79b9);
+                (hashed ^ (hashed >> 16)) as f32 / u32::MAX as f32
+            };
+            let side = sample(373) - 0.5;
+            let lift = sample(593);
+            let mist = i % 4 == 0;
+            let position = fall.foot
+                + across * (side * span * (0.88 + life * 0.4))
+                + fall.outflow * ((0.1 + lift * 1.65) * power * life)
+                + Vec3::Y * (0.04 + (0.34 + lift) * power * 4.0 * life * (1.0 - life));
+            renderer.queue_billboard(Billboard {
+                position,
+                radius: if mist {
+                    (0.14 + life * 0.55) * power
+                } else {
+                    0.018 + sample(709) * 0.047
+                },
+                color: if mist {
+                    [0.81, 0.90, 0.94]
+                } else {
+                    [0.91, 0.97, 1.00]
+                },
+                opacity: if mist {
+                    0.34 * life.sin() * (1.0 - life)
+                } else {
+                    (1.0 - life) * 0.92
+                },
+                look: if mist {
+                    BillboardLook::Smoke
+                } else {
+                    BillboardLook::Droplet
+                },
+                seed: lift,
+                turn: side * 1.9,
+            });
+        }
+        count
     }
 
     /// Circle lying on whatever `height` describes, for the terrain brush.
