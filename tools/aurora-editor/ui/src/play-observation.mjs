@@ -6,6 +6,7 @@ export function playPhase({playing, play}) {
   if (play.paused) return {kind:"paused"};
   if (play.intro) return {kind:"intro", remaining:Math.ceil(play.intro.remaining)};
   if (play.intro_handoff) return {kind:"handoff"};
+  if (play.swimming && play.in_waterfall) return {kind:"waterfall"};
   if (play.swimming) return {kind:"swimming"};
   return {kind:"playing"};
 }

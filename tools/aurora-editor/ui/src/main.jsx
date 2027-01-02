@@ -776,6 +776,7 @@ function EditorApp() {
               : phase.kind === "handoff" ? "Release intro controls to play"
               : phase.kind === "paused" ? "Paused · P to resume · Esc to stop"
               : phase.kind === "finished" ? "Run finished · R to restart · Esc to stop"
+              : phase.kind === "waterfall" ? "Strong flow · Swim clear of the falls · Esc stop"
               : phase.kind === "swimming" ? "WASD swim · Hold Space to rise · P pause · Esc stop"
               : phase.kind === "playing" ? "WASD move · Space jump · F use · Drag look · P pause · Esc stop"
               : <>{phase.kind==="orbit"?"Scene camera":"Perspective"} <span className="hint-separator">/</span> RMB orbit · MMB pan · Scroll zoom</>}

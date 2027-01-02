@@ -423,6 +423,22 @@ export const props = [
       [i%5===0?0:.052,.49+i*.121,.11],[i%5===0?.19:.075,.027,.016])),
     round("Reflector",gold,[0,2.02,.088],[.14,.15,.07],[0,0,0],.32),
   ]},
+  {name:"Rescue ladder", category:"Industrial", parts:[
+    ...sides.flatMap(x=>[
+      box("Foot plate",steel,[x*.41,.05,0],[.25,.1,.37]),
+      box("Rail",red,[x*.41,1.04,0],[.12,1.98,.13]),
+      round("Rail cap",cream,[x*.41,2.07,0],[.14,.14,.15]),
+    ]),
+    ...Array.from({length:7},(_,i)=>shaft("Grip rung",i%3===0?cream:steel,[0,.22+i*.27,0],
+      [.075,.83,.075],[0,0,90])),
+  ]},
+  {name:"Foam boom", category:"Industrial", parts:[
+    shaft("Tow line",bark,[0,.16,0],[.052,3.55,.052],[0,0,90]),
+    ...[-1.38,-.69,0,.69,1.38].flatMap((x,i)=>[
+      shaft("Foam float",i%2===0?amber:red,[x,.17,0],[.34,.57,.34],[0,0,90]),
+      ...sides.map(s=>shaft("Reflective collar",cream,[x+s*.184,.175,0],[.35,.052,.35],[0,0,90])),
+    ]),
+  ]},
 ];
 
 // Keep set members as editable subgroups. Flatten translations only for the
@@ -438,6 +454,8 @@ function kit(name, layout) {
 }
 
 export const kits = [
+  kit("Falls station", [["Rescue ladder",-.8,-.8],["Foam boom",.2,1.15],
+    ["Stream gauge",2.08,.12],["Harbor lamp",-2.02,-.3]]),
   kit("Creek crossing", [["Creek footbridge",0,0],["Stream gauge",1.8,3.6],
     ["Trail marker",-1.8,5.1],["Harbor lamp",1.7,-5.1],["Cedar planter",-1.75,-4.64]]),
   kit("Stargazing terrace", [["Hilltop observatory",0,-1.4],["Star chart stand",2.24,.55],
@@ -521,6 +539,8 @@ export const workshop = [
   ["Survey telescope","survey-telescope","observatory optics tripod science"],
   ["Balance weight","balance-weight","brass scale calibration science"],
   ["Amber dropper","amber-dropper","bottle glass laboratory science"],
+  ["Rescue ring","rescue-ring","water safety lifebuoy marine foam"],
+  ["Sampling canister","sampling-canister","water field test steel laboratory"],
 
 ].map(([name,file,tags])=>({name,file,tags,folder:"workshop"}));
 

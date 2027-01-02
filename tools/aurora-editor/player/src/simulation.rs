@@ -1,6 +1,7 @@
 //! Play-mode physics and gameplay, built from a scene's authored objects.
 //! It never edits the document: stopping Play simply drops the simulation.
 mod rules;
+mod waterfall;
 
 use aurora_project::{
     BodyKind, Character, Evaluated, Id, PlayerView, Shape as MeshShape, SoundKind, Surface,
@@ -165,6 +166,7 @@ struct Avatar {
     since_ground: f32,
     swimming: bool,
     swim_blend: f32,
+    in_waterfall: bool,
     since_jump: f32,
     facing: f32,
 }
@@ -185,6 +187,7 @@ pub struct Simulation {
     platforms: Vec<Platform>,
     zones: Vec<Zone>,
     water_parts: Vec<(usize, Surface)>,
+    waterfall_parts: Vec<usize>,
     avatar: Option<Avatar>,
     /// Objects that are out of the scene: picked up, defeated, or hidden.
     collected: BTreeSet<usize>,
@@ -608,6 +611,7 @@ impl Simulation {
                 since_ground: f32::INFINITY,
                 swimming: false,
                 swim_blend: 0.0,
+                in_waterfall: false,
                 since_jump: f32::INFINITY,
                 facing: (-forward.x).atan2(-forward.z),
             }
@@ -664,6 +668,19 @@ impl Simulation {
                     (mesh.shape == MeshShape::Plane
                         && matches!(mesh.surface, Surface::Water | Surface::River))
                     .then_some((at, mesh.surface))
+                })
+                .collect(),
+            waterfall_parts: parts
+                .iter()
+                .enumerate()
+                .filter_map(|(at, part)| {
+                    part.item
+                        .components
+                        .mesh
+                        .is_some_and(|mesh| {
+                            mesh.shape == MeshShape::Plane && mesh.surface == Surface::Waterfall
+                        })
+                        .then_some(at)
                 })
                 .collect(),
             yaw: avatar.as_ref().map_or(0.0, |avatar| avatar.facing),
@@ -759,6 +776,12 @@ impl Simulation {
         self.avatar.as_ref().is_some_and(|avatar| avatar.swimming)
     }
 
+    pub fn in_waterfall(&self) -> bool {
+        self.avatar
+            .as_ref()
+            .is_some_and(|avatar| avatar.in_waterfall)
+    }
+
     pub fn look(&mut self, yaw: f32, pitch: f32) {
         self.yaw = (self.yaw + yaw).rem_euclid(std::f32::consts::TAU);
         self.pitch = (self.pitch + pitch).clamp(-1.4, 1.4);
@@ -785,20 +808,39 @@ impl Simulation {
             .filter(|(at, _)| !self.hidden.contains(at))
             .filter_map(|&(at, surface)| WaterPlane::new(parts[at].matrix, surface))
             .collect();
-        if !water.is_empty() {
+        let falls: Vec<_> = self
+            .waterfall_parts
+            .iter()
+            .filter(|at| !self.hidden.contains(at))
+            .filter_map(|&at| waterfall::Waterfall::new(parts[at].matrix))
+            .collect();
+        if !water.is_empty() || !falls.is_empty() {
             for actor in &self.actors {
                 let body = &mut self.bodies[actor.body];
                 if !body.is_dynamic() || !body.is_enabled() {
                     continue;
                 }
                 let position = (*body.translation()).into_glam();
-                if let Some(wet) = sample_water(&water, position - Vec3::Y * 0.18) {
-                    let submerged = ((wet.level + 0.18 - position.y) / 0.9).clamp(0.0, 1.0);
+                let mut bottom = position.y;
+                let mut top = position.y;
+                if !water.is_empty() {
+                    for &handle in body.colliders() {
+                        let bounds = self.colliders[handle].compute_aabb();
+                        bottom = bottom.min(bounds.mins.y);
+                        top = top.max(bounds.maxs.y);
+                    }
+                }
+                let wet = sample_water(&water, position.with_y(bottom));
+                let mut delta = waterfall::acceleration(&falls, position, wet.is_some()) * dt;
+                if let Some(wet) = wet {
+                    let submerged =
+                        ((wet.level - bottom) / (top - bottom).max(0.1)).clamp(0.0, 1.0);
                     let drag = 1.0 - (-dt * submerged * 4.0).exp();
-                    let lift = Vec3::Y * (GRAVITY * 2.0 * submerged * dt);
-                    let impulse =
-                        (lift + (wet.current - (*body.linvel()).into_glam()) * drag) * body.mass();
-                    body.apply_impulse(vector(impulse), true);
+                    delta += Vec3::Y * (GRAVITY * 2.0 * submerged * dt)
+                        + (wet.current - (*body.linvel()).into_glam()) * drag;
+                }
+                if delta.length_squared() > 0.0 {
+                    body.apply_impulse(vector(delta * body.mass()), true);
                 }
             }
         }
@@ -828,7 +870,7 @@ impl Simulation {
             }
         }
         // The player moves last, against platforms already in their new places.
-        self.move_player(dt, controls, &carried, &water);
+        self.move_player(dt, controls, &carried, &water, &falls);
         self.move_foes(dt);
         self.run_triggers(parts);
         self.run_rules(dt, parts, controls.interact);
@@ -854,6 +896,7 @@ impl Simulation {
         controls: Controls,
         carried: &HashMap<RigidBodyHandle, (Pose, Pose)>,
         water: &[WaterPlane],
+        falls: &[waterfall::Waterfall],
     ) {
         let Some(avatar) = &mut self.avatar else {
             return;
@@ -907,8 +950,10 @@ impl Simulation {
             avatar.since_jump = f32::INFINITY;
             avatar.since_ground = f32::INFINITY;
         }
-        let rising = vertical > 0.0;
-        avatar.velocity = horizontal + Vec3::Y * vertical;
+        let flow = waterfall::acceleration(falls, position, avatar.swimming);
+        avatar.in_waterfall = flow.length_squared() > 1.0;
+        avatar.velocity = horizontal + Vec3::Y * vertical + flow * dt;
+        let rising = avatar.velocity.y > 0.0;
 
         // Ride whatever moving platform is underfoot, and never sink into one
         // that rises faster than the player falls.
@@ -1106,6 +1151,7 @@ impl Simulation {
             avatar.grounded = false;
             avatar.swimming = false;
             avatar.swim_blend = 0.0;
+            avatar.in_waterfall = false;
         }
     }
 
@@ -1294,6 +1340,38 @@ pub(crate) mod tests {
         run.step(2.0, forward());
         assert!(run.player().z < -3.1);
         assert!(!run.simulation.swimming());
+    }
+
+    #[test]
+    fn falls_displace_swimmers_and_props_within_the_plunge_pool() {
+        let water = r#""mesh":{"shape":"plane","surface":"water","color":[0.1,0.4,0.5],"roughness":0.2,"metallic":0,"emission":0}"#;
+        let falls = water.replace(r#""water""#, r#""waterfall""#);
+        let dynamic = format!(r#"{CUBE},"body":{{"kind":"dynamic"}}"#);
+        let entities = [
+            entity(2, "null", [0.0, -4.5, 0.0], [40.0, 1.0, 40.0], CUBE),
+            hero([0.0, 0.2, -0.9]),
+            entity(4, "null", [0.0; 3], [14.0, 1.0, 14.0], water),
+            entity(5, "null", [1.2, 0.1, -0.9], [0.6; 3], &dynamic),
+            entity(6, "null", [5.0, 0.1, -0.9], [0.6; 3], &dynamic),
+        ];
+        let sheet = entity(7, "null", [0.0, 3.15, 1.0], [4.0, 1.0, 7.0], &falls)
+            .replace("[0,0,0]", "[-63,0,0]");
+        let mut control = Run::new(&entities);
+        let mut run = Run::new(&[entities.as_slice(), &[sheet]].concat());
+        control.step(1.5, Controls::default());
+        run.step(1.5, Controls::default());
+        assert!(run.simulation.swimming());
+        assert!(
+            run.player().z < control.player().z - 0.6,
+            "{:?}",
+            run.player()
+        );
+        assert!(
+            run.place(5).unwrap().z < control.place(5).unwrap().z - 0.6,
+            "{:?}",
+            run.place(5)
+        );
+        assert!((run.place(6).unwrap() - control.place(6).unwrap()).length() < 0.05);
     }
 
     #[test]

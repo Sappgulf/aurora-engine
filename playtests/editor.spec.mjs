@@ -955,12 +955,12 @@ test("prop library places a grouped light, restores it on redo and preserves the
   await page.getByRole("button",{name:"Assets",exact:true}).click();
   await page.getByRole("button",{name:/Prop library/}).click();
   const library = page.getByRole("dialog",{name:"Prop library"});
-  await expect(library.getByRole("button",{name:/^Place /})).toHaveCount(46);
+  await expect(library.getByRole("button",{name:/^Place /})).toHaveCount(49);
   const namesFit = await library.locator(".prop-grid button").evaluateAll(buttons=>
     buttons.every(button=>button.scrollHeight <= button.clientHeight+1));
   expect(namesFit).toBe(true);
   await library.getByLabel("Prop category").selectOption("Sets");
-  await expect(library.getByRole("button",{name:/^Place /})).toHaveCount(8);
+  await expect(library.getByRole("button",{name:/^Place /})).toHaveCount(9);
   await library.getByLabel("Search props").fill("no such prop");
   await library.getByRole("button",{name:"Clear search and filters"}).click();
   await library.getByLabel("Search props").fill("harbor");
@@ -1051,7 +1051,7 @@ test("Workshop handles missing models and loads original props on a phone", asyn
   await page.setViewportSize({width:390,height:844});
   const library=page.getByRole("dialog",{name:"Prop library"});
   await library.getByRole("button",{name:"Workshop"}).click();
-  await expect(library.locator("img")).toHaveCount(15);
+  await expect(library.locator("img")).toHaveCount(17);
   await expect.poll(()=>library.locator("img").evaluateAll(images=>images.every(img=>img.naturalWidth>0))).toBe(true);
   expect(await library.evaluate(d=>d.scrollWidth<=d.clientWidth)).toBe(true);
   const before=(await readState(page)).revision;
@@ -1263,10 +1263,34 @@ test("river and waterfall starters place editable water, spray, and terrain in o
   expect(falls.children.map(e=>e.components.mesh?.surface).filter(Boolean)).toEqual(["waterfall","water"]);
   expect(falls.children.filter(e=>e.components.particles)).toHaveLength(3);
   await undo();
-  for(const name of ["Willow river","Cascade gorge","Coastal dunes"]){
+  for(const name of ["Willow river","Cascade gorge","Coastal dunes","Granite tarn","Flooded quarry"]){
     const {parent,children}=await add(name);
     expect(parent.components.terrain.resolution).toBe(129);
     expect(children.length).toBeGreaterThan(0);
     await undo();
   }
+});
+
+test("waterfall outflow moves a swimming player and shows the play hint",async ({page})=>{
+  await ready(page);
+  const entity=(id,name,position,scale,components,rotation=[0,0,0])=>({id,name,
+    transform:{position,rotation,scale},components});
+  const mesh={shape:"cube",color:[.57,.39,.22],roughness:.7,metallic:0,emission:0};
+  const sample={version:2,name:"Plunge pool",startup:1,next_id:6,prefabs:[],assets:[],sounds:[],
+    scenes:[{id:1,name:"Pool",entities:[
+      entity(2,"Pool bed",[0,-4.5,0],[36,1,36],{mesh}),
+      entity(3,"Player",[0,.2,-.9],[1,1,1],{player:{}}),
+      entity(4,"Pool",[0,0,0],[14,1,14],{mesh:{...mesh,shape:"plane",surface:"water"}}),
+      entity(5,"Falling sheet",[0,3.15,1],[4,1,7],
+        {mesh:{...mesh,shape:"plane",surface:"waterfall"}},[-63,0,0]),
+    ]}],
+  };
+  await page.getByLabel("Open Aurora project file").setInputFiles({
+    name:"plunge-pool.aurora.json",mimeType:"application/json",buffer:Buffer.from(JSON.stringify(sample)),
+  });
+  await expect.poll(async ()=>(await readProject(page)).name).toBe(sample.name);
+  await page.getByRole("button",{name:"Play",exact:true}).click();
+  await expect(page.locator(".viewport-hint")).toContainText("Strong flow");
+  await expect.poll(async ()=>(await readState(page)).play?.player.position[2]).toBeLessThan(-1.5);
+  await expect(page.locator(".viewport-hint")).toContainText("WASD swim");
 });

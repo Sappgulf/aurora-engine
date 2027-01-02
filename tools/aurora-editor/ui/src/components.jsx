@@ -132,7 +132,7 @@ export function ComponentFields({ animation, type, value, change, disabled, scen
       {number("roughness", "Roughness", .04, 1, .01)}{number("metallic", "Metallic", 0, 1, .01)}{number("emission", "Emission", 0, 8, .1)}
       {value.surface==="water" && <p className="hint">A level plane supports swimming and floats dynamic props. Tilted planes and other shapes use the look only.</p>}
       {value.surface==="river" && <p className="hint">A level plane carries swimmers and props toward local −Z. Rotate around Y to turn the current.</p>}
-      {value.surface==="waterfall" && <p className="hint">The sheet flows toward local −Z. Tilt it so the flow points down and add water at the foot to swim.</p>}
+      {value.surface==="waterfall" && <p className="hint">Tilt the sheet down along local −Z to push players and dynamic bodies. A level pool at its foot lets swimmers and floating props feel the outflow.</p>}
     </>;
     case "rules": return <>
       {value.map((rule, at) => <Rule key={at} rule={rule} index={at} objects={objects} scenes={scenes} disabled={disabled}

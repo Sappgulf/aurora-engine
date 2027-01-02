@@ -550,6 +550,7 @@ impl Player {
             "enemies": simulation.enemies(), "can_use": simulation.prompt,
             "paused": self.play.stage != Stage::Running,
             "swimming": simulation.swimming(),
+            "in_waterfall": simulation.in_waterfall(),
             "dynamic_bodies": simulation.dynamic_bodies(),
             "driving": !self.play.script.is_empty() || !self.play.replay.is_empty(),
         }))
@@ -759,6 +760,15 @@ impl Player {
             self.viewport
                 .draw_caption(renderer, message, middle, pixel, PLAIN);
         }
+        if simulation.in_waterfall() && simulation.swimming() && !prompt {
+            self.viewport.draw_caption(
+                renderer,
+                "Strong flow · Swim clear of the falls",
+                Vec2::new(size.x * 0.5, size.y * 0.67),
+                pixel * 0.78,
+                ACCENT,
+            );
+        }
         if touch {
             let corner = Vec2::new(size.x - 62.0, size.y - 66.0);
             self.button(
@@ -789,7 +799,7 @@ impl Player {
             if prompt {
                 self.viewport
                     .draw_text(renderer, "F TO USE", bottom, pixel, ACCENT);
-            } else if simulation.swimming() {
+            } else if simulation.swimming() && !simulation.in_waterfall() {
                 self.viewport.draw_caption(
                     renderer,
                     "Swimming · Hold Space to rise",
@@ -797,7 +807,8 @@ impl Player {
                     pixel * 0.8,
                     PLAIN,
                 );
-            } else if self.play.seconds < 7.0 && self.play.scene.is_none() {
+            } else if !simulation.swimming() && self.play.seconds < 7.0 && self.play.scene.is_none()
+            {
                 let hint = "WASD MOVE   SPACE JUMP   DRAG OR Q/E LOOK   P PAUSE";
                 let fit = (size.x * 0.94 / (hint.len() as f32 * 6.0)).min(pixel * 0.67);
                 self.viewport.draw_text(renderer, hint, bottom, fit, PLAIN);

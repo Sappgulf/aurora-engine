@@ -95,7 +95,7 @@ object origins only. Inspect clearance around large meshes and uneven terrain.
 ### Build outdoor scenes
 
 Open **Add object → World** for terrain presets, including Willow River,
-Cascade Gorge and Coastal Dunes. Presets place editable terrain, paint and
+Cascade Gorge, Coastal Dunes, Granite Tarn and Flooded Quarry. Presets place editable terrain, paint and
 scatter together. River silt and basalt are available in the Paint brush.
 
 Use **River section** for a rectangular current. On a horizontal plane, the
@@ -103,11 +103,12 @@ flow carries swimmers and floating props toward local −Z. Rotate the section
 around Y to turn the current, or place another section to extend the channel.
 The current slows along the sides. Add a solid riverbed or terrain beneath it.
 
-**Waterfall** places an animated sheet, spray and an editable catch pool. Its
-falling sheet is decorative. Swimming and buoyancy take place in the level
-pool below. Hold Space or the Rise button to paddle up. The water model uses
-surface-based buoyancy and a prescribed current with no fluid solver or
-material-dependent density.
+**Waterfall** places an animated sheet, spray and an editable catch pool.
+Rotate the group to aim the flow. A sheet tilted down along local −Z pushes
+players and dynamic bodies downhill. Where it meets level water, the impact
+pushes swimmers and floating props away from the base. Hold Space or the Rise
+button to paddle up. Local forces model the flow, and buoyancy on props scales
+with the submerged fraction of their collider bounds.
 
 ### Write in-game messages
 

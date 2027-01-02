@@ -40,13 +40,13 @@ function texture(material) {
 
 function assembly() {
   const groups = new Map();
-  function turn(mat,profile,x=0,y=0,z=0,tilt=0,pitch=0,n=48,yaw=0) {
+  function turn(mat,profile,x=0,y=0,z=0,tilt=0,pitch=0,n=48,yaw=0,span=tau) {
     if (!groups.has(mat)) groups.set(mat,{positions:[],uv:[],indices:[]});
     const {positions,uv,indices} = groups.get(mat);
     const start = positions.length/3;
     for (const [j,[height,r]] of profile.entries()) {
       for (let i=0;i<=n;i++) {
-        const a=tau*i/n, dx=r*cos(a), dz=r*sin(a);
+        const a=span*i/n, dx=r*cos(a), dz=r*sin(a);
         const px=dx*cos(tilt)-height*sin(tilt), py=height*cos(tilt)+dx*sin(tilt);
         const pz=py*sin(pitch)+dz*cos(pitch);
         const heightY=py*cos(pitch)-dz*sin(pitch);
@@ -303,6 +303,36 @@ const models = {
       const a=n*tau/30;
       turn(black,[[0,.071],[1.46,.071]],1.943*cos(a),9.66,1.943*sin(a),0,0,6);
     }
+  },
+  "rescue-ring"({turn}) {
+    const foam=["Safety orange foam",.02,.72,[225,69,22]];
+    const tape=["Woven reflective tape",.12,.63,[218,215,183]];
+    const ring=(minor,y)=>Array.from({length:21},(_,i)=>{
+      const a=i*tau/20;
+      return [y+minor*sin(a),26+minor*cos(a)];
+    });
+    turn(foam,ring(7.2,7.2),0,0,0,0,0,96);
+    for (const yaw of [0,PI/2,PI,3*PI/2]) {
+      turn(tape,ring(7.34,7.2),0,0,0,0,0,8,yaw,.27);
+    }
+    turn(cord,Array.from({length:11},(_,i)=>[5.6+.73*sin(i*tau/10),33.2+.73*cos(i*tau/10)]),
+      0,0,0,0,0,96);
+  },
+  "sampling-canister"({turn,disc,rod}) {
+    const seal=["EPDM seal",0,.87,[31,39,42]];
+    turn(nickel,[[0,0],[0,7.2],[.6,7.55],[1.4,7.55],[2,7.05],[19.8,7.05],[21,6.15],[21.3,4],[21.3,0]]);
+    for (const y of [2.8,17.8]) {
+      turn(enamel,[[y,7.03],[y+.19,7.33],[y+.84,7.33],[y+1.02,7.03]]);
+    }
+    disc(seal,4.78,.48,0,21.09,0);
+    disc(brass,4.9,2.2,0,21.55,0,0,12);
+    disc(black,1.5,1.05,0,23.75,0,0,12);
+    for (const x of [-4.5,4.5]) {
+      rod(black,x,19.8,x,26.6,0,.47);
+      disc(brass,.86,.73,x,21.2,0);
+    }
+    rod(black,-4.5,26.6,4.5,26.6,0,.58);
+    rod(seal,-2.9,26.6,2.9,26.6,0,.87);
   },
 };
 

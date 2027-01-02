@@ -3,7 +3,7 @@ const level = (at,radius,height,strength=1) => ({at,radius,brush:{tool:"flatten"
 const raise = (at,radius,amount) => ({at,radius,brush:{tool:"raise",amount}});
 const hills = (at,radius,amount,scale,seed) => ({at,radius,brush:{tool:"hills",amount,scale,seed}});
 
-export const landscapeStyles = ["Landscape","Alpine pass","Red rock basin","Mossy lake","Willow river","Cascade gorge","Coastal dunes"];
+export const landscapeStyles = ["Landscape","Alpine pass","Red rock basin","Mossy lake","Willow river","Cascade gorge","Coastal dunes","Granite tarn","Flooded quarry"];
 
 export function waterSheet({
   name="Water surface", position=[0,0,0], extent=20, length=extent, rotation=[0,0,0],
@@ -117,6 +117,36 @@ export function landscapeStyle(name,seed) {
           ...[-39,-16,11,37].map(x=>raise([x,12],19,5)),
           paint([-23,3],10,"gravel"),paint([23,7],14,"gravel"),paint([34,-16],10,"basalt"),
           level([0,25],12,0),
+        ],
+      };
+    case "Granite tarn":
+      return {
+        layers:[{plant:"rock",density:1.5,scale:1.4,seed:17,ground:"basalt"},
+          {plant:"pine",density:.6,scale:.95,seed:41,ground:"gravel"}],
+        children:[waterSheet({name:"Glacial tarn",position:[0,-2.6,-5],extent:54,length:46,color:[.054,.4,.45]})],
+        strokes:[hills([0,0],100,10,31,seed),paint([0,0],100,"snow"),
+          raise([-31,-17],28,16),raise([28,-18],24,14),
+          paint([-26,-10],22,"basalt"),paint([25,-9],22,"basalt"),
+          level([0,-5],39,.65),raise([0,-5],28,-12),paint([0,-5],26,"rock"),
+          paint([-15,8],11,"ice"),paint([0,17],15,"gravel"),level([0,26],13,0),
+        ],
+      };
+    case "Flooded quarry":
+      return {
+        layers:[{plant:"rock",density:1.35,scale:1.2,seed:13,ground:"rock"},
+          {plant:"bush",density:1.2,scale:.65,seed:32,ground:"clay"}],
+        children:[
+          riverSheet({name:"Spillway",position:[0,3.9,13],extent:7,length:14,color:[.086,.38,.41]}),
+          waterfallGroup({position:[0,.5,5],width:6,height:6.8,pool:false}),
+          waterSheet({name:"Quarry pool",position:[0,-2.95,-9],extent:41,length:32,color:[.065,.32,.37]}),
+        ],
+        strokes:[hills([0,0],100,7,29,seed),paint([0,0],100,"clay"),
+          level([0,-8],38,2),paint([0,-8],35,"rock"),
+          level([0,-8],30,-1.8),paint([0,-8],28,"gravel"),
+          level([0,-8],23,-7.4),paint([0,-8],20,"silt"),
+          raise([0,15],17,9),level([0,15],13,3.35),level([0,8],8,3.35),
+          level([0,3],5,-4.5),paint([0,13],12,"basalt"),
+          level([0,-37],13,0),paint([0,-37],10,"dirt"),
         ],
       };
     default:

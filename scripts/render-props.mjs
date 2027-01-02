@@ -34,6 +34,7 @@ try {
         "pressure-gauge":[.202,.086,13], "handwheel-valve":[.192,.078,28], "inspection-mirror":[.177,.008,24],
         "harbor-capstan":[.39,.152,24], "deck-vent":[.37,.149,26], "signal-float":[.32,.134,20],
         "survey-telescope":[.39,.159,29], "balance-weight":[.147,.058,20], "amber-dropper":[.164,.073,23],
+        "rescue-ring":[.79,.075,19], "sampling-canister":[.33,.125,20],
         Barrel_01:[1,.43,30], Camera_01:[.32,.023,20], boulder_01:[2,.39,35],
         food_apple_01:[.105,.045,30], mid_century_lounge_chair:[1.56,.53,32],
         portable_generator:[1,.28,32], tree_stump_01:[1.67,.12,28], wooden_crate_01:[.83,.16,28],
