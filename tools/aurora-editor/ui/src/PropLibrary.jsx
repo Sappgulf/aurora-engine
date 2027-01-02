@@ -5,13 +5,13 @@ import { findProps, objectCount, previewPath } from "./props.mjs";
 
 const categories = ["All","Sets","Town","Nature","Industrial","Lighting"];
 
-export function PropLibrary({place,close,disabled,remaining,inPrefab}) {
+export function PropLibrary({place,close,disabled,remaining,inPrefab,style,setStyle}) {
   const [query,setQuery] = useState("");
   const [category,setCategory] = useState("All");
-  const [style,setStyle] = useState("Stylized");
   const [loading,setLoading] = useState("");
   const [error,setError] = useState("");
   const request = useRef(null);
+  const grid = useRef(null);
   useEffect(()=>()=>request.current?.abort(),[]);
   const results = findProps(query,category,style);
   const locked = disabled || Boolean(loading);
@@ -46,8 +46,16 @@ export function PropLibrary({place,close,disabled,remaining,inPrefab}) {
       <input data-initial-focus type="search" aria-label="Search props" placeholder="Search props and sets…"
         readOnly={Boolean(loading)} value={query} onChange={e=>{setQuery(e.target.value);setError("");}}
         onKeyDown={event=>{
-          if (event.key !== "Enter" || event.repeat || event.nativeEvent.isComposing || locked) return;
-          if (results.length === 1 && objectCount(results[0]) <= remaining) {
+          if (event.repeat || event.nativeEvent.isComposing || locked) return;
+          if (event.key === "ArrowDown") {
+            const first = grid.current?.querySelector("button:not(:disabled)");
+            if (first) {
+              event.preventDefault();
+              first.focus();
+            }
+            return;
+          }
+          if (event.key === "Enter" && results.length === 1 && objectCount(results[0]) <= remaining) {
             event.preventDefault();
             choose(results[0]);
           }
@@ -65,7 +73,7 @@ export function PropLibrary({place,close,disabled,remaining,inPrefab}) {
     {!results.length && <button className="object-action" type="button" onClick={()=>{setCategory("All");setQuery("");setError("");}}>
       Clear search and filters
     </button>}
-    <div className="prop-grid" key={style+":"+category+":"+query}>
+    <div className="prop-grid" ref={grid} key={style+":"+category+":"+query}>
       {results.map(prop=>{
         const count = objectCount(prop);
         return <button type="button" key={prop.name} disabled={locked || count>remaining}

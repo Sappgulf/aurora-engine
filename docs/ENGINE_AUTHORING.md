@@ -62,7 +62,9 @@ image. Its deterministic source generator is
 
 Open **Library → Assets → Prop library** and choose a style. The previews
 are captured in the Aurora player. Search by name or keyword and press
-Enter to place the only matching result.
+Enter to place the only matching result. Press Down Arrow from the search
+field to focus the first available result. The library remembers the last
+style while the editor is open.
 
 - **Workshop** contains original textured models, including a brass-trimmed
   clock and a ribbon microphone.
@@ -98,6 +100,8 @@ On a trigger, use **Message** to tell the player what happened or what to
 do next. A goal that ends the game shows its message on the finish screen.
 Longer notifications stay on screen longer. Titles, messages and score
 readouts wrap and use a contrasting background in the player and exports.
+Long words can wrap at character boundaries. The HUD includes common Western
+European accents and typographic punctuation.
 
 In the editor, **Library → Playtest → On-screen messages** retains the last
 24 observed messages and the finish text for the latest run. **Save messages**

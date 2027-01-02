@@ -1,7 +1,10 @@
 use aurora_engine::physics3d::cast_triangle;
 use aurora_engine::screen_space::{Billboard, BillboardLook};
 use aurora_engine::{
-    font::{layout_with_source, line_width_with, wrap_lines_with, Align, Font, GlyphAtlas},
+    font::{
+        default_charset, layout_with_source, line_width_with, wrap_lines_with, Align, Font,
+        GlyphAtlas,
+    },
     Color, Material3D, MaterialMaps, Mesh3D, Mesh3DHandle, MeshDraw3D, MeshVertex, Renderer,
     Sprite, Texture, TextureHandle,
 };
@@ -74,9 +77,14 @@ struct Lettering {
 impl Lettering {
     fn new(renderer: &mut Renderer) -> Option<Self> {
         let font = Font::from_bytes(include_bytes!("../cantarell.ttf").to_vec()).ok()?;
+        let mut charset = default_charset();
+        charset.extend('¡'..='ÿ');
+        charset.extend("ŒœŠšŽžŸ‘“”—…€".chars());
+        charset.sort_unstable();
+        charset.dedup();
         let sizes = [26, 60]
             .map(|height| {
-                let atlas = GlyphAtlas::build(&font, height);
+                let atlas = GlyphAtlas::build_with_charset(&font, &charset, height);
                 let texture = Texture::from_rgba(
                     &renderer.gpu(),
                     atlas.width(),
@@ -98,7 +106,27 @@ fn caption_layout<'a>(
     max_width: f32,
     max_height: f32,
 ) -> (Vec<&'a str>, f32, f32) {
-    let lines = wrap_lines_with(font, text.trim(), height, max_width);
+    let mut lines = Vec::new();
+    for line in wrap_lines_with(font, text.trim(), height, max_width) {
+        if line_width_with(font, line, height) <= max_width {
+            lines.push(line);
+            continue;
+        }
+        // The shared wrapper deliberately leaves oversized words intact.
+        // HUD captions can break them at character boundaries to stay legible.
+        let mut start = 0;
+        for (end, _) in line.char_indices().skip(1) {
+            let next = line[end..]
+                .chars()
+                .next()
+                .map_or(end, |ch| end + ch.len_utf8());
+            if line_width_with(font, &line[start..next], height) > max_width {
+                lines.push(&line[start..end]);
+                start = end;
+            }
+        }
+        lines.push(&line[start..]);
+    }
     let widest = lines
         .iter()
         .map(|line| line_width_with(font, line, height))
@@ -304,7 +332,7 @@ impl Viewport {
         }
         let surface = renderer.camera.viewport();
         let max_width = (surface.x * 0.86 - 26.0).clamp(1.0, 540.0);
-        let max_height = (surface.y * 0.23 - 16.0).max(1.0);
+        let max_height = (surface.y * 0.29 - 16.0).max(1.0);
         let (lines, height, width) = caption_layout(font, text, pixel * 9.0, max_width, max_height);
         let step = height * 1.25;
         let panel_height = step * lines.len() as f32 + 16.0;
@@ -1025,10 +1053,11 @@ mod tests {
             "Reach the beacon before the signal goes dark."
         );
         assert!(width <= 174.0);
-        let long_word = "W".repeat(80);
-        let (lines, height, width) = caption_layout(&font, &long_word, 22.0, 174.0, 90.0);
-        assert_eq!(lines, vec![long_word.as_str()]);
-        assert!(height < 22.0);
+        let long_word = "Wé".repeat(28);
+        let (lines, height, width) = caption_layout(&font, &long_word, 22.0, 174.0, 180.0);
+        assert_eq!(lines.concat(), long_word);
+        assert!(lines.len() > 1);
+        assert_eq!(height, 22.0);
         assert!(width <= 174.001);
     }
 

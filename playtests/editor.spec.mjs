@@ -955,12 +955,12 @@ test("prop library places a grouped light, restores it on redo and preserves the
   await page.getByRole("button",{name:"Assets",exact:true}).click();
   await page.getByRole("button",{name:/Prop library/}).click();
   const library = page.getByRole("dialog",{name:"Prop library"});
-  await expect(library.getByRole("button",{name:/^Place /})).toHaveCount(38);
+  await expect(library.getByRole("button",{name:/^Place /})).toHaveCount(43);
   const namesFit = await library.locator(".prop-grid button").evaluateAll(buttons=>
     buttons.every(button=>button.scrollHeight <= button.clientHeight+1));
   expect(namesFit).toBe(true);
   await library.getByLabel("Prop category").selectOption("Sets");
-  await expect(library.getByRole("button",{name:/^Place /})).toHaveCount(6);
+  await expect(library.getByRole("button",{name:/^Place /})).toHaveCount(7);
   await library.getByLabel("Search props").fill("no such prop");
   await library.getByRole("button",{name:"Clear search and filters"}).click();
   await library.getByLabel("Search props").fill("harbor");
@@ -1018,10 +1018,16 @@ test("realistic props import offline, reuse their model and undo independently",
   const library = page.getByRole("dialog",{name:"Prop library"});
   for (let copy=1;copy<=2;copy++) {
     await page.getByRole("button",{name:/Prop library/}).click();
-    await library.getByRole("button",{name:"Realistic"}).click();
+    const style=library.getByRole("button",{name:"Realistic"});
+    if (copy===1) await style.click();
+    await expect(style).toHaveAttribute("aria-pressed","true");
     await expect(library.locator("img")).toHaveCount(8);
-    await library.getByLabel("Search props").fill("fruit");
-    await library.getByRole("button",{name:"Place Red apple"}).click();
+    const search=library.getByLabel("Search props");
+    await search.fill("fruit");
+    await search.press("ArrowDown");
+    const tile=library.getByRole("button",{name:"Place Red apple"});
+    await expect(tile).toBeFocused();
+    await tile.press("Enter");
     await expect.poll(async ()=>(await readProject(page)).scenes[0].entities.length).toBe(before.scenes[0].entities.length+copy);
     const doc = await readProject(page);
     expect(doc.assets).toHaveLength(before.assets.length+1);
@@ -1045,7 +1051,7 @@ test("Workshop handles missing models and loads original props on a phone", asyn
   await page.setViewportSize({width:390,height:844});
   const library=page.getByRole("dialog",{name:"Prop library"});
   await library.getByRole("button",{name:"Workshop"}).click();
-  await expect(library.locator("img")).toHaveCount(12);
+  await expect(library.locator("img")).toHaveCount(15);
   await expect.poll(()=>library.locator("img").evaluateAll(images=>images.every(img=>img.naturalWidth>0))).toBe(true);
   expect(await library.evaluate(d=>d.scrollWidth<=d.clientWidth)).toBe(true);
   const before=(await readState(page)).revision;

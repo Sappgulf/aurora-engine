@@ -304,6 +304,7 @@ function EditorApp() {
   const [compactPanel,setCompactPanel] = useState("hierarchy");
   const [storageStatus,setStorageStatus] = useState(isolatedSample ? "Showcase · not autosaved" : "Local session");
   const [shelf, setShelf] = useState("prefabs");
+  const [propStyle, setPropStyle] = useState("Stylized");
   const activePrefab = project?.prefabs.find((item) => item.id === status?.scene);
   const scene = activePrefab ?? project?.scenes.find((item) => item.id === status?.scene) ?? project?.scenes[0];
   if (scene && !activePrefab) lastScene.current = scene.id;
@@ -910,7 +911,7 @@ function EditorApp() {
         else { send("scene", id); setCompactPanel("hierarchy"); }
       }}
       assets={() => { setDialog(null); setWideView(false); setShelf("assets"); setCompactPanel("library"); }} />}
-    {dialog === "props" && scene && <PropLibrary remaining={2048-scene.entities.length} inPrefab={Boolean(activePrefab)} close={()=>setDialog(null)} disabled={editingDisabled || viewBlocked}
+    {dialog === "props" && scene && <PropLibrary style={propStyle} setStyle={setPropStyle} remaining={2048-scene.entities.length} inPrefab={Boolean(activePrefab)} close={()=>setDialog(null)} disabled={editingDisabled || viewBlocked}
       place={(prop,model)=>{
         const parent = activePrefab?.entities.find(item=>item.parent == null)?.id ?? null;
         const position = ahead([0,0,0],prop.members ? 6.5 : 3.2,parent);

@@ -358,6 +358,51 @@ export const props = [
     ...sides.map(x=>box("End slat",wood,[.21+x*.58,.74,0],[.088,.12,.79])),
     ...[.07,.42].map(x=>taper("Cargo sack",cream,[x,.84,0],[.34,.42,.42],[180,0,0])),
   ]},
+  {name:"Hilltop observatory", category:"Town", parts:[
+    shaft("Foundation",slate,[0,.13,0],[3.32,.26,3.32]),
+    shaft("Wall",cream,[0,.99,0],[2.92,1.46,2.92]),
+    shaft("Upper cornice",navy,[0,1.74,0],[3.06,.12,3.06]),
+    round("Copper dome",dark,[0,1.79,0],[2.96,2.03,2.96]),
+    tilt("Observing slit",ink,[0,2.46,1.016],[.42,1.56,.15],[41,0,0]),
+    shaft("Viewing tube",steel,[0,2.66,.96],[.45,1.04,.45],[56,0,0]),
+    shaft("Viewing rim",brass,[0,2.97,1.41],[.51,.17,.51],[56,0,0]),
+    shaft("Objective",blue,[0,3.026,1.49],[.35,.045,.35],[56,0,0],.25),
+    box("Door",navy,[0,.71,1.438],[.69,.91,.15]),
+    box("Lintel",wood,[0,1.19,1.485],[.86,.12,.17]),
+    box("Step",slate,[0,.08,1.62],[.9,.16,.29]),
+    ...sides.map(x=>tilt("Window",blue,[x*1.02,.98,1.035],[.34,.38,.062],[0,x*44,0],.45)),
+  ]},
+  {name:"Stargazing rail", category:"Town", parts:[
+    ...sides.map(x=>box("Stone foot",slate,[x*.94,.11,0],[.39,.22,.5])),
+    ...sides.map(x=>tilt("Post",steel,[x*.94,.7,0],[.155,1.15,.15],[0,0,x*4])),
+    ...[.71,1.23].map(y=>box("Handrail",wood,[0,y,0],[2.22,.15,.18])),
+    ...[-.6,0,.6].map(x=>box("Baluster",steel,[x,.96,0],[.051,.55,.07])),
+    ...sides.map(x=>round("Cap",brass,[x,1.36,0],[.15,.17,.15])),
+  ]},
+  {name:"Star chart stand", category:"Town", parts:[
+    taper("Plinth",navy,[0,.11,0],[.68,.22,.65]),
+    shaft("Pedestal",steel,[0,.6,0],[.18,.98,.18]),
+    tilt("Chart case",steel,[0,1.16,0],[1.17,.81,.135],[-28,0,0]),
+    tilt("Chart",navy,[0,1.194,.066],[1.06,.7,.034],[-28,0,0]),
+    ...[[-.37,.16],[-.1,.24],[.14,.06],[.22,-.15],[.42,-.09],[-.24,-.17]].map(([x,y],i)=>
+      round("Star",i===2?gold:cream,[x,1.21+y*.88,.105-y*.47],[.071,.07,.051],[0,0,0],.5)),
+    tilt("Base line",blue,[0,.972,.23],[.87,.018,.024],[-28,0,0],.24),
+  ]},
+  {name:"Weather mast", category:"Industrial", parts:[
+    taper("Footing",slate,[0,.14,0],[.72,.28,.72]),
+    shaft("Mast",steel,[0,1.26,0],[.118,2.32,.118]),
+    box("Sensor housing",cream,[0,1.83,.16],[.39,.34,.32]),
+    ...[1.74,1.82,1.9].map(y=>box("Vents",ink,[0,y,.331],[.29,.023,.037])),
+    shaft("Rotor spindle",brass,[0,2.53,0],[.14,.48,.14]),
+    ...[0,1,2].flatMap(i=>{
+      const a=i*2*Math.PI/3;
+      return [
+        tilt("Rotor arm",steel,[.255*Math.sin(a),2.68,.255*Math.cos(a)],[.059,.059,.51],[0,i*120,0]),
+        round("Cup",red,[.53*Math.sin(a),2.68,.53*Math.cos(a)],[.26,.18,.26]),
+      ];
+    }),
+    round("Top cap",brass,[0,2.78,0],[.15,.12,.15]),
+  ]},
 ];
 
 // Keep set members as editable subgroups. Flatten translations only for the
@@ -373,6 +418,8 @@ function kit(name, layout) {
 }
 
 export const kits = [
+  kit("Stargazing terrace", [["Hilltop observatory",0,-1.4],["Star chart stand",2.24,.55],
+    ["Weather mast",-2.42,-1.24],["Stargazing rail",.08,2.25],["Park bench",-2.19,.83]]),
   kit("Harbor lookout", [["Pier beacon",0,-2],["Harbor cart",-2,.1],["Bell buoy",2,-.15],
     ["Rope basket",1.2,1.65],["Dock fence",-1.2,-2.15]]),
   kit("Clock square", [["Courtyard fountain",0,.4],["Tile-roof kiosk",-2.1,-1.9],["Street clock",2,-1.5],
@@ -449,6 +496,9 @@ export const workshop = [
   ["Harbor capstan","harbor-capstan","marine dock mooring winch"],
   ["Deck vent","deck-vent","marine ship ventilation cowl"],
   ["Signal float","signal-float","marine buoy marker fishing"],
+  ["Survey telescope","survey-telescope","observatory optics tripod science"],
+  ["Balance weight","balance-weight","brass scale calibration science"],
+  ["Amber dropper","amber-dropper","bottle glass laboratory science"],
 
 ].map(([name,file,tags])=>({name,file,tags,folder:"workshop"}));
 
