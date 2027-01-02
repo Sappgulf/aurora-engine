@@ -530,6 +530,7 @@ impl Player {
             "variables": simulation.variables, "deaths": simulation.deaths.len(),
             "enemies": simulation.enemies(), "can_use": simulation.prompt,
             "paused": self.play.stage != Stage::Running,
+            "swimming": simulation.swimming(),
             "dynamic_bodies": simulation.dynamic_bodies(),
             "driving": !self.play.script.is_empty() || !self.play.replay.is_empty(),
         }))
@@ -741,7 +742,17 @@ impl Player {
         }
         if touch {
             let corner = Vec2::new(size.x - 62.0, size.y - 66.0);
-            self.button(renderer, "JUMP", corner, 3.0, Choice::Jump);
+            self.button(
+                renderer,
+                if simulation.swimming() {
+                    "RISE"
+                } else {
+                    "JUMP"
+                },
+                corner,
+                3.0,
+                Choice::Jump,
+            );
             if prompt {
                 self.button(renderer, "USE", corner - Vec2::Y * 74.0, 3.0, Choice::Use);
             }
@@ -759,6 +770,14 @@ impl Player {
             if prompt {
                 self.viewport
                     .draw_text(renderer, "F TO USE", bottom, pixel, ACCENT);
+            } else if simulation.swimming() {
+                self.viewport.draw_caption(
+                    renderer,
+                    "Swimming · Space to rise",
+                    bottom - Vec2::Y * 12.0,
+                    pixel * 0.8,
+                    PLAIN,
+                );
             } else if self.play.seconds < 7.0 && self.play.scene.is_none() {
                 let hint = "WASD MOVE   SPACE JUMP   DRAG OR Q/E LOOK   P PAUSE";
                 let fit = (size.x * 0.94 / (hint.len() as f32 * 6.0)).min(pixel * 0.67);

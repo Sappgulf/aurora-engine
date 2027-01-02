@@ -130,6 +130,7 @@ export function ComponentFields({ animation, type, value, change, disabled, scen
     case "mesh": return <>
       {choice("shape", "Shape", shapeNames)}{choice("surface", "Surface", surfaceNames, "plain")}{color("Base color")}
       {number("roughness", "Roughness", .04, 1, .01)}{number("metallic", "Metallic", 0, 1, .01)}{number("emission", "Emission", 0, 8, .1)}
+      {value.surface==="water" && <p className="hint">A level plane supports swimming and floats dynamic props. Tilted planes and other shapes use the look only.</p>}
     </>;
     case "rules": return <>
       {value.map((rule, at) => <Rule key={at} rule={rule} index={at} objects={objects} scenes={scenes} disabled={disabled}

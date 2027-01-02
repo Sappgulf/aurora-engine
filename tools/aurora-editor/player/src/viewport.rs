@@ -8,7 +8,7 @@ use aurora_engine::{
     Color, Material3D, MaterialMaps, Mesh3D, Mesh3DHandle, MeshDraw3D, MeshVertex, Renderer,
     Sprite, Texture, TextureHandle,
 };
-use aurora_project::{Entity, Evaluated, Id, ParticleLook, Particles, Shape, Terrain};
+use aurora_project::{Entity, Evaluated, Id, ParticleLook, Particles, Shape, Surface, Terrain};
 use glam::{Mat4, Vec2, Vec3};
 use serde::{Deserialize, Serialize};
 
@@ -178,7 +178,7 @@ impl Viewport {
         part: &Evaluated<'_>,
         shape: Shape,
         material: Material3D,
-        surface: u8,
+        surface: Surface,
     ) {
         if let Some(primitive) = self.shapes.iter().find(|entry| entry.shape == shape) {
             let mesh = if let Some(([medium, low], counts)) = primitive.reduced {
@@ -194,8 +194,8 @@ impl Viewport {
                 transform: part.matrix,
                 material,
                 maps: MaterialMaps::default(),
-                surface,
-                casts_shadow: true,
+                surface: surface.shader_slot(),
+                casts_shadow: surface != Surface::Water,
             });
         }
     }

@@ -1381,13 +1381,8 @@ impl Game for Player {
                         color.b * mesh.emission,
                     ),
                 };
-                self.viewport.draw_mesh(
-                    ctx.renderer,
-                    part,
-                    mesh.shape,
-                    material,
-                    mesh.surface as u8,
-                );
+                self.viewport
+                    .draw_mesh(ctx.renderer, part, mesh.shape, material, mesh.surface);
             }
             let preview = self
                 .sculpting

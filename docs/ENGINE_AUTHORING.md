@@ -92,6 +92,20 @@ Scene placement uses the current view center on the Y = 0 plane. In a prefab
 the parts are grouped under its root in local space. Placement checks nearby
 object origins only. Inspect clearance around large meshes and uneven terrain.
 
+### Build outdoor scenes
+
+Open **Add object → World** for Landscape, Alpine pass, Red rock basin,
+Mossy lake, and a standalone Water surface. Each terrain preset includes
+editable heights, paint and scatter settings. Gravel, red clay, moss and
+ice are available in the Paint brush.
+
+Water uses animated reflections and ripples during Play. A horizontal water
+plane has a bounded swimming area and lifts dynamic props with simple
+buoyancy and drag. Tap Rise or press Space to paddle upwards. Put terrain
+or a solid floor below the plane to give a lake a bed. This is a surface
+simulation with no fluid flow or material-dependent density. Sloped water
+and water on other mesh shapes are decorative.
+
 ### Write in-game messages
 
 Use **Add object → Message zone** to create a one-time instruction that appears

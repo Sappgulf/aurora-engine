@@ -189,7 +189,7 @@ const object = (properties, required = []) => ({ type: "object", properties, req
 const optional = (schema) => ({ anyOf: [schema, { type: "null" }] });
 
 const sounds = ["coin", "jump", "launch", "hurt", "hit", "door", "click", "win", "lose", "fire", "wind", "water", "hum", "calm_music", "adventure_music"];
-const grounds = ["natural", "grass", "dirt", "rock", "sand", "snow"];
+const grounds = ["natural", "grass", "dirt", "rock", "sand", "snow", "gravel", "clay", "moss", "ice"];
 const rule = object({
   when: { type: "object", required: ["event"], properties: {
     event: text("enter/exit: the player touches or leaves this object. use: the player presses F near it. defeated: this enemy or the player loses all health.", { enum: ["start", "enter", "exit", "use", "timer", "signal", "defeated"] }),
@@ -211,7 +211,7 @@ const components = {
   properties: {
     mesh: optional(object({
       shape: text("Each shape fits a 1-unit box centred on the origin. A ramp rises toward -Z.", { enum: ["cube", "sphere", "plane", "cylinder", "pylon", "cone", "torus", "capsule", "ramp"] }),
-      surface: text("Built-in detail on top of the color", { enum: ["plain", "bricks", "planks", "tiles", "stone", "metal", "grass", "checker"] }),
+      surface: text("Built-in detail on top of the color", { enum: ["plain", "bricks", "planks", "tiles", "stone", "metal", "grass", "checker", "water"] }),
       color: tint("Base color."), roughness: number("Roughness", .04, 1), metallic: number("Metallic", 0, 1),
       emission: number("Glow. 2–5 blooms strongly.", 0, 8),
     })),

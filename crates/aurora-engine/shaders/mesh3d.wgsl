@@ -65,7 +65,7 @@ fn wind(at: vec3<f32>, reach: f32) -> vec3<f32> {
 fn vs_main(in: VertexInput) -> VertexOutput {
     var out: VertexOutput;
     var world = object.model * vec4<f32>(in.position, 1.0);
-    if object.metallic_roughness.z > 8.5 {
+    if object.metallic_roughness.z > 8.5 && object.metallic_roughness.z < 9.5 {
         world = vec4<f32>(world.xyz + wind(world.xyz, in.uv.x), 1.0);
     }
     out.clip_position = scene.view_proj * world;
@@ -411,6 +411,21 @@ fn fs_main(in: VertexOutput) -> FragmentOutput {
     if kind > 0 && kind < 9 {
         detail = built_in_surface(kind, in, n, max(length(dp1), length(dp2)));
         n = detail.normal;
+    }
+    if kind == 10 {
+        let t = scene.camera_pos.w;
+        let p = in.world_pos.xz;
+        let a = dot(p, vec2<f32>(2.4, 1.1)) + t * 1.65;
+        let b = dot(p, vec2<f32>(-0.9, 3.2)) - t * 1.3;
+        let c = dot(p, vec2<f32>(7.5, -2.8)) + t * 2.05;
+        let slope = cos(a) * vec2<f32>(0.087, 0.039)
+                  + cos(b) * vec2<f32>(-0.024, 0.089)
+                  + cos(c) * vec2<f32>(0.021, -0.009);
+        let footprint = max(length(dp1), length(dp2));
+        let near = 1.0 - smoothstep(0.18, 1.2, footprint);
+        n = normalize(n - vec3<f32>(slope.x, 0.0, slope.y) * near);
+        detail.brightness = 0.89 + 0.14 * (sin(a + 0.42 * sin(b)) * 0.5 + 0.5) * near;
+        detail.roughness = -0.09 + 0.10 * (1.0 - near);
     }
     let metallic = object.metallic_roughness.x * texel_surface.b;
     // Normals that vary within a pixel would sparkle, so they read as rougher.

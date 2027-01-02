@@ -1182,3 +1182,55 @@ test("playtest shows live phases and retains a downloadable transcript after sto
     await (await pending).saveAs(transcript);
   }
 });
+
+test("terrain starters are editable and lake water supports play without editing the document", async ({page},info)=>{
+  await ready(page);
+  const before = await readProject(page);
+  const add = async name=>{
+    await page.getByRole("button",{name:"Add object",exact:true}).click();
+    await page.locator(".object-menu").getByRole("button",{name,exact:true}).click();
+    await expect.poll(async ()=>(await readSelected(page))?.name).toBe(name);
+  };
+  for (const name of ["Alpine pass","Red rock basin","Mossy lake"]){
+    await add(name);
+    const terrain = await readSelected(page);
+    const ground = Buffer.from(terrain.components.terrain.ground,"base64");
+    expect(new Set(ground).size).toBeGreaterThan(1);
+    const entities = (await readProject(page)).scenes[0].entities;
+    if (name==="Mossy lake"){
+      expect(entities.find(e=>e.parent===terrain.id && e.components.mesh?.surface==="water")?.components.mesh.shape).toBe("plane");
+      await page.getByRole("button",{name:"Paint",exact:true}).click();
+      const select=page.getByLabel("Ground",{exact:true});
+      for(const label of ["Gravel","Red clay","Moss","Ice"])await expect(select.locator("option",{hasText:label})).toHaveCount(1);
+      await page.locator(".brush-bar button").first().click();
+    }
+    await page.getByRole("button",{name:"Undo",exact:true}).click();
+    await expect.poll(()=>readProject(page)).toEqual(before);
+  }
+  const entity=(id,name,position,scale,components)=>({id,name,transform:{position,rotation:[0,0,0],scale},components});
+  const mesh={shape:"cube",color:[.57,.39,.22],roughness:.7,metallic:0,emission:0};
+  const sample = {
+    version:2,name:"Swimming Pond",startup:1,next_id:6,prefabs:[],assets:[],sounds:[],
+    scenes:[{id:1,name:"Pond",entities:[
+      entity(2,"Lake bed",[0,-4.5,0],[36,1,36],{mesh}),
+      entity(3,"Player",[0,1.8,0],[1,1,1],{player:{}}),
+      entity(4,"Water",[0,0,0],[6,1,6],{mesh:{...mesh,shape:"plane",surface:"water",color:[.07,.43,.5]}}),
+      entity(5,"Floating crate",[1.5,2,0],[1,1,1],{mesh,body:{kind:"dynamic"}}),
+    ]}],
+  };
+  await page.getByLabel("Open Aurora project file").setInputFiles({
+    name:"pond.aurora.json",mimeType:"application/json",buffer:Buffer.from(JSON.stringify(sample)),
+  });
+  await expect.poll(async ()=>(await readProject(page)).name).toBe("Swimming Pond");
+  const pond = await readProject(page);
+  await page.getByRole("button",{name:"Play",exact:true}).click();
+  const canvas=page.frameLocator("iframe").locator("canvas");
+  await expect.poll(async ()=>(await readState(page)).play?.swimming).toBe(true);
+  await expect(page.locator(".viewport-hint")).toContainText("WASD swim");
+  await expect.poll(async ()=>(await readState(page)).play?.player.position[1]).toBeGreaterThan(-.4);
+  await canvas.screenshot({path:info.outputPath("swimming.png")});
+  await canvas.evaluate(()=>window.auroraGame("drive",JSON.stringify([{walk:[0,1],seconds:2}])));
+  await expect.poll(async ()=>(await readState(page)).play?.player.position[2]).toBeLessThan(-3.1);
+  await expect.poll(async ()=>(await readState(page)).play?.swimming).toBe(false);
+  expect(await readProject(page)).toEqual(pond);
+});

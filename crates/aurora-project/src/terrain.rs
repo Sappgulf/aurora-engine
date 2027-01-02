@@ -35,6 +35,10 @@ pub enum Ground {
     Rock,
     Sand,
     Snow,
+    Gravel,
+    Clay,
+    Moss,
+    Ice,
 }
 
 impl Ground {
@@ -45,6 +49,10 @@ impl Ground {
             3 => Self::Rock,
             4 => Self::Sand,
             5 => Self::Snow,
+            6 => Self::Gravel,
+            7 => Self::Clay,
+            8 => Self::Moss,
+            9 => Self::Ice,
             _ => Self::Natural,
         }
     }
@@ -448,6 +456,25 @@ mod tests {
 
     fn dab(at: [f32; 2], radius: f32, brush: Brush) -> Stroke {
         Stroke { at, radius, brush }
+    }
+
+    #[test]
+    fn new_ground_types_round_trip_and_preserve_packed_ids() {
+        for (ground, packed) in [
+            (Ground::Gravel, 6),
+            (Ground::Clay, 7),
+            (Ground::Moss, 8),
+            (Ground::Ice, 9),
+        ] {
+            let mut terrain = Terrain::flat(20.0, 9);
+            terrain
+                .sculpt(&[dab([0.0, 0.0], 10.0, Brush::Paint { ground })])
+                .unwrap();
+            assert_eq!(terrain.ground[40], packed);
+            let restored: Terrain =
+                serde_json::from_str(&serde_json::to_string(&terrain).unwrap()).unwrap();
+            assert_eq!(restored.ground(Vec2::ZERO), ground);
+        }
     }
 
     #[test]

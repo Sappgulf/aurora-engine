@@ -1,8 +1,8 @@
 // What the editor can add, and the values new things start with.
 export const shapeNames = { cube: "Cube", sphere: "Sphere", plane: "Plane", cylinder: "Cylinder", pylon: "Pylon", cone: "Cone", torus: "Torus", capsule: "Capsule", ramp: "Ramp" };
-export const surfaceNames = { plain: "Plain", bricks: "Bricks", planks: "Wood planks", tiles: "Tiles", stone: "Stone", metal: "Brushed metal", grass: "Grass", checker: "Checker" };
+export const surfaceNames = { plain: "Plain", bricks: "Bricks", planks: "Wood planks", tiles: "Tiles", stone: "Stone", metal: "Brushed metal", grass: "Grass", checker: "Checker", water: "Rippled water" };
 export const plantNames = { grass: "Grass", flowers: "Flowers", bush: "Bushes", tree: "Trees", pine: "Pines", rock: "Rocks" };
-export const groundNames = { natural: "Grass, rock on slopes", grass: "Grass", dirt: "Dirt", rock: "Rock", sand: "Sand", snow: "Snow" };
+export const groundNames = { natural: "Grass, rock on slopes", grass: "Grass", dirt: "Dirt", rock: "Rock", sand: "Sand", snow: "Snow", gravel: "Gravel", clay: "Red clay", moss: "Moss", ice: "Ice" };
 export const soundNames = {
   coin: "Coin", jump: "Jump", launch: "Launch", hurt: "Hurt", hit: "Hit", door: "Door", click: "Click", win: "Win", lose: "Lose",
   fire: "Fire", wind: "Wind", water: "Water", hum: "Machine hum", calm_music: "Calm music", adventure_music: "Adventure music",

@@ -284,9 +284,18 @@ pub enum Surface {
     Metal,
     Grass,
     Checker,
+    Water,
 }
 
 impl Surface {
+    /// The player renderer reserves 8 and 9 for terrain and foliage.
+    pub fn shader_slot(self) -> u8 {
+        match self {
+            Self::Water => 10,
+            surface => surface as u8,
+        }
+    }
+
     fn is_plain(&self) -> bool {
         *self == Self::Plain
     }

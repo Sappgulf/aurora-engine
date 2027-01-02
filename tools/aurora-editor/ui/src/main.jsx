@@ -7,6 +7,7 @@ import { Dialog, AgentsDialog, AuditDialog, FindDialog, ShortcutsDialog, TourDia
 import { ColorField, Field, Toggle, VectorField } from "./fields.jsx";
 import { componentNames, defaults, gameplay, looks, shapeNames, studioLook } from "./catalog.js";
 import { BrushBar, ComponentFields, newLandscape } from "./components.jsx";
+import { landscapeStyle, landscapeStyles, waterSheet } from "./landscape-presets.mjs";
 import { PropLibrary } from "./PropLibrary.jsx";
 import { kits, prefabSlot, propTree, props, realistic, workshop } from "./props.mjs";
 import { MaterialDialog } from "./materials.jsx";
@@ -555,19 +556,23 @@ function EditorApp() {
     while (taken()) spot[0] += spacing;
     return spot;
   }
-  function addLandscape() {
+  function addLandscape(name) {
     setMenu(null);
     const id = project.next_id;
+    const land = newLandscape();
+    const style = landscapeStyle(name, 1 + Math.floor(Math.random() * 9999));
+    const node = {...land, name, children:style.children,
+      components:{...land.components, scatter:style.layers ?? land.components.scatter}};
     send("batch", [
-      { op: "add_tree", parent: null, nodes: [newLandscape()] },
-      { op: "sculpt", id, strokes: [
-        { at: [0, 0], radius: 100, brush: { tool: "hills", amount: 9, scale: 34, seed: 1 + Math.floor(Math.random() * 9999) } },
-        { at: [0, 0], radius: 16, brush: { tool: "flatten", height: 0, strength: 1 } },
-        // Trees avoid bare earth, which keeps the start clear.
-        { at: [0, 0], radius: 7, brush: { tool: "paint", ground: "dirt" } },
-      ] },
-      ...(scene.environment ? [] : [{ op: "set_environment", environment: { ...studioLook, ...looks.Daylight } }]),
+      { op:"add_tree", parent:null, nodes:[node] },
+      { op:"sculpt", id, strokes:style.strokes },
+      ...(scene.environment ? [] : [{ op:"set_environment", environment:{...studioLook,...looks.Daylight} }]),
     ]);
+  }
+  function addWater() {
+    setMenu(null);
+    const parent = activePrefab?.entities.find(item=>item.parent == null)?.id ?? null;
+    edit("add_tree",{parent,nodes:[waterSheet({position:ahead([0,0,0],12,parent)})]});
   }
   function addGameplay(name) {
     setMenu(null);
@@ -701,7 +706,9 @@ function EditorApp() {
             <span className="menu-label">Game objects</span>
             {Object.keys(gameplay).map((name) => <button key={name} type="button" disabled={Boolean(activePrefab) && Boolean(gameplay[name].character)} onClick={() => addGameplay(name)}>{name}</button>)}
             <span className="menu-label">World</span>
-            <button type="button" disabled={Boolean(activePrefab) || editingDisabled} onClick={addLandscape}>Landscape</button>
+            {landscapeStyles.map(name=><button type="button" key={name} disabled={Boolean(activePrefab) || editingDisabled}
+              onClick={()=>addLandscape(name)}>{name}</button>)}
+            <button type="button" disabled={editingDisabled || viewBlocked} onClick={addWater}>Water surface</button>
             <span className="menu-label">Shapes</span>
             {Object.entries(shapeNames).map(([shape, name]) => <button key={shape} type="button" onClick={() => add(shape)}>{name}</button>)}
             <button type="button" onClick={() => add(null)}>Empty object</button>
@@ -767,6 +774,7 @@ function EditorApp() {
               : phase.kind === "handoff" ? "Release intro controls to play"
               : phase.kind === "paused" ? "Paused · P to resume · Esc to stop"
               : phase.kind === "finished" ? "Run finished · R to restart · Esc to stop"
+              : phase.kind === "swimming" ? "WASD swim · Space rise · P pause · Esc stop"
               : phase.kind === "playing" ? "WASD move · Space jump · F use · Drag look · P pause · Esc stop"
               : <>{phase.kind==="orbit"?"Scene camera":"Perspective"} <span className="hint-separator">/</span> RMB orbit · MMB pan · Scroll zoom</>}
           </div>}

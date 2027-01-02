@@ -3,8 +3,8 @@
 mod rules;
 
 use aurora_project::{
-    BodyKind, Character, Evaluated, Id, PlayerView, Shape as MeshShape, SoundKind, Trigger,
-    TriggerAction,
+    BodyKind, Character, Evaluated, Id, PlayerView, Shape as MeshShape, SoundKind, Surface,
+    Trigger, TriggerAction,
 };
 use glam::{EulerRot, Mat4, Quat, Vec2, Vec3};
 use rapier3d::control::{CharacterAutostep, CharacterLength, KinematicCharacterController};
@@ -163,6 +163,7 @@ struct Avatar {
     velocity: Vec3,
     grounded: bool,
     since_ground: f32,
+    swimming: bool,
     since_jump: f32,
     facing: f32,
 }
@@ -182,6 +183,7 @@ pub struct Simulation {
     actors: Vec<Actor>,
     platforms: Vec<Platform>,
     zones: Vec<Zone>,
+    water_parts: Vec<usize>,
     avatar: Option<Avatar>,
     /// Objects that are out of the scene: picked up, defeated, or hidden.
     collected: BTreeSet<usize>,
@@ -231,6 +233,42 @@ pub struct Simulation {
     stale_queries: bool,
 }
 
+/// An upright plane is a bounded patch of water. A plane tilted out of
+/// horizontal can still be used as an animated decorative material.
+struct WaterPlane {
+    inverse: Mat4,
+    height: f32,
+}
+
+impl WaterPlane {
+    fn new(matrix: Mat4) -> Option<Self> {
+        let horizontal = |axis: glam::Vec4| axis.y.abs() < axis.truncate().length() * 0.001;
+        if !horizontal(matrix.x_axis) || !horizontal(matrix.z_axis) {
+            return None;
+        }
+        let inverse = matrix.inverse();
+        inverse.is_finite().then_some(Self {
+            inverse,
+            height: matrix.w_axis.y,
+        })
+    }
+}
+
+fn water_level(water: &[WaterPlane], at: Vec3) -> Option<f32> {
+    water
+        .iter()
+        .filter_map(|plane| {
+            if at.y > plane.height {
+                return None;
+            }
+            let local = plane
+                .inverse
+                .transform_point3(Vec3::new(at.x, plane.height, at.z));
+            (local.x.abs() <= 0.5 && local.z.abs() <= 0.5).then_some(plane.height)
+        })
+        .reduce(f32::max)
+}
+
 /// Collider for triangles placed by `matrix`, which may be scaled or sheared.
 fn collider(
     shape: Option<MeshShape>,
@@ -273,9 +311,13 @@ fn collider(
     // Only shapes that never move can keep their holes and hollows.
     if hollow && matches!(shape, None | Some(MeshShape::Torus)) {
         let indices = (0..points.len() as u32 / 3).map(|i| [i * 3, i * 3 + 1, i * 3 + 2]);
-        return SharedShape::trimesh(points, indices.collect())
-            .ok()
-            .map(|shape| (shape, Isometry::identity()));
+        return SharedShape::trimesh_with_flags(
+            points,
+            indices.collect(),
+            TriMeshFlags::FIX_INTERNAL_EDGES,
+        )
+        .ok()
+        .map(|shape| (shape, Isometry::identity()));
     }
     SharedShape::convex_hull(&points).map(|shape| (shape, Isometry::identity()))
 }
@@ -294,7 +336,9 @@ fn land_shapes(part: &Evaluated<'_>) -> Vec<(SharedShape, Isometry<f32>)> {
             .flat_map(|z| (0..side - 1).map(move |x| z * side + x))
             .flat_map(|a| [[a, a + side, a + 1], [a + 1, a + side, a + side + 1]])
             .collect();
-        if let Ok(shape) = SharedShape::trimesh(points, faces) {
+        if let Ok(shape) =
+            SharedShape::trimesh_with_flags(points, faces, TriMeshFlags::FIX_INTERNAL_EDGES)
+        {
             out.push((shape, Isometry::identity()));
         }
     }
@@ -443,18 +487,19 @@ impl Simulation {
             if ghost || owners[at].is_some_and(character) {
                 continue;
             }
-            let material = chain(at)
-                .find_map(|at| parts[at].item.components.body)
-                .unwrap_or_default();
+            let body_settings = chain(at).find_map(|at| parts[at].item.components.body);
+            let material = body_settings.unwrap_or_default();
             let geometry = [
                 components
                     .mesh
+                    .filter(|mesh| mesh.surface != Surface::Water || body_settings.is_some())
                     .map(|mesh| (Some(mesh.shape), shapes[&(mesh.shape as u8)].as_slice())),
                 components.model.and_then(&model).map(|faces| (None, faces)),
             ];
             if owners[at].is_none() {
                 for shape in land_shapes(part) {
                     let (shape, offset) = shape;
+                    lowest = lowest.min(shape.compute_aabb(&offset).mins.y);
                     let built = ColliderBuilder::new(shape)
                         .position(offset)
                         .friction(material.friction)
@@ -533,6 +578,7 @@ impl Simulation {
                 velocity: Vec3::ZERO,
                 grounded: false,
                 since_ground: f32::INFINITY,
+                swimming: false,
                 since_jump: f32::INFINITY,
                 facing: (-forward.x).atan2(-forward.z),
             }
@@ -581,6 +627,19 @@ impl Simulation {
             actors,
             platforms,
             zones,
+            water_parts: parts
+                .iter()
+                .enumerate()
+                .filter_map(|(at, part)| {
+                    part.item
+                        .components
+                        .mesh
+                        .is_some_and(|mesh| {
+                            mesh.shape == MeshShape::Plane && mesh.surface == Surface::Water
+                        })
+                        .then_some(at)
+                })
+                .collect(),
             yaw: avatar.as_ref().map_or(0.0, |avatar| avatar.facing),
             pitch: match avatar.as_ref().map(|avatar| avatar.config.view) {
                 Some(PlayerView::Third) => 0.28,
@@ -616,7 +675,10 @@ impl Simulation {
             prompt: false,
             save: false,
             pipeline: Pipeline(PhysicsPipeline::new()),
-            parameters: IntegrationParameters::default(),
+            parameters: IntegrationParameters {
+                max_ccd_substeps: 4,
+                ..IntegrationParameters::default()
+            },
             islands: IslandManager::new(),
             broad_phase: DefaultBroadPhase::new(),
             narrow_phase: NarrowPhase::new(),
@@ -667,6 +729,10 @@ impl Simulation {
             .map(|avatar| (self.actors[avatar.actor].current.position, avatar.grounded))
     }
 
+    pub fn swimming(&self) -> bool {
+        self.avatar.as_ref().is_some_and(|avatar| avatar.swimming)
+    }
+
     pub fn look(&mut self, yaw: f32, pitch: f32) {
         self.yaw = (self.yaw + yaw).rem_euclid(std::f32::consts::TAU);
         self.pitch = (self.pitch + pitch).clamp(-1.4, 1.4);
@@ -686,6 +752,28 @@ impl Simulation {
             carried.insert(platform.body, (platform.current, next));
             platform.current = next;
             self.bodies[platform.body].set_next_kinematic_position(next.isometry());
+        }
+        let water: Vec<_> = self
+            .water_parts
+            .iter()
+            .filter(|at| !self.hidden.contains(at))
+            .filter_map(|&at| WaterPlane::new(parts[at].matrix))
+            .collect();
+        if !water.is_empty() {
+            for actor in &self.actors {
+                let body = &mut self.bodies[actor.body];
+                if !body.is_dynamic() || !body.is_enabled() {
+                    continue;
+                }
+                let position = (*body.translation()).into_glam();
+                if let Some(level) = water_level(&water, position - Vec3::Y * 0.18) {
+                    let submerged = ((level + 0.18 - position.y) / 0.9).clamp(0.0, 1.0);
+                    let drag = 1.0 - (-dt * submerged * 4.0).exp();
+                    let lift = Vec3::Y * (GRAVITY * 2.0 * submerged * dt);
+                    let impulse = (lift - (*body.linvel()).into_glam() * drag) * body.mass();
+                    body.apply_impulse(vector(impulse), true);
+                }
+            }
         }
         self.parameters.dt = dt;
         self.pipeline.0.step(
@@ -713,7 +801,7 @@ impl Simulation {
             }
         }
         // The player moves last, against platforms already in their new places.
-        self.move_player(dt, controls, &carried);
+        self.move_player(dt, controls, &carried, &water);
         self.move_foes(dt);
         self.run_triggers(parts);
         self.run_rules(dt, parts, controls.interact);
@@ -738,6 +826,7 @@ impl Simulation {
         dt: f32,
         controls: Controls,
         carried: &HashMap<RigidBodyHandle, (Pose, Pose)>,
+        water: &[WaterPlane],
     ) {
         let Some(avatar) = &mut self.avatar else {
             return;
@@ -749,8 +838,18 @@ impl Simulation {
         let walk = controls.walk.clamp_length_max(1.0);
         let forward = Vec3::new(-self.yaw.sin(), 0.0, -self.yaw.cos());
         let right = Vec3::new(self.yaw.cos(), 0.0, -self.yaw.sin());
-        let wanted = (right * walk.x + forward * walk.y) * avatar.config.speed;
-        let grip = 1.0 - (-dt * if avatar.grounded { 16.0 } else { 5.0 }).exp();
+        let immersion = water_level(water, position - Vec3::Y * (avatar.config.height * 0.34));
+        avatar.swimming = immersion.is_some();
+        let speed = avatar.config.speed * if avatar.swimming { 0.58 } else { 1.0 };
+        let wanted = (right * walk.x + forward * walk.y) * speed;
+        let response = if avatar.swimming {
+            7.0
+        } else if avatar.grounded {
+            16.0
+        } else {
+            5.0
+        };
+        let grip = 1.0 - (-dt * response).exp();
         let horizontal = Vec3::new(avatar.velocity.x, 0.0, avatar.velocity.z);
         let horizontal = horizontal.lerp(wanted, grip);
 
@@ -765,7 +864,13 @@ impl Simulation {
             avatar.since_jump + dt
         };
         let mut vertical = avatar.velocity.y - PLAYER_GRAVITY * dt;
-        if avatar.since_jump <= JUMP_GRACE && avatar.since_ground <= JUMP_GRACE {
+        if let Some(level) = immersion {
+            let rise = if controls.jump { 0.40 } else { 0.08 };
+            let target = ((level + rise - position.y) * 7.0).clamp(-2.2, 4.0);
+            vertical = avatar.velocity.y + (target - avatar.velocity.y) * (1.0 - (-dt * 8.0).exp());
+            avatar.since_ground = f32::INFINITY;
+            avatar.since_jump = f32::INFINITY;
+        } else if avatar.since_jump <= JUMP_GRACE && avatar.since_ground <= JUMP_GRACE {
             vertical = (2.0 * PLAYER_GRAVITY * avatar.config.jump).sqrt();
             self.cues.push(Cue {
                 sound: SoundKind::Jump,
@@ -813,7 +918,8 @@ impl Simulation {
             }),
             max_slope_climb_angle: 50.0_f32.to_radians(),
             min_slope_slide_angle: 50.0_f32.to_radians(),
-            snap_to_ground: (!rising).then_some(CharacterLength::Relative(0.15)),
+            snap_to_ground: (!rising && !avatar.swimming)
+                .then_some(CharacterLength::Relative(0.15)),
             ..KinematicCharacterController::default()
         };
         let mut hits = Vec::new();
@@ -970,6 +1076,7 @@ impl Simulation {
         if let Some(avatar) = self.avatar.as_mut().filter(|avatar| avatar.actor == at) {
             avatar.velocity = Vec3::ZERO;
             avatar.grounded = false;
+            avatar.swimming = false;
         }
     }
 
@@ -1133,6 +1240,52 @@ pub(crate) mod tests {
             walk: Vec2::Y,
             ..Controls::default()
         }
+    }
+
+    #[test]
+    fn water_floats_objects_and_players_can_swim_out_of_its_bounds() {
+        let water = r#""mesh":{"shape":"plane","surface":"water","color":[0.1,0.4,0.5],"roughness":0.2,"metallic":0,"emission":0}"#;
+        let dynamic = format!(r#"{CUBE},"body":{{"kind":"dynamic"}}"#);
+        let mut run = Run::new(&[
+            entity(2, "null", [0.0, -4.5, 0.0], [40.0, 1.0, 40.0], CUBE),
+            hero([0.0, 1.8, 0.0]),
+            entity(4, "null", [0.0, 0.0, 0.0], [6.0, 1.0, 6.0], water),
+            entity(5, "null", [1.5, 2.0, 0.0], [1.0; 3], &dynamic),
+            entity(6, "null", [9.0, 2.0, 0.0], [1.0; 3], &dynamic),
+        ]);
+        run.step(3.0, Controls::default());
+        assert!(run.simulation.swimming());
+        assert!((-0.2..0.25).contains(&run.player().y), "{:?}", run.player());
+        assert!(
+            (-0.65..0.15).contains(&run.place(5).unwrap().y),
+            "{:?}",
+            run.place(5)
+        );
+        assert!(run.place(6).unwrap().y < -3.0);
+        run.step(2.0, forward());
+        assert!(run.player().z < -3.1);
+        assert!(!run.simulation.swimming());
+    }
+
+    #[test]
+    fn deeply_sculpted_terrain_is_above_the_fall_limit() {
+        use aurora_project::{Brush, Stroke, Terrain};
+        let mut ground = Terrain::flat(40.0, 33);
+        ground
+            .sculpt(&[Stroke {
+                at: [0.0; 2],
+                radius: 40.0,
+                brush: Brush::Raise { amount: -45.0 },
+            }])
+            .unwrap();
+        let terrain = format!("\"terrain\":{}", serde_json::to_string(&ground).unwrap());
+        let mut run = Run::new(&[
+            entity(2, "null", [0.0; 3], [1.0; 3], &terrain),
+            hero([0.0, 4.0, 0.0]),
+        ]);
+        run.step(4.0, Controls::default());
+        assert!(run.player().y < -39.0, "{:?}", run.player());
+        assert!(run.simulation.deaths.is_empty());
     }
 
     #[test]
